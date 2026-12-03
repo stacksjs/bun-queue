@@ -1,3 +1,15 @@
+[Compare changes](https://github.com/stacksjs/bun-queue/compare/v0.1.9...v0.1.10)
+
+## 🐛 Bug Fixes
+
+- **dashboard**: leave dependencies external in the library build ([e63be4f](https://github.com/stacksjs/bun-queue/commit/e63be4f)) _(by Chris)_
+- **build**: build the dashboard package along with bun-queue ([e8824ce](https://github.com/stacksjs/bun-queue/commit/e8824ce)) _(by Chris)_
+- **dashboard**: restore serveDashboard so the CLI starts, and ship what it serves ([cd7731a](https://github.com/stacksjs/bun-queue/commit/cd7731a)) _(by Chris)_
+
+## Contributors
+
+- _Chris_
+
 [Compare changes](https://github.com/stacksjs/bun-queue/compare/v0.1.8...v0.1.9)
 
 ## 🐛 Bug Fixes
