@@ -21,6 +21,7 @@ const defaultConfig: QueueConfig = {
   },
   stalledJobCheckInterval: 30000, // Check for stalled jobs every 30 seconds
   maxStalledJobRetries: 3,
+  stalledThreshold: 30000, // An active job is stalled after 30 seconds without a heartbeat
 }
 
 // Load unified config using bunfig

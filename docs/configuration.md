@@ -74,6 +74,7 @@ const queue = new Queue('production-tasks', {
   // Stalled jobs
   stalledJobCheckInterval: 30000,
   maxStalledJobRetries: 3,
+  stalledThreshold: 30000, // An active job is stalled after this long without a heartbeat
 
   // Distributed lock
   distributedLock: true,

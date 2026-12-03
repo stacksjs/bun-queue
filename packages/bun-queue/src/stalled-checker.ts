@@ -66,31 +66,42 @@ class StalledJobChecker {
       }
 
       const now = Date.now()
-      const stalledThreshold = 10000 // Consider a job stalled if no update for 10 seconds
 
       // Check each active job
       for (const job of activeJobs) {
-        // Skip jobs that have a recent update
-        if (job.processedOn && now - job.processedOn < stalledThreshold) {
+        // A job is stalled when its worker has not proved it alive within its
+        // lease. This used to be a fixed 10 seconds since the job STARTED, with
+        // nothing renewing it, so every job longer than 10 seconds was handed
+        // to a second worker while the first was still running it.
+        const lease = Number(job.opts?.lease) > 0 ? Number(job.opts.lease) : this.queue.stalledThreshold
+        const lastSeen = job.heartbeatAt ?? job.processedOn ?? job.timestamp
+        if (lastSeen && now - lastSeen < lease)
           continue
-        }
 
         this.logger.warn(`Found stalled job ${job.id} in queue ${this.queue.name}`)
 
         // Check if we should retry this job
         if (job.attemptsMade < this.maxRetries) {
-          // Move the job back to the waiting queue for retry
+          // Move the job back to the waiting queue for retry, but only if it
+          // is still active and has not heartbeated since it was read: a
+          // worker that beats in between keeps its job.
           const lua = `
-            redis.call('LREM', KEYS[1], 0, ARGV[1])
+            local seen = redis.call('HGET', KEYS[3], 'heartbeatAt') or redis.call('HGET', KEYS[3], 'processedOn')
+            if seen and tonumber(seen) > tonumber(ARGV[2]) then return 0 end
+            if redis.call('LREM', KEYS[1], 0, ARGV[1]) == 0 then return 0 end
             redis.call('LPUSH', KEYS[2], ARGV[1])
             return 1
           `
-          await this.queue.redisClient.send('EVAL', [
-            lua, '2',
+          const moved = await this.queue.redisClient.send('EVAL', [
+            lua, '3',
             this.queue.getKey('active'),
             this.queue.getKey('waiting'),
+            this.queue.getJobKey(job.id),
             job.id,
+            String(now - lease),
           ])
+          if (Number(moved) !== 1)
+            continue
 
           this.logger.info(`Moved stalled job ${job.id} back to waiting queue for retry`)
 

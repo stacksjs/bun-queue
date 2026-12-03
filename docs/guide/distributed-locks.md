@@ -35,9 +35,29 @@ Configure distributed locks with queue options:
 const queue = new Queue('critical-tasks', {
   distributedLock: true,
   stalledJobCheckInterval: 5000,    // Check for stalled jobs every 5s
-  maxStalledJobRetries: 3           // Retry stalled jobs up to 3 times
+  maxStalledJobRetries: 3,          // Retry stalled jobs up to 3 times
+  stalledThreshold: 30000           // Stalled after 30s without a heartbeat
 })
 ```
+
+### Long jobs and heartbeats
+
+A job counts as stalled when its worker has not heartbeated it within
+`stalledThreshold` (default 30 seconds). The worker heartbeats every job it
+runs at a third of that for as long as the handler is alive, so a job that runs
+for an hour on a live worker is never handed to a second one, and a job whose
+worker died is back in the queue within one threshold of its last heartbeat.
+
+A job can set its own threshold with the `lease` option, in milliseconds:
+
+```typescript
+await queue.add({ videoId }, { lease: 120_000 })
+```
+
+The heartbeat runs on a timer, so a handler that blocks the event loop for
+longer than its lease (a long synchronous loop or native call) should call
+`job.heartbeat()` between phases. It returns `false` once the job is no longer
+active, so the handler can stop early.
 
 ## Horizontal Scaling
 

@@ -70,6 +70,7 @@ interface QueueConfig {
   }
   stalledJobCheckInterval?: number
   maxStalledJobRetries?: number
+  stalledThreshold?: number
   distributedLock?: boolean
   defaultDeadLetterOptions?: DeadLetterQueueOptions
   horizontalScaling?: {

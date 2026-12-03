@@ -18,6 +18,16 @@ export interface QueueConfig {
   }
   stalledJobCheckInterval?: number
   maxStalledJobRetries?: number
+  /**
+   * How long an active job may go without a heartbeat before the stalled-job
+   * checker returns it to the queue, in milliseconds. Default 30000.
+   *
+   * A worker heartbeats every job it runs at a third of this (or of the job's
+   * own `lease`) for as long as the handler is alive, so a long job on a live
+   * worker is never taken back; a job whose worker died is recovered within
+   * one threshold of its last heartbeat.
+   */
+  stalledThreshold?: number
   distributedLock?: boolean
   defaultDeadLetterOptions?: DeadLetterQueueOptions
   horizontalScaling?: {
@@ -101,6 +111,12 @@ export interface JobOptions {
   dependsOn?: string | string[]
   keepJobs?: boolean
   deadLetter?: boolean | DeadLetterQueueOptions // Whether to use dead letter queue for this job
+  /**
+   * This job's own stall threshold in milliseconds, overriding the queue's
+   * `stalledThreshold`: how long it may go without a heartbeat before it is
+   * returned to the queue. The worker heartbeats it at a third of this.
+   */
+  lease?: number
 }
 
 export interface RateLimiter {
@@ -122,6 +138,8 @@ export interface Job<T = any> {
   returnvalue: any
   finishedOn?: number
   processedOn?: number
+  /** When the worker running the job last proved it alive (ms since epoch). */
+  heartbeatAt?: number
   failedReason?: string
   dependencies?: string[]
 }

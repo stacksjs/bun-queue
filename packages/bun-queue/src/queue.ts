@@ -32,6 +32,8 @@ export class Queue<T = any> {
   private metrics: Metrics | null = null
   private cleanupService: CleanupService | null = null
   private stalledChecker: StalledJobChecker | null = null
+  /** How long an active job may go without a heartbeat (ms); see `QueueConfig.stalledThreshold`. */
+  readonly stalledThreshold: number
   protected readonly logger: ReturnType<typeof createLogger> = createLogger()
   private limiter: RateLimiter | null = null
   private defaultJobOptions: JobOptions | undefined
@@ -78,6 +80,7 @@ export class Queue<T = any> {
     // Initialize stalled job checker
     const stalledJobCheckInterval = options?.stalledJobCheckInterval || config.stalledJobCheckInterval
     const maxStalledJobRetries = options?.maxStalledJobRetries || config.maxStalledJobRetries
+    this.stalledThreshold = options?.stalledThreshold || config.stalledThreshold || 30000
 
     if (stalledJobCheckInterval) {
       this.stalledChecker = new StalledJobChecker(this, stalledJobCheckInterval, maxStalledJobRetries)

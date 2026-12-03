@@ -89,6 +89,7 @@ export function parseJob(hash: Record<string, string>): any {
     returnvalue: hash.returnvalue ? JSON.parse(hash.returnvalue) : null,
     finishedOn: hash.finishedOn ? Number(hash.finishedOn) : undefined,
     processedOn: hash.processedOn ? Number(hash.processedOn) : undefined,
+    heartbeatAt: hash.heartbeatAt ? Number(hash.heartbeatAt) : undefined,
     dependencies: hash.dependencies ? JSON.parse(hash.dependencies) : [],
   }
 

@@ -139,11 +139,11 @@ export class Worker<T = any> {
             // Set processedOn timestamp
             const jobKey = this.queue.getJobKey(jobId)
             const now = Date.now()
-            await this.queue.redisClient.send('HSET', [jobKey, 'processedOn', now.toString()])
+            await this.queue.redisClient.send('HSET', [jobKey, 'processedOn', now.toString(), 'heartbeatAt', now.toString()])
             job.processedOn = now
 
             // Process the job
-            const result = await this.handler(job)
+            const result = await this.runWithHeartbeat(job)
 
             // Mark as completed
             await job.moveToCompleted(result)
@@ -159,11 +159,11 @@ export class Worker<T = any> {
           // Set processedOn timestamp
           const jobKey = this.queue.getJobKey(jobId)
           const now = Date.now()
-          await this.queue.redisClient.send('HSET', [jobKey, 'processedOn', now.toString()])
+          await this.queue.redisClient.send('HSET', [jobKey, 'processedOn', now.toString(), 'heartbeatAt', now.toString()])
           job.processedOn = now
 
           // Process the job
-          const result = await this.handler(job)
+          const result = await this.runWithHeartbeat(job)
 
           // Mark as completed
           await job.moveToCompleted(result)
@@ -227,20 +227,47 @@ export class Worker<T = any> {
   }
 
   /**
+   * Run the handler while heartbeating the job, so the stalled-job checker
+   * leaves a long job on a live worker alone. The beat runs at a third of the
+   * job's lease (or the queue's stall threshold), leaving two missed beats of
+   * slack before the job counts as stalled.
+   */
+  private async runWithHeartbeat(job: Job<T>): Promise<any> {
+    const lease = Number(job.opts.lease) > 0 ? Number(job.opts.lease) : this.queue.stalledThreshold
+    const timer = setInterval(() => {
+      job.heartbeat().catch((error) => {
+        // eslint-disable-next-line no-console
+        console.warn(`Heartbeat for job ${job.id} failed: ${(error as Error).message}`)
+      })
+    }, Math.max(100, Math.floor(lease / 3)))
+    try {
+      return await this.handler(job)
+    }
+    finally {
+      clearInterval(timer)
+    }
+  }
+
+  /**
    * Move a job from waiting to active
    */
   private async moveToActive(jobId: string): Promise<void> {
-    // Use Lua for atomicity without MULTI (avoids nested MULTI on shared connection)
+    // Use Lua for atomicity without MULTI (avoids nested MULTI on shared connection).
+    // The first heartbeat lands in the same step, so the stalled-job checker
+    // never sees an active job with no proof of life.
     const lua = `
       redis.call('LREM', KEYS[1], 1, ARGV[1])
       redis.call('LPUSH', KEYS[2], ARGV[1])
+      redis.call('HSET', KEYS[3], 'heartbeatAt', ARGV[2])
       return 1
     `
     await this.queue.redisClient.send('EVAL', [
-      lua, '2',
+      lua, '3',
       this.queue.getKey('waiting'),
       this.queue.getKey('active'),
+      this.queue.getJobKey(jobId),
       jobId,
+      Date.now().toString(),
     ])
   }
 

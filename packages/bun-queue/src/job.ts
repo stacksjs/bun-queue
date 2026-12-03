@@ -16,6 +16,7 @@ export class Job<T = any> {
   returnvalue: any
   finishedOn?: number
   processedOn?: number
+  heartbeatAt?: number
   failedReason?: string
   dependencies?: string[]
 
@@ -70,8 +71,38 @@ export class Job<T = any> {
     this.returnvalue = parsed.returnvalue
     this.finishedOn = parsed.finishedOn
     this.processedOn = parsed.processedOn
+    this.heartbeatAt = parsed.heartbeatAt
     this.failedReason = parsed.failedReason
     this.dependencies = parsed.dependencies || []
+  }
+
+  /**
+   * Prove the job's worker alive, so the stalled-job checker leaves it running.
+   *
+   * The worker calls this on a timer while the handler runs. A handler that
+   * blocks the event loop for longer than the stall threshold (a long native
+   * call, a synchronous loop) runs no timers, so it should call this between
+   * phases itself. Returns false when the job is no longer active - the checker
+   * already returned it to the queue - so the handler can stop early.
+   */
+  async heartbeat(): Promise<boolean> {
+    const now = Date.now()
+    const lua = `
+      if not redis.call('LPOS', KEYS[1], ARGV[1]) then return 0 end
+      redis.call('HSET', KEYS[2], 'heartbeatAt', ARGV[2])
+      return 1
+    `
+    const renewed = await this.queue.redisClient.send('EVAL', [
+      lua, '2',
+      this.queue.getKey('active'),
+      this.queue.getJobKey(this.id),
+      this.id,
+      now.toString(),
+    ])
+    if (Number(renewed) !== 1)
+      return false
+    this.heartbeatAt = now
+    return true
   }
 
   /**
