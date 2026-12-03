@@ -1,3 +1,24 @@
+[Compare changes](https://github.com/stacksjs/bun-queue/compare/v0.1.8...v0.1.9)
+
+## 🐛 Bug Fixes
+
+- **worker**: heartbeat running jobs so a long job is not run twice ([37cae6b](https://github.com/stacksjs/bun-queue/commit/37cae6b)) _(by Chris)_
+- **release**: point the release script at @stacksjs/bumpx ([3fd9f0f](https://github.com/stacksjs/bun-queue/commit/3fd9f0f)) _(by Chris)_
+- **docs**: use the config keys bunpress actually has ([94b7272](https://github.com/stacksjs/bun-queue/commit/94b7272)) _(by Chris)_
+
+## 💚 Continuous Integration
+
+- name the Pantry publish token PANTRY_TOKEN ([9427958](https://github.com/stacksjs/bun-queue/commit/9427958)) _(by Chris)_
+
+## 🔧 Chores
+
+- run @stacksjs/logsmith, not the unrelated npm 'logsmith' ([0e5c737](https://github.com/stacksjs/bun-queue/commit/0e5c737)) _(by Chris)_
+- release through @stacksjs/bumpx, not the unrelated npm 'bumpx' ([ef0fb1b](https://github.com/stacksjs/bun-queue/commit/ef0fb1b)) _(by Chris)_
+
+## Contributors
+
+- _Chris_
+
 [Compare changes](https://github.com/stacksjs/bun-queue/compare/v0.1.7...v0.1.8)
 
 ## 🐛 Bug Fixes

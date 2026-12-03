@@ -12,11 +12,11 @@
     },
     "packages/bun-queue": {
       "name": "@stacksjs/bun-queue",
-      "version": "0.1.8",
+      "version": "0.1.9",
     },
     "packages/devtools": {
       "name": "@stacksjs/bun-queue-dashboard",
-      "version": "0.1.8",
+      "version": "0.1.9",
       "bin": {
         "bun-queue-dashboard": "./src/cli.ts",
       },
