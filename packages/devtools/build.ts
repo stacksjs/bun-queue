@@ -11,6 +11,10 @@ await Bun.build({
   splitting: true,
   sourcemap: 'external',
   minify: false,
+  // Dependencies install with the package; bundling them froze one resolution
+  // of bun-plugin-stx and its stx/bunfig pair into dist, and failed the build
+  // wherever the hoisted bunfig was older than the bundled stx expects.
+  packages: 'external',
   plugins: [dtsx()],
 })
 
