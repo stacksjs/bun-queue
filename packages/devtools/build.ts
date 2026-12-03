@@ -1,8 +1,8 @@
-import { Glob } from 'bun'
 import dtsx from 'bun-plugin-dtsx'
-import stxPlugin from 'bun-plugin-stx'
 
-// 1. Build the JS library (src/index.ts → dist/)
+// The library: src/index.ts → dist/. The pages are not pre-rendered: the
+// dashboard renders them from pages/ at runtime (`serveDashboard`), so the
+// package ships pages/ and its components, partials, stores and functions.
 await Bun.build({
   entrypoints: ['./src/index.ts'],
   outdir: './dist',
@@ -14,27 +14,5 @@ await Bun.build({
   plugins: [dtsx()],
 })
 
-// eslint-disable-next-line no-console
-console.log('JS build complete!')
-
-// 2. Build stx pages → dist/pages/ (HTML via bun-plugin-stx)
-const stxPages: string[] = []
-const glob = new Glob('*.stx')
-for await (const file of glob.scan('./pages')) {
-  stxPages.push(`./pages/${file}`)
-}
-
-const stxResult = await Bun.build({
-  entrypoints: stxPages,
-  outdir: './dist/pages',
-  plugins: [stxPlugin({
-    componentsDir: './components',
-    layoutsDir: './layouts',
-    partialsDir: './partials',
-  })],
-})
-
-// eslint-disable-next-line no-console
-console.log(`STX build complete! (${stxResult.outputs.length} pages)`)
 // eslint-disable-next-line no-console
 console.log('Build complete!')

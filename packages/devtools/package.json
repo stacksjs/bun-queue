@@ -39,7 +39,13 @@
     "LICENSE.md",
     "README.md",
     "dist",
-    "src"
+    "src",
+    "pages",
+    "components",
+    "partials",
+    "stores",
+    "functions",
+    "config"
   ],
   "scripts": {
     "build": "bun --bun build.ts",
@@ -54,9 +60,7 @@
     "@cwcss/crosswind": "^0.2.6",
     "@stacksjs/bun-queue": "workspace:*",
     "@stacksjs/stx": "^0.2.82",
+    "bun-plugin-stx": "^0.2.82",
     "ts-broadcasting": "^0.0.4"
-  },
-  "devDependencies": {
-    "bun-plugin-stx": "^0.2.82"
   }
 }

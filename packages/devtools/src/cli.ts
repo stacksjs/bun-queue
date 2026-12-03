@@ -129,6 +129,7 @@ async function main(): Promise<void> {
     : `redis://${opts.redisHost}:${opts.redisPort}/${opts.redisDb}`
 
   const queues = queueNames.map(name => new Queue(name, {
+    driver: 'redis',
     redis: { url: redisUrl },
     prefix: opts.prefix,
     logLevel: 'silent',
