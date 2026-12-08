@@ -295,7 +295,7 @@
             <template @for='job in recentJobs()'>
               <tr class='hover:bg-[#1e1e26]'>
                 <td class='px-3 py-2.5 font-medium text-sm text-zinc-50 border-b border-zinc-800'>
-                  <StxLink :to='"/jobs/" + encodeURIComponent(job.id)' class='no-underline text-zinc-50 hover:text-indigo-400'>{{ job.name }}</StxLink>
+                  <StxLink :to='"/jobs/" + encodeURIComponent(job.id) + "?queue=" + encodeURIComponent(job.queue)' class='no-underline text-zinc-50 hover:text-indigo-400'>{{ job.name }}</StxLink>
                 </td>
                 <td class='px-3 py-2.5 text-xs text-zinc-400 border-b border-zinc-800'>{{ job.queue }}</td>
                 <td class='px-3 py-2.5 border-b border-zinc-800'>

@@ -7,6 +7,8 @@
   useHead({ title: 'Dead Letter Queue — bun-queue' })
   import { useQueues } from '@/stores/queues'
 
+  const { connectDashboardSocket } = stx.helpers
+
   interface DlqJob {
     id: string
     queue: string
@@ -16,29 +18,50 @@
     movedAt: string
   }
 
+  const PAGE_SIZE = 25
   const queuesStore = useQueues()
   const selectedQueue = state<string>('')
   const jobs = state<DlqJob[]>([])
+  const totalJobs = state<number>(0)
+  const pageOffset = state<number>(0)
   const loading = state<boolean>(true)
   const errorMessage = state<string>('')
   const actionMessage = state<string>('')
   const confirmingClear = state<boolean>(false)
+  const confirmDeleteKey = state<string>('')
+  const wsStatus = state<string>('CLOSED')
+
+  let hasLoaded = false
+  let requestSeq = 0
+
+  function dlqKey(job: DlqJob): string {
+    return job.queue + '::' + job.id
+  }
 
   function loadDlq(): void {
-    loading.set(true)
+    const seq = ++requestSeq
+    if (!hasLoaded) loading.set(true)
     errorMessage.set('')
     const q = selectedQueue()
-    const url = q ? '/api/queues/' + encodeURIComponent(q) + '/dlq' : '/api/dlq'
+    const base = q ? '/api/queues/' + encodeURIComponent(q) + '/dlq' : '/api/dlq'
+    const url = base + '?limit=' + PAGE_SIZE + '&offset=' + pageOffset()
     fetch(url)
-      .then((res: Response) => {
+      .then(async (res: Response) => {
         if (!res.ok) throw new Error('HTTP ' + res.status)
-        return res.json()
+        const totalHeader = res.headers.get('X-Total-Count')
+        const data = (await res.json()) as DlqJob[]
+        if (seq !== requestSeq) return
+        jobs.set(Array.isArray(data) ? data : [])
+        totalJobs.set(totalHeader !== null ? Number.parseInt(totalHeader, 10) || 0 : (Array.isArray(data) ? data.length : 0))
+        hasLoaded = true
       })
-      .then((data: DlqJob[]) => { jobs.set(data || []) })
       .catch((err: unknown) => {
+        if (seq !== requestSeq) return
         errorMessage.set(err instanceof Error ? err.message : 'Failed to load DLQ')
       })
-      .finally(() => { loading.set(false) })
+      .finally(() => {
+        if (seq === requestSeq) loading.set(false)
+      })
   }
 
   function republish(job: DlqJob): void {
@@ -58,7 +81,7 @@
       })
   }
 
-  function removeJob(job: DlqJob): void {
+  function confirmRemoveJob(job: DlqJob): void {
     errorMessage.set('')
     actionMessage.set('')
     fetch('/api/queues/' + encodeURIComponent(job.queue) + '/dlq/' + encodeURIComponent(job.id), {
@@ -67,10 +90,12 @@
     })
       .then((res: Response) => {
         if (!res.ok) throw new Error('Delete failed (HTTP ' + res.status + ')')
+        confirmDeleteKey.set('')
         actionMessage.set('Removed DLQ job ' + job.id)
         loadDlq()
       })
       .catch((err: unknown) => {
+        confirmDeleteKey.set('')
         errorMessage.set(err instanceof Error ? err.message : 'Delete failed')
       })
   }
@@ -86,6 +111,7 @@
       .then((res: Response) => {
         if (!res.ok) throw new Error('Clear failed (HTTP ' + res.status + ')')
         confirmingClear.set(false)
+        pageOffset.set(0)
         actionMessage.set('Cleared DLQ for queue "' + q + '"')
         loadDlq()
       })
@@ -97,11 +123,45 @@
 
   function onQueueChange(val: string): void {
     selectedQueue.set(val)
+    pageOffset.set(0)
     confirmingClear.set(false)
+    confirmDeleteKey.set('')
     loadDlq()
   }
 
-  onMount((): void => { loadDlq() })
+  function prevPage(): void {
+    const next = Math.max(0, pageOffset() - PAGE_SIZE)
+    if (next === pageOffset()) return
+    pageOffset.set(next)
+    loadDlq()
+  }
+
+  function nextPage(): void {
+    const next = pageOffset() + PAGE_SIZE
+    if (next >= totalJobs()) return
+    pageOffset.set(next)
+    loadDlq()
+  }
+
+  const rangeStart = derived<number>(() => (jobs().length === 0 ? 0 : pageOffset() + 1))
+  const rangeEnd = derived<number>(() => pageOffset() + jobs().length)
+  const hasPrev = derived<boolean>(() => pageOffset() > 0)
+  const hasNext = derived<boolean>(() => pageOffset() + PAGE_SIZE < totalJobs())
+
+  const debouncedReload = useDebounce(() => { loadDlq() }, 500)
+
+  onMount((): (() => void) => {
+    loadDlq()
+    const disconnect = connectDashboardSocket({
+      channel: 'dashboard',
+      onStatusChange: (s: 'OPEN' | 'CLOSED') => { wsStatus.set(s) },
+      events: {
+        'job.dead_letter': debouncedReload,
+        'job.republished': debouncedReload,
+      },
+    })
+    return () => { disconnect() }
+  })
 </script>
 
 <div class='mx-auto p-6 max-w-[1200px]'>
@@ -111,6 +171,10 @@
       <p class='mt-1 text-sm text-zinc-400'>Inspect, republish, or remove permanently failed jobs</p>
     </div>
     <div class='flex flex-wrap gap-2 items-center'>
+      <div :if='wsStatus() === "OPEN"' class='flex gap-1.5 items-center mr-1' aria-live='polite'>
+        <span class='h-1.5 w-1.5 bg-emerald-500 rounded-full animate-pulse'></span>
+        <span class='text-xs text-zinc-400'>Live</span>
+      </div>
       <select
         aria-label='Filter dead letter jobs by queue'
         class='px-3 py-2 text-sm text-zinc-100 bg-[#141419] border border-zinc-800 outline-none rounded-md focus:border-indigo-500'
@@ -159,18 +223,31 @@
           <template @for='job in jobs()'>
             <tr class='hover:bg-[#1e1e26]'>
               <td class='px-4 py-2.5 font-mono text-xs text-zinc-200 border-b border-zinc-800'>{{ job.id }}</td>
-              <td class='px-4 py-2.5 text-sm text-zinc-300 border-b border-zinc-800'>{{ job.queue }}</td>
+              <td class='px-4 py-2.5 text-sm text-zinc-300 border-b border-zinc-800'>
+                <StxLink :to='"/queues/" + encodeURIComponent(job.queue)' class='no-underline text-zinc-300 hover:text-indigo-400 hover:underline'>{{ job.queue }}</StxLink>
+              </td>
               <td class='px-4 py-2.5 max-w-[320px] text-red-300 text-xs truncate border-b border-zinc-800'>{{ job.failedReason || 'Unknown failure' }}</td>
               <td class='px-4 py-2.5 tabular-nums text-right text-xs text-zinc-400 border-b border-zinc-800'>{{ job.attemptsMade }}</td>
               <td class='px-4 py-2.5 text-xs text-zinc-400 border-b border-zinc-800'>{{ formatTime(job.movedAt) }}</td>
               <td class='px-4 py-2.5 text-right whitespace-nowrap border-b border-zinc-800'>
                 <button type='button' @click='republish(job)' class='mr-3 font-medium text-emerald-400 text-xs hover:text-emerald-300 bg-transparent border-none cursor-pointer'>Republish</button>
-                <button type='button' @click='removeJob(job)' class='font-medium text-red-400 text-xs hover:text-red-300 bg-transparent border-none cursor-pointer'>Delete</button>
+                <button :if='confirmDeleteKey() !== dlqKey(job)' type='button' @click='confirmDeleteKey.set(dlqKey(job))' class='font-medium text-red-400 text-xs hover:text-red-300 bg-transparent border-none cursor-pointer'>Delete</button>
+                <span :if='confirmDeleteKey() === dlqKey(job)' class='inline-flex gap-1.5 items-center text-xs'>
+                  <button type='button' @click='confirmRemoveJob(job)' class='px-2 py-0.5 text-white bg-red-600 border-none rounded cursor-pointer'>Confirm</button>
+                  <button type='button' @click='confirmDeleteKey.set("")' class='px-2 py-0.5 text-zinc-300 bg-zinc-800 border-none rounded cursor-pointer'>Cancel</button>
+                </span>
               </td>
             </tr>
           </template>
         </tbody>
       </table>
+    </div>
+    <div :if='!loading() && totalJobs() > 0' class='flex flex-wrap gap-3 items-center justify-between px-4 py-3 text-xs text-zinc-400 bg-[#141419] border-t border-zinc-800'>
+      <span class='tabular-nums'>Showing {{ rangeStart() }}–{{ rangeEnd() }} of {{ totalJobs() }}</span>
+      <div class='flex gap-2 items-center'>
+        <button type='button' :disabled='!hasPrev()' @click='prevPage()' class='px-3 py-1.5 font-medium text-xs text-zinc-300 bg-[#1e1e26] border border-zinc-800 rounded-md hover:border-indigo-500 disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed'>Previous</button>
+        <button type='button' :disabled='!hasNext()' @click='nextPage()' class='px-3 py-1.5 font-medium text-xs text-zinc-300 bg-[#1e1e26] border border-zinc-800 rounded-md hover:border-indigo-500 disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed'>Next</button>
+      </div>
     </div>
   </div>
 </div>

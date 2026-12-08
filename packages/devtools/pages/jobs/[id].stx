@@ -5,7 +5,7 @@
 @section('content')
 <script client>
   useHead({ title: 'Job Details — bun-queue' })
-  const { formatTime, formatDuration, safeDecodeParam } = stx.helpers
+  const { formatTime, formatDuration, safeDecodeParam, connectDashboardSocket } = stx.helpers
 
   interface JobDetail {
     id: string
@@ -22,23 +22,43 @@
     completedAt?: string
     failedAt?: string
     data?: Record<string, unknown>
+    dependencies?: string[]
+    stacktrace?: string[]
+    progress?: number
+    priority?: number
+    stalledCount?: number
   }
 
   const route = useRoute()
+  const searchParams = useSearchParams()
   const activeJobId = derived<string>(() =>
     safeDecodeParam(route.params.id || route.path.split('/').pop() || '')
   )
+  const initialQueueParam = derived<string>(() => searchParams.get('queue') || '')
 
   const loading = state<boolean>(true)
   const loadError = state<string>('')
   const actionError = state<string>('')
+  const actionMessage = state<string>('')
   const confirmingDelete = state<boolean>(false)
   const jobName = state<string>('')
   const status = state<string>('')
   const duration = state<number | null>(null)
   const error = state<string>('')
+  const stacktrace = state<string[]>([])
+  const jobLogs = state<string[]>([])
   const jobData = state<Record<string, unknown> | null>(null)
   const jobResult = state<unknown>(undefined)
+  const dependencies = state<string[]>([])
+  const progress = state<number>(0)
+  const priority = state<string>('—')
+  const stalledCount = state<number>(0)
+  const wsStatus = state<string>('CLOSED')
+
+  // Inline JSON editor state
+  const editingData = state<boolean>(false)
+  const editDataText = state<string>('{}')
+  const savingData = state<boolean>(false)
 
   const metaId = state<string>('—')
   const metaQueue = state<string>('—')
@@ -49,6 +69,8 @@
   const metaCompleted = state<string>('—')
   const metaFailed = state<string>('—')
   const metaDuration = state<string>('—')
+
+  let requestSeq = 0
 
   const hasDuration = derived<boolean>(() => duration() !== null)
   const canRetry = derived<boolean>(() => status() === 'failed' || status() === 'stalled')
@@ -62,21 +84,47 @@
     if (val === undefined) return ''
     return typeof val === 'string' ? val : JSON.stringify(val, null, 2)
   })
+  const hasQueueLink = derived<boolean>(() => metaQueue() !== '' && metaQueue() !== '—')
 
-  function loadJob(id: string): void {
+  function buildQueueQuery(): string {
+    const q = (metaQueue() && metaQueue() !== '—') ? metaQueue() : initialQueueParam()
+    return q ? '?queue=' + encodeURIComponent(q) : ''
+  }
+
+  function loadJobLogs(id: string, qName: string, seq: number): void {
+    const qQuery = qName ? '?queue=' + encodeURIComponent(qName) : ''
+    fetch('/api/jobs/' + encodeURIComponent(id) + '/logs' + qQuery)
+      .then((res: Response) => (res.ok ? res.json() : { logs: [] }))
+      .then((res: { logs?: string[] }) => {
+        if (seq !== requestSeq) return
+        jobLogs.set(Array.isArray(res.logs) ? res.logs : [])
+      })
+      .catch(() => {})
+  }
+
+  function loadJob(id: string, silent = false): void {
     if (!id) return
-    loading.set(true)
+    const seq = ++requestSeq
+    if (!silent) loading.set(true)
     loadError.set('')
-    actionError.set('')
-    fetch('/api/jobs/' + encodeURIComponent(id))
+    const qParam = initialQueueParam()
+    const query = qParam ? '?queue=' + encodeURIComponent(qParam) : ''
+
+    fetch('/api/jobs/' + encodeURIComponent(id) + query)
       .then((res: Response) => {
         if (!res.ok) throw new Error(res.status === 404 ? 'Job not found' : 'HTTP ' + res.status)
         return res.json()
       })
       .then((job: JobDetail) => {
+        if (seq !== requestSeq) return
         jobName.set(job.name || 'Job ' + job.id)
         status.set(job.status)
         duration.set(job.duration != null ? job.duration : null)
+        progress.set(typeof job.progress === 'number' ? Math.max(0, Math.min(100, job.progress)) : (job.status === 'completed' ? 100 : 0))
+        priority.set(job.priority != null ? String(job.priority) : '—')
+        stalledCount.set(job.stalledCount || 0)
+        dependencies.set(Array.isArray(job.dependencies) ? job.dependencies : [])
+        stacktrace.set(Array.isArray(job.stacktrace) ? job.stacktrace : [])
 
         useTitle((job.name || 'Job ' + job.id) + ' — bun-queue')
 
@@ -99,27 +147,79 @@
 
         jobData.set(job.data && Object.keys(job.data).length > 0 ? job.data : null)
         jobResult.set(job.result)
+
+        loadJobLogs(job.id, job.queue || qParam, seq)
       })
       .catch((e: unknown) => {
+        if (seq !== requestSeq) return
         loadError.set(e instanceof Error ? e.message : 'Failed to load job details')
       })
       .finally(() => {
-        loading.set(false)
+        if (seq === requestSeq) {
+          loading.set(false)
+        }
+      })
+  }
+
+  function startEditData(): void {
+    actionError.set('')
+    actionMessage.set('')
+    editDataText.set(JSON.stringify(jobData() ?? {}, null, 2))
+    editingData.set(true)
+  }
+
+  function cancelEditData(): void {
+    editingData.set(false)
+    actionError.set('')
+  }
+
+  function saveEditData(): void {
+    actionError.set('')
+    actionMessage.set('')
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(editDataText() || '{}')
+    }
+    catch {
+      actionError.set('Job data must be valid JSON')
+      return
+    }
+    const id = activeJobId()
+    savingData.set(true)
+    fetch('/api/jobs/' + encodeURIComponent(id) + '/data' + buildQueueQuery(), {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'fetch' },
+      body: JSON.stringify({ data: parsed }),
+    })
+      .then((res: Response) => {
+        if (!res.ok) throw new Error('Update failed (HTTP ' + res.status + ')')
+        return res.json()
+      })
+      .then((updated: JobDetail) => {
+        jobData.set(updated.data && Object.keys(updated.data).length > 0 ? updated.data : null)
+        editingData.set(false)
+        actionMessage.set('Updated job data')
+      })
+      .catch((e: unknown) => {
+        actionError.set(e instanceof Error ? e.message : 'Update failed')
+      })
+      .finally(() => {
+        savingData.set(false)
       })
   }
 
   function retryJob(): void {
     const id = activeJobId()
-    const q = metaQueue()
-    const query = q && q !== '—' ? '?queue=' + encodeURIComponent(q) : ''
     actionError.set('')
-    fetch('/api/jobs/' + encodeURIComponent(id) + '/retry' + query, {
+    actionMessage.set('')
+    fetch('/api/jobs/' + encodeURIComponent(id) + '/retry' + buildQueueQuery(), {
       method: 'POST',
       headers: { 'X-Requested-With': 'fetch' },
     })
       .then((res: Response) => {
         if (!res.ok) throw new Error('Retry failed (HTTP ' + res.status + ')')
-        loadJob(id)
+        actionMessage.set('Job queued for retry')
+        loadJob(id, true)
       })
       .catch((e: unknown) => {
         actionError.set(e instanceof Error ? e.message : 'Retry failed')
@@ -131,10 +231,8 @@
 
   function confirmDeleteJob(): void {
     const id = activeJobId()
-    const q = metaQueue()
-    const query = q && q !== '—' ? '?queue=' + encodeURIComponent(q) : ''
     actionError.set('')
-    fetch('/api/jobs/' + encodeURIComponent(id) + query, {
+    fetch('/api/jobs/' + encodeURIComponent(id) + buildQueueQuery(), {
       method: 'DELETE',
       headers: { 'X-Requested-With': 'fetch' },
     })
@@ -148,9 +246,44 @@
       })
   }
 
+  function depLink(depId: string): string {
+    return '/jobs/' + encodeURIComponent(depId) + buildQueueQuery()
+  }
+
   effect(() => {
     const id = activeJobId()
     if (id) loadJob(id)
+  })
+
+  const debouncedRefresh = useDebounce(() => {
+    const id = activeJobId()
+    if (id && !editingData()) loadJob(id, true)
+  }, 300)
+
+  onMount((): (() => void) => {
+    const onEvent = (ev: { jobId?: string, id?: string, progress?: number }): void => {
+      const targetId = ev.jobId || ev.id
+      if (targetId && targetId === activeJobId()) {
+        if (typeof ev.progress === 'number') {
+          progress.set(Math.max(0, Math.min(100, ev.progress)))
+        }
+        debouncedRefresh()
+      }
+    }
+
+    const disconnect = connectDashboardSocket({
+      channel: 'dashboard',
+      onStatusChange: (s: 'OPEN' | 'CLOSED') => { wsStatus.set(s) },
+      events: {
+        'job.active': onEvent,
+        'job.completed': onEvent,
+        'job.failed': onEvent,
+        'job.retried': onEvent,
+        'job.stalled': onEvent,
+        'job.progress': onEvent,
+      },
+    })
+    return () => { disconnect() }
   })
 </script>
 
@@ -163,18 +296,36 @@
   <div :if='loadError()' role='alert' class='mb-6 px-4 py-3 text-red-300 text-sm bg-red-500/10 border border-red-500/30 rounded-lg'>
     {{ loadError() }}
   </div>
+  <div :if='actionMessage()' aria-live='polite' class='mb-4 px-4 py-2.5 text-emerald-300 text-sm bg-emerald-500/10 border border-emerald-500/30 rounded-lg'>
+    {{ actionMessage() }}
+  </div>
 
   <div class='flex flex-wrap gap-3 items-center justify-between mb-6'>
     <div>
-      <h1 class='flex gap-3 items-center font-semibold text-xl text-zinc-50'>
+      <h1 class='flex flex-wrap gap-3 items-center font-semibold text-xl text-zinc-50'>
         <span>{{ jobName() }}</span>
         <span :if='status()' class='inline-flex items-center px-2 py-0.5 font-medium text-[0.6875rem] rounded-full' :class='badgeClass(status())'>{{ status() }}</span>
+        <span :if='wsStatus() === "OPEN"' class='inline-flex gap-1.5 items-center font-normal text-xs text-zinc-400'>
+          <span class='h-1.5 w-1.5 bg-emerald-500 rounded-full animate-pulse'></span>
+          Live
+        </span>
       </h1>
-      <p class='mt-1 text-[0.8125rem] text-zinc-400'>Job details and execution information</p>
+      <p class='mt-1 text-[0.8125rem] text-zinc-400'>Job details, logs, dependencies, and execution payload</p>
     </div>
     <div :show='hasDuration()' class='inline-flex gap-1 items-baseline tabular-nums'>
       <span class='font-bold text-2xl text-indigo-400'>{{ duration() }}</span>
       <span class='text-sm text-zinc-400'>ms</span>
+    </div>
+  </div>
+
+  <!-- Progress bar (visible for active or progressed jobs) -->
+  <div :if='status() === "active" || progress() > 0' class='mb-6'>
+    <div class='flex justify-between mb-1.5 text-xs'>
+      <span class='text-zinc-400'>Progress</span>
+      <span class='font-semibold tabular-nums text-zinc-200'>{{ progress() }}%</span>
+    </div>
+    <div class='overflow-hidden h-2 w-full bg-[#1e1e26] rounded-full' role='progressbar' :aria-valuenow='String(progress())' aria-valuemin='0' aria-valuemax='100'>
+      <div class='h-full bg-indigo-500 rounded-full duration-300 transition-all' :style='"width: " + progress() + "%"'></div>
     </div>
   </div>
 
@@ -196,13 +347,19 @@
     <span :if='actionError()' role='alert' class='text-red-400 text-xs'>{{ actionError() }}</span>
   </div>
 
-  <!-- Error panel -->
+  <!-- Error + Stacktrace panel -->
   <div :show='showError()' class='mb-6 p-5 bg-red-500/[0.08] border border-red-500/25 rounded-lg'>
     <div class='flex gap-2 items-center mb-3 font-semibold text-red-400 text-sm'>
       <svg aria-hidden='true' width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><circle cx='12' cy='12' r='10'/><line x1='15' y1='9' x2='9' y2='15'/><line x1='9' y1='9' x2='15' y2='15'/></svg>
       Error
     </div>
     <div class='break-words font-mono text-[0.8125rem] text-red-300 whitespace-pre-wrap'>{{ errorMessage() }}</div>
+    <div :if='stacktrace().length > 0' class='mt-4 pt-4 border-red-500/20 border-t'>
+      <div class='mb-2 font-medium text-red-300 text-xs tracking-wider uppercase'>Stacktrace</div>
+      <template @for='trace in stacktrace()'>
+        <pre class='overflow-x-auto mb-2 p-3 font-mono text-red-200 text-xs whitespace-pre-wrap bg-[#0a0a0f] border border-red-500/20 rounded-md'>{{ trace }}</pre>
+      </template>
+    </div>
   </div>
 
   <!-- Metadata grid -->
@@ -213,7 +370,10 @@
     </div>
     <div class='p-4 bg-[#141419] border border-zinc-800 rounded-lg'>
       <div class='mb-1.5 font-medium text-[0.6875rem] text-zinc-400 tracking-wider uppercase'>Queue</div>
-      <div class='break-all font-medium text-sm text-zinc-50'>{{ metaQueue() }}</div>
+      <div class='break-all font-medium text-sm text-zinc-50'>
+        <StxLink :if='hasQueueLink()' :to='"/queues/" + encodeURIComponent(metaQueue())' class='no-underline text-indigo-400 hover:text-indigo-300 hover:underline'>{{ metaQueue() }}</StxLink>
+        <span :if='!hasQueueLink()'>{{ metaQueue() }}</span>
+      </div>
     </div>
     <div class='p-4 bg-[#141419] border border-zinc-800 rounded-lg'>
       <div class='mb-1.5 font-medium text-[0.6875rem] text-zinc-400 tracking-wider uppercase'>Status</div>
@@ -224,6 +384,14 @@
       <div class='break-all font-medium text-sm text-zinc-50'>{{ metaAttempts() }}</div>
     </div>
     <div class='p-4 bg-[#141419] border border-zinc-800 rounded-lg'>
+      <div class='mb-1.5 font-medium text-[0.6875rem] text-zinc-400 tracking-wider uppercase'>Priority / Stalled</div>
+      <div class='break-all font-medium text-sm text-zinc-50'>Priority {{ priority() }} · Stalled {{ stalledCount() }}</div>
+    </div>
+    <div class='p-4 bg-[#141419] border border-zinc-800 rounded-lg'>
+      <div class='mb-1.5 font-medium text-[0.6875rem] text-zinc-400 tracking-wider uppercase'>Duration</div>
+      <div class='break-all font-medium text-sm text-zinc-50'>{{ metaDuration() }}</div>
+    </div>
+    <div class='p-4 bg-[#141419] border border-zinc-800 rounded-lg'>
       <div class='mb-1.5 font-medium text-[0.6875rem] text-zinc-400 tracking-wider uppercase'>Created</div>
       <div class='break-all font-medium text-sm text-zinc-50'>{{ metaCreated() }}</div>
     </div>
@@ -232,30 +400,68 @@
       <div class='break-all font-medium text-sm text-zinc-50'>{{ metaProcessed() }}</div>
     </div>
     <div class='p-4 bg-[#141419] border border-zinc-800 rounded-lg'>
-      <div class='mb-1.5 font-medium text-[0.6875rem] text-zinc-400 tracking-wider uppercase'>Completed</div>
-      <div class='break-all font-medium text-sm text-zinc-50'>{{ metaCompleted() }}</div>
-    </div>
-    <div class='p-4 bg-[#141419] border border-zinc-800 rounded-lg'>
-      <div class='mb-1.5 font-medium text-[0.6875rem] text-zinc-400 tracking-wider uppercase'>Failed At</div>
-      <div class='break-all font-medium text-sm text-zinc-50'>{{ metaFailed() }}</div>
-    </div>
-    <div class='p-4 bg-[#141419] border border-zinc-800 rounded-lg'>
-      <div class='mb-1.5 font-medium text-[0.6875rem] text-zinc-400 tracking-wider uppercase'>Duration</div>
-      <div class='break-all font-medium text-sm text-zinc-50'>{{ metaDuration() }}</div>
+      <div class='mb-1.5 font-medium text-[0.6875rem] text-zinc-400 tracking-wider uppercase'>Completed / Failed</div>
+      <div class='break-all font-medium text-sm text-zinc-50'>{{ metaCompleted() !== '—' ? metaCompleted() : metaFailed() }}</div>
     </div>
   </div>
 
-  <!-- Job Data -->
+  <!-- Dependencies -->
+  <div :if='dependencies().length > 0' class='mb-6 p-6 bg-[#141419] border border-zinc-800 rounded-lg'>
+    <div class='mb-3 font-semibold text-sm text-zinc-50'>Dependencies</div>
+    <div class='flex flex-wrap gap-2'>
+      <template @for='depId in dependencies()'>
+        <StxLink :to='depLink(depId)' class='px-2.5 py-1 font-mono no-underline text-indigo-300 text-xs bg-indigo-500/10 hover:bg-indigo-500/20 border border-indigo-500/30 rounded-md'>
+          {{ depId }}
+        </StxLink>
+      </template>
+    </div>
+  </div>
+
+  <!-- Job Data (with inline JSON editor) -->
   <div class='mb-6 p-6 bg-[#141419] border border-zinc-800 rounded-lg'>
     <div class='flex items-center justify-between mb-4'>
       <span class='font-semibold text-sm text-zinc-50'>Job Data</span>
+      <button
+        :if='!loading() && !loadError() && !editingData()'
+        type='button'
+        @click='startEditData()'
+        class='px-3 py-1 font-medium text-xs text-zinc-300 hover:text-zinc-50 bg-[#1e1e26] border border-zinc-700 rounded-md hover:border-indigo-500 cursor-pointer'
+      >Edit Data</button>
     </div>
     <div :show='loading()' class='py-8 text-[0.8125rem] text-center text-zinc-400'>Loading job data...</div>
     <div :show='!loading() && loadError()' class='py-8 text-[0.8125rem] text-center text-zinc-400'>Failed to load job details.</div>
-    <div :show='!loading() && !loadError() && hasJobData()'>
+    <div :if='editingData()'>
+      <textarea
+        rows='8'
+        aria-label='Edit job JSON payload'
+        class='mb-3 p-3 w-full font-mono text-xs text-zinc-100 bg-[#0a0a0f] border border-zinc-700 outline-none rounded-md focus:border-indigo-500'
+        :value='editDataText()'
+        @input='editDataText.set($event.target.value)'
+      ></textarea>
+      <div class='flex gap-2 justify-end'>
+        <button type='button' @click='cancelEditData()' class='px-3 py-1.5 text-xs text-zinc-300 bg-[#1e1e26] border border-zinc-700 rounded-md cursor-pointer'>Cancel</button>
+        <button type='button' :disabled='savingData()' @click='saveEditData()' class='px-3 py-1.5 font-medium text-white text-xs bg-indigo-500 hover:bg-indigo-400 border-none rounded-md cursor-pointer'>
+          {{ savingData() ? 'Saving...' : 'Save JSON' }}
+        </button>
+      </div>
+    </div>
+    <div :show='!loading() && !loadError() && !editingData() && hasJobData()'>
       <pre class='overflow-x-auto overflow-y-auto p-4 max-h-[400px] break-words font-mono leading-relaxed text-[0.8125rem] text-zinc-300 whitespace-pre-wrap bg-[#0a0a0f] border border-zinc-800 rounded-md'>{{ jobDataJson() }}</pre>
     </div>
-    <div :show='!loading() && !loadError() && !hasJobData()' class='py-8 text-[0.8125rem] text-center text-zinc-400'>No job data available.</div>
+    <div :show='!loading() && !loadError() && !editingData() && !hasJobData()' class='py-8 text-[0.8125rem] text-center text-zinc-400'>No job data available.</div>
+  </div>
+
+  <!-- Job Logs -->
+  <div :show='!loading() && !loadError()' class='mb-6 p-6 bg-[#141419] border border-zinc-800 rounded-lg'>
+    <div class='flex items-center justify-between mb-4'>
+      <span class='font-semibold text-sm text-zinc-50'>Job Logs ({{ jobLogs().length }})</span>
+    </div>
+    <div :if='jobLogs().length === 0' class='py-6 text-center text-xs text-zinc-400'>No logs recorded for this job.</div>
+    <div :if='jobLogs().length > 0' class='overflow-y-auto p-4 max-h-[300px] font-mono text-xs text-zinc-300 bg-[#0a0a0f] border border-zinc-800 rounded-md'>
+      <template @for='line in jobLogs()'>
+        <div class='py-0.5 break-words border-b border-zinc-900 last:border-b-0'>{{ line }}</div>
+      </template>
+    </div>
   </div>
 
   <!-- Job Result (for completed jobs with a return value) -->

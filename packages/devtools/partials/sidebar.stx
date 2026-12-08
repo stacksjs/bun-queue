@@ -21,7 +21,7 @@
       aria-label='Collapse sidebar'
       :aria-expanded='String(!collapsed())'
     >
-      <svg width='16' height='16' viewBox='0 0 16 16' fill='none' stroke='currentColor' stroke-width='1.5' stroke-linecap='round'><path d='M3 4h10M3 8h10M3 12h10'/></svg>
+      <svg aria-hidden='true' width='16' height='16' viewBox='0 0 16 16' fill='none' stroke='currentColor' stroke-width='1.5' stroke-linecap='round'><path d='M3 4h10M3 8h10M3 12h10'/></svg>
     </button>
     <button
       type='button'
@@ -29,7 +29,7 @@
       @click='closeMobile()'
       aria-label='Close navigation menu'
     >
-      <svg width='16' height='16' viewBox='0 0 16 16' fill='none' stroke='currentColor' stroke-width='1.5' stroke-linecap='round'><path d='M4 4l8 8M12 4l-8 8'/></svg>
+      <svg aria-hidden='true' width='16' height='16' viewBox='0 0 16 16' fill='none' stroke='currentColor' stroke-width='1.5' stroke-linecap='round'><path d='M4 4l8 8M12 4l-8 8'/></svg>
     </button>
   </div>
   <nav class='overflow-x-hidden overflow-y-auto flex-1 p-2' id='sidebar-nav' ref='sidebar-nav' role='navigation' aria-label='Dashboard pages'>

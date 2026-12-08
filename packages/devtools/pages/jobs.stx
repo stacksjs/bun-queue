@@ -12,7 +12,7 @@
 @section('content')
 <script client>
   useHead({ title: 'Jobs — bun-queue' })
-  import { useJobs } from '@/stores/jobs'
+  import { useQueues } from '@/stores/queues'
 
   const { connectDashboardSocket } = stx.helpers
 
@@ -29,41 +29,117 @@
 
   interface JobEvent {
     jobId: string
-    queue: string
+    queue?: string
   }
 
-  const jobsStore = useJobs()
-  const allJobs = jobsStore.data
-  const loading = jobsStore.loading
-  const storeError = derived<string>(() => jobsStore.error() || '')
+  const PAGE_SIZE = 25
+  const queuesStore = useQueues()
+
+  const jobs = state<Job[]>([])
+  const totalJobs = state<number>(0)
+  const loading = state<boolean>(true)
+  const refreshing = state<boolean>(false)
+  const loadError = state<string>('')
 
   const activeFilter = state<string>('all')
+  const selectedQueue = state<string>('')
   const searchQuery = state<string>('')
+  const pageOffset = state<number>(0)
+
   const actionError = state<string>('')
   const actionMessage = state<string>('')
   const livePaused = state<boolean>(false)
   const pendingUpdates = state<number>(0)
   const selectedKeys = state<string[]>([])
+  const confirmingBulkDelete = state<boolean>(false)
+  const wsStatus = state<string>('CLOSED')
 
-  const filteredJobs = derived<Job[]>(() => {
-    let jobs: Job[] = allJobs()
-    const filter: string = activeFilter()
-    const query: string = searchQuery().toLowerCase().trim()
+  let hasLoaded = false
+  let requestSeq = 0
 
-    if (filter !== 'all') {
-      jobs = jobs.filter((j: Job) => j.status === filter)
-    }
+  function fetchPage(): void {
+    const seq = ++requestSeq
+    if (!hasLoaded) loading.set(true)
+    else refreshing.set(true)
+    loadError.set('')
 
-    if (query) {
-      jobs = jobs.filter((j: Job) =>
-        j.name.toLowerCase().includes(query) ||
-        j.id.toLowerCase().includes(query) ||
-        j.queue.toLowerCase().includes(query)
-      )
-    }
+    const params = new URLSearchParams()
+    params.set('limit', String(PAGE_SIZE))
+    params.set('offset', String(pageOffset()))
+    params.set('includeData', 'false')
+    if (activeFilter() !== 'all') params.set('status', activeFilter())
+    if (selectedQueue()) params.set('queue', selectedQueue())
+    if (searchQuery().trim()) params.set('q', searchQuery().trim())
 
-    return jobs
-  })
+    fetch('/api/jobs?' + params.toString())
+      .then(async (res: Response) => {
+        if (!res.ok) throw new Error('HTTP ' + res.status)
+        const totalHeader = res.headers.get('X-Total-Count')
+        const data = (await res.json()) as Job[]
+        if (seq !== requestSeq) return
+        jobs.set(Array.isArray(data) ? data : [])
+        totalJobs.set(totalHeader !== null ? Number.parseInt(totalHeader, 10) || 0 : (Array.isArray(data) ? data.length : 0))
+        hasLoaded = true
+      })
+      .catch((err: unknown) => {
+        if (seq !== requestSeq) return
+        loadError.set(err instanceof Error ? err.message : 'Failed to load jobs')
+      })
+      .finally(() => {
+        if (seq === requestSeq) {
+          loading.set(false)
+          refreshing.set(false)
+        }
+      })
+  }
+
+  const debouncedSearchFetch = useDebounce(() => {
+    pageOffset.set(0)
+    selectedKeys.set([])
+    fetchPage()
+  }, 250)
+
+  function setStatusFilter(next: string): void {
+    activeFilter.set(next)
+    pageOffset.set(0)
+    selectedKeys.set([])
+    confirmingBulkDelete.set(false)
+    fetchPage()
+  }
+
+  function onQueueFilterChange(q: string): void {
+    selectedQueue.set(q)
+    pageOffset.set(0)
+    selectedKeys.set([])
+    confirmingBulkDelete.set(false)
+    fetchPage()
+  }
+
+  function onSearchInput(val: string): void {
+    searchQuery.set(val)
+    debouncedSearchFetch()
+  }
+
+  function prevPage(): void {
+    const next = Math.max(0, pageOffset() - PAGE_SIZE)
+    if (next === pageOffset()) return
+    pageOffset.set(next)
+    selectedKeys.set([])
+    fetchPage()
+  }
+
+  function nextPage(): void {
+    const next = pageOffset() + PAGE_SIZE
+    if (next >= totalJobs()) return
+    pageOffset.set(next)
+    selectedKeys.set([])
+    fetchPage()
+  }
+
+  const rangeStart = derived<number>(() => (jobs().length === 0 ? 0 : pageOffset() + 1))
+  const rangeEnd = derived<number>(() => pageOffset() + jobs().length)
+  const hasPrev = derived<boolean>(() => pageOffset() > 0)
+  const hasNext = derived<boolean>(() => pageOffset() + PAGE_SIZE < totalJobs())
 
   function jobKey(job: Job): string {
     return job.queue + '::' + job.id
@@ -72,6 +148,13 @@
   function isSelected(job: Job): boolean {
     return selectedKeys().includes(jobKey(job))
   }
+
+  const allVisibleSelected = derived<boolean>(() => {
+    const visible = jobs()
+    if (visible.length === 0) return false
+    const selected = selectedKeys()
+    return visible.every((j: Job) => selected.includes(jobKey(j)))
+  })
 
   function toggleSelect(job: Job): void {
     const key = jobKey(job)
@@ -85,12 +168,14 @@
   }
 
   function toggleSelectAll(): void {
-    const visible = filteredJobs()
-    if (selectedKeys().length >= visible.length && visible.length > 0) {
-      selectedKeys.set([])
+    const visible = jobs()
+    if (allVisibleSelected()) {
+      const visibleKeys = new Set(visible.map((j: Job) => jobKey(j)))
+      selectedKeys.set(selectedKeys().filter((k: string) => !visibleKeys.has(k)))
     }
     else {
-      selectedKeys.set(visible.map((j: Job) => jobKey(j)))
+      const merged = new Set(selectedKeys().concat(visible.map((j: Job) => jobKey(j))))
+      selectedKeys.set(Array.from(merged))
     }
   }
 
@@ -99,6 +184,10 @@
       const idx = key.indexOf('::')
       return { queue: key.slice(0, idx), id: key.slice(idx + 2) }
     })
+  }
+
+  function jobDetailUrl(job: Job): string {
+    return '/jobs/' + encodeURIComponent(job.id) + '?queue=' + encodeURIComponent(job.queue)
   }
 
   function retryJob(job: Job): void {
@@ -111,7 +200,7 @@
       .then((res: Response) => {
         if (!res.ok) throw new Error('Retry failed (HTTP ' + res.status + ')')
         actionMessage.set('Retried job ' + job.id)
-        jobsStore.refetch()
+        fetchPage()
       })
       .catch((err: unknown) => {
         actionError.set(err instanceof Error ? err.message : 'Retry failed')
@@ -134,14 +223,14 @@
       .then((r: { retried: string[] }) => {
         selectedKeys.set([])
         actionMessage.set('Retried ' + r.retried.length + ' job(s)')
-        jobsStore.refetch()
+        fetchPage()
       })
       .catch((err: unknown) => {
         actionError.set(err instanceof Error ? err.message : 'Bulk retry failed')
       })
   }
 
-  function bulkDelete(): void {
+  function confirmBulkDelete(): void {
     const items = selectedItems()
     if (items.length === 0) return
     actionError.set('')
@@ -156,21 +245,23 @@
       })
       .then((r: { deleted: string[] }) => {
         selectedKeys.set([])
+        confirmingBulkDelete.set(false)
         actionMessage.set('Deleted ' + r.deleted.length + ' job(s)')
-        jobsStore.refetch()
+        fetchPage()
       })
       .catch((err: unknown) => {
+        confirmingBulkDelete.set(false)
         actionError.set(err instanceof Error ? err.message : 'Bulk delete failed')
       })
   }
 
   function flushUpdates(): void {
     pendingUpdates.set(0)
-    jobsStore.refetch()
+    fetchPage()
   }
 
   const debouncedRefetch = useDebounce(() => {
-    jobsStore.refetch()
+    fetchPage()
   }, 500)
 
   function onJobStreamEvent(): void {
@@ -182,9 +273,9 @@
     }
   }
 
-  const wsStatus = state<string>('CLOSED')
-
   onMount((): (() => void) => {
+    fetchPage()
+
     const disconnect = connectDashboardSocket({
       channel: 'dashboard',
       onStatusChange: (s: 'OPEN' | 'CLOSED') => { wsStatus.set(s) },
@@ -197,9 +288,14 @@
         'job.delayed': onJobStreamEvent,
         'job.retried': onJobStreamEvent,
         'job.removed': (data: JobEvent) => {
-          const current: Job[] = allJobs()
-          allJobs.set(current.filter((j: Job) => j.id !== data.jobId))
-          selectedKeys.set(selectedKeys().filter((k: string) => !k.endsWith('::' + data.jobId)))
+          const current: Job[] = jobs()
+          const targetKey = data.queue ? data.queue + '::' + data.jobId : null
+          jobs.set(current.filter((j: Job) =>
+            data.queue ? !(j.queue === data.queue && j.id === data.jobId) : j.id !== data.jobId
+          ))
+          selectedKeys.set(selectedKeys().filter((k: string) =>
+            targetKey ? k !== targetKey : !k.endsWith('::' + data.jobId)
+          ))
         },
       },
     })
@@ -215,7 +311,7 @@
       <p class='mt-1 text-sm text-zinc-400'>Browse, filter, and manage job history</p>
     </div>
     <div class='flex gap-3 items-center'>
-      <div :if='wsStatus() === "OPEN"' class='flex gap-1.5 items-center'>
+      <div :if='wsStatus() === "OPEN"' class='flex gap-1.5 items-center' aria-live='polite'>
         <span class='h-1.5 w-1.5 bg-emerald-500 rounded-full animate-pulse'></span>
         <span class='text-xs text-zinc-400'>Live</span>
       </div>
@@ -230,8 +326,8 @@
   </div>
 
   <!-- Error / status banners -->
-  <div :if='storeError() || actionError()' role='alert' class='mb-4 px-4 py-2.5 text-red-300 text-sm bg-red-500/10 border border-red-500/30 rounded-lg'>
-    {{ actionError() || storeError() }}
+  <div :if='loadError() || actionError()' role='alert' class='mb-4 px-4 py-2.5 text-red-300 text-sm bg-red-500/10 border border-red-500/30 rounded-lg'>
+    {{ actionError() || loadError() }}
   </div>
   <div :if='actionMessage()' aria-live='polite' class='mb-4 px-4 py-2.5 text-emerald-300 text-sm bg-emerald-500/10 border border-emerald-500/30 rounded-lg'>
     {{ actionMessage() }}
@@ -247,24 +343,41 @@
   <!-- Toolbar -->
   <div class='flex flex-wrap gap-3 items-center mb-6'>
     <div class='flex flex-wrap gap-1 p-1 bg-[#141419] border border-zinc-800 rounded-md' ref='filter-bar' role='group' aria-label='Filter jobs by status'>
-      <button type='button' class='px-3 py-1.5 font-medium text-sm text-zinc-400 hover:text-zinc-50 hover:bg-[#1e1e26] border-none rounded duration-150 transition-all cursor-pointer filter-btn' :class='{ active: activeFilter() === "all" }' :aria-pressed='String(activeFilter() === "all")' @click='activeFilter.set("all")'>All</button>
-      <button type='button' class='px-3 py-1.5 font-medium text-sm text-zinc-400 hover:text-zinc-50 hover:bg-[#1e1e26] border-none rounded duration-150 transition-all cursor-pointer filter-btn' :class='{ active: activeFilter() === "waiting" }' :aria-pressed='String(activeFilter() === "waiting")' @click='activeFilter.set("waiting")'>Waiting</button>
-      <button type='button' class='px-3 py-1.5 font-medium text-sm text-zinc-400 hover:text-zinc-50 hover:bg-[#1e1e26] border-none rounded duration-150 transition-all cursor-pointer filter-btn' :class='{ active: activeFilter() === "active" }' :aria-pressed='String(activeFilter() === "active")' @click='activeFilter.set("active")'>Active</button>
-      <button type='button' class='px-3 py-1.5 font-medium text-sm text-zinc-400 hover:text-zinc-50 hover:bg-[#1e1e26] border-none rounded duration-150 transition-all cursor-pointer filter-btn' :class='{ active: activeFilter() === "completed" }' :aria-pressed='String(activeFilter() === "completed")' @click='activeFilter.set("completed")'>Completed</button>
-      <button type='button' class='px-3 py-1.5 font-medium text-sm text-zinc-400 hover:text-zinc-50 hover:bg-[#1e1e26] border-none rounded duration-150 transition-all cursor-pointer filter-btn' :class='{ active: activeFilter() === "failed" }' :aria-pressed='String(activeFilter() === "failed")' @click='activeFilter.set("failed")'>Failed</button>
-      <button type='button' class='px-3 py-1.5 font-medium text-sm text-zinc-400 hover:text-zinc-50 hover:bg-[#1e1e26] border-none rounded duration-150 transition-all cursor-pointer filter-btn' :class='{ active: activeFilter() === "delayed" }' :aria-pressed='String(activeFilter() === "delayed")' @click='activeFilter.set("delayed")'>Delayed</button>
-      <button type='button' class='px-3 py-1.5 font-medium text-sm text-zinc-400 hover:text-zinc-50 hover:bg-[#1e1e26] border-none rounded duration-150 transition-all cursor-pointer filter-btn' :class='{ active: activeFilter() === "paused" }' :aria-pressed='String(activeFilter() === "paused")' @click='activeFilter.set("paused")'>Paused</button>
-    </div>
-    <div class='relative flex-1 max-w-[280px] min-w-[200px]'>
-      <svg class='absolute left-3 top-1/2 text-zinc-400 pointer-events-none -translate-y-1/2' aria-hidden='true' width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><circle cx='11' cy='11' r='8'/><line x1='21' y1='21' x2='16.65' y2='16.65'/></svg>
-      <input type='text' aria-label='Search jobs' class='pl-9 pr-3 py-2 w-full text-sm text-zinc-50 bg-[#141419] border border-zinc-800 outline-none rounded-md focus:border-indigo-500 duration-150 transition-colors search-input' @model='searchQuery' placeholder='Search jobs...'>
+      <button type='button' class='px-3 py-1.5 font-medium text-sm text-zinc-400 hover:text-zinc-50 hover:bg-[#1e1e26] border-none rounded duration-150 transition-all cursor-pointer filter-btn' :class='{ active: activeFilter() === "all" }' :aria-pressed='String(activeFilter() === "all")' @click='setStatusFilter("all")'>All</button>
+      <button type='button' class='px-3 py-1.5 font-medium text-sm text-zinc-400 hover:text-zinc-50 hover:bg-[#1e1e26] border-none rounded duration-150 transition-all cursor-pointer filter-btn' :class='{ active: activeFilter() === "waiting" }' :aria-pressed='String(activeFilter() === "waiting")' @click='setStatusFilter("waiting")'>Waiting</button>
+      <button type='button' class='px-3 py-1.5 font-medium text-sm text-zinc-400 hover:text-zinc-50 hover:bg-[#1e1e26] border-none rounded duration-150 transition-all cursor-pointer filter-btn' :class='{ active: activeFilter() === "active" }' :aria-pressed='String(activeFilter() === "active")' @click='setStatusFilter("active")'>Active</button>
+      <button type='button' class='px-3 py-1.5 font-medium text-sm text-zinc-400 hover:text-zinc-50 hover:bg-[#1e1e26] border-none rounded duration-150 transition-all cursor-pointer filter-btn' :class='{ active: activeFilter() === "completed" }' :aria-pressed='String(activeFilter() === "completed")' @click='setStatusFilter("completed")'>Completed</button>
+      <button type='button' class='px-3 py-1.5 font-medium text-sm text-zinc-400 hover:text-zinc-50 hover:bg-[#1e1e26] border-none rounded duration-150 transition-all cursor-pointer filter-btn' :class='{ active: activeFilter() === "failed" }' :aria-pressed='String(activeFilter() === "failed")' @click='setStatusFilter("failed")'>Failed</button>
+      <button type='button' class='px-3 py-1.5 font-medium text-sm text-zinc-400 hover:text-zinc-50 hover:bg-[#1e1e26] border-none rounded duration-150 transition-all cursor-pointer filter-btn' :class='{ active: activeFilter() === "delayed" }' :aria-pressed='String(activeFilter() === "delayed")' @click='setStatusFilter("delayed")'>Delayed</button>
+      <button type='button' class='px-3 py-1.5 font-medium text-sm text-zinc-400 hover:text-zinc-50 hover:bg-[#1e1e26] border-none rounded duration-150 transition-all cursor-pointer filter-btn' :class='{ active: activeFilter() === "paused" }' :aria-pressed='String(activeFilter() === "paused")' @click='setStatusFilter("paused")'>Paused</button>
     </div>
 
-    <!-- Bulk actions -->
-    <div :if='selectedKeys().length > 0' class='flex gap-2 items-center ml-auto'>
+    <select
+      aria-label='Filter jobs by queue'
+      class='px-3 py-2 text-sm text-zinc-100 bg-[#141419] border border-zinc-800 outline-none rounded-md focus:border-indigo-500'
+      @change='onQueueFilterChange($event.target.value)'
+    >
+      <option value=''>All Queues</option>
+      <template @for='q in queuesStore.data()'>
+        <option :value='q.name'>{{ q.name }}</option>
+      </template>
+    </select>
+
+    <div class='relative flex-1 max-w-[260px] min-w-[180px]'>
+      <svg class='absolute left-3 top-1/2 text-zinc-400 pointer-events-none -translate-y-1/2' aria-hidden='true' width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><circle cx='11' cy='11' r='8'/><line x1='21' y1='21' x2='16.65' y2='16.65'/></svg>
+      <input type='text' aria-label='Search jobs' class='pl-9 pr-3 py-2 w-full text-sm text-zinc-50 bg-[#141419] border border-zinc-800 outline-none rounded-md focus:border-indigo-500 duration-150 transition-colors search-input' :value='searchQuery()' @input='onSearchInput($event.target.value)' placeholder='Search jobs...'>
+    </div>
+
+    <!-- Bulk actions with inline delete confirmation -->
+    <div :if='selectedKeys().length > 0' class='flex flex-wrap gap-2 items-center ml-auto'>
       <span class='text-xs text-zinc-400'>{{ selectedKeys().length }} selected</span>
       <button type='button' @click='bulkRetry()' class='px-3 py-1.5 font-medium text-amber-300 text-xs bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/30 rounded-md cursor-pointer'>Bulk Retry</button>
-      <button type='button' @click='bulkDelete()' class='px-3 py-1.5 font-medium text-red-300 text-xs bg-red-500/15 hover:bg-red-500/25 border border-red-500/30 rounded-md cursor-pointer'>Bulk Delete</button>
+      <button :if='!confirmingBulkDelete()' type='button' @click='confirmingBulkDelete.set(true)' class='px-3 py-1.5 font-medium text-red-300 text-xs bg-red-500/15 hover:bg-red-500/25 border border-red-500/30 rounded-md cursor-pointer'>Bulk Delete</button>
+      <div :if='confirmingBulkDelete()' class='inline-flex gap-2 items-center px-2.5 py-1 text-red-300 text-xs bg-red-500/10 border border-red-500/30 rounded-md'>
+        <span>Delete {{ selectedKeys().length }}?</span>
+        <button type='button' @click='confirmBulkDelete()' class='px-2 py-0.5 text-white bg-red-600 hover:bg-red-500 border-none rounded cursor-pointer'>Confirm</button>
+        <button type='button' @click='confirmingBulkDelete.set(false)' class='px-2 py-0.5 text-zinc-300 bg-zinc-800 hover:bg-zinc-700 border-none rounded cursor-pointer'>Cancel</button>
+      </div>
     </div>
   </div>
 
@@ -272,16 +385,16 @@
   <div class='overflow-hidden bg-[#141419] border border-zinc-800 rounded-lg' ref='table-container'>
     <div :if='loading()' class='py-12 text-center text-sm text-zinc-400'>Loading jobs...</div>
 
-    <div :if='!loading() && filteredJobs().length === 0'>
+    <div :if='!loading() && jobs().length === 0'>
       <EmptyState icon='search' title='No jobs found' message='Try adjusting your search or filters.' />
     </div>
 
-    <div :if='!loading() && filteredJobs().length > 0' class='overflow-x-auto'>
+    <div :if='!loading() && jobs().length > 0' class='overflow-x-auto'>
       <table class='w-full border-collapse'>
         <thead>
           <tr>
             <th class='px-3 py-2.5 w-8 bg-[#141419] border-b border-zinc-800'>
-              <input type='checkbox' aria-label='Select all visible jobs' :checked='selectedKeys().length > 0 && selectedKeys().length === filteredJobs().length' @change='toggleSelectAll()'>
+              <input type='checkbox' aria-label='Select all visible jobs' :checked='allVisibleSelected()' @change='toggleSelectAll()'>
             </th>
             <th class='px-4 py-2.5 font-medium text-[0.6875rem] text-left text-zinc-400 tracking-wide uppercase bg-[#141419] border-b border-zinc-800'>Name</th>
             <th class='px-4 py-2.5 font-medium text-[0.6875rem] text-left text-zinc-400 tracking-wide uppercase bg-[#141419] border-b border-zinc-800'>ID</th>
@@ -293,14 +406,16 @@
           </tr>
         </thead>
         <tbody>
-          <template @for='job in filteredJobs()'>
+          <template @for='job in jobs()'>
             <tr class='hover:bg-[#1e1e26]'>
               <td class='px-3 py-2.5 border-b border-zinc-800'>
                 <input type='checkbox' :aria-label='"Select job " + job.id' :checked='isSelected(job)' @change='toggleSelect(job)'>
               </td>
               <td class='px-4 py-2.5 font-medium text-sm text-zinc-50 border-b border-zinc-800'>{{ job.name }}</td>
               <td class='px-4 py-2.5 font-mono text-xs text-zinc-400 border-b border-zinc-800'>{{ job.id }}</td>
-              <td class='px-4 py-2.5 text-sm text-zinc-400 border-b border-zinc-800'>{{ job.queue }}</td>
+              <td class='px-4 py-2.5 text-sm text-zinc-300 border-b border-zinc-800'>
+                <StxLink :to='"/queues/" + encodeURIComponent(job.queue)' class='no-underline text-zinc-300 hover:text-indigo-400 hover:underline'>{{ job.queue }}</StxLink>
+              </td>
               <td class='px-4 py-2.5 border-b border-zinc-800'>
                 <span class='inline-flex items-center px-2 py-0.5 font-medium text-[0.6875rem] rounded-full' :class='badgeClass(job.status)'>{{ job.status }}</span>
               </td>
@@ -308,12 +423,34 @@
               <td class='px-4 py-2.5 text-xs text-zinc-400 border-b border-zinc-800'>{{ formatTime(job.completedAt || job.failedAt || job.processedAt || job.createdAt) }}</td>
               <td class='px-4 py-2.5 text-right whitespace-nowrap border-b border-zinc-800'>
                 <button :if='job.status === "failed" || job.status === "stalled"' type='button' @click='retryJob(job)' class='mr-3 font-medium text-amber-400 text-xs hover:text-amber-300 bg-transparent border-none duration-150 transition-colors cursor-pointer'>Retry</button>
-                <StxLink :to='"/jobs/" + encodeURIComponent(job.id)' class='font-medium no-underline text-indigo-400 text-xs hover:text-indigo-300 hover:underline duration-150 transition-colors'>View Details</StxLink>
+                <StxLink :to='jobDetailUrl(job)' class='font-medium no-underline text-indigo-400 text-xs hover:text-indigo-300 hover:underline duration-150 transition-colors'>View Details</StxLink>
               </td>
             </tr>
           </template>
         </tbody>
       </table>
+    </div>
+
+    <!-- Pagination Bar -->
+    <div :if='!loading() && totalJobs() > 0' class='flex flex-wrap gap-3 items-center justify-between px-4 py-3 text-xs text-zinc-400 bg-[#141419] border-t border-zinc-800'>
+      <div class='flex gap-2 items-center tabular-nums'>
+        <span>Showing {{ rangeStart() }}–{{ rangeEnd() }} of {{ totalJobs() }}</span>
+        <span :if='refreshing()' class='text-indigo-400'>(updating...)</span>
+      </div>
+      <div class='flex gap-2 items-center'>
+        <button
+          type='button'
+          :disabled='!hasPrev()'
+          @click='prevPage()'
+          class='px-3 py-1.5 font-medium text-xs text-zinc-300 bg-[#1e1e26] border border-zinc-800 rounded-md hover:border-indigo-500 disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed'
+        >Previous</button>
+        <button
+          type='button'
+          :disabled='!hasNext()'
+          @click='nextPage()'
+          class='px-3 py-1.5 font-medium text-xs text-zinc-300 bg-[#1e1e26] border border-zinc-800 rounded-md hover:border-indigo-500 disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed'
+        >Next</button>
+      </div>
     </div>
   </div>
 </div>

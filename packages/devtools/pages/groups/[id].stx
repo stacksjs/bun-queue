@@ -5,7 +5,7 @@
 @section('content')
 <script client>
   useHead({ title: 'Group Details — bun-queue' })
-  const { formatTime, safeDecodeParam } = stx.helpers
+  const { formatTime, safeDecodeParam, connectDashboardSocket } = stx.helpers
 
   interface GroupData {
     name?: string
@@ -22,6 +22,7 @@
 
   interface GroupJob {
     id: string
+    queue?: string
     name?: string
     status: string
     createdAt?: string
@@ -44,14 +45,21 @@
   const jobs = state<GroupJob[]>([])
   const loading = state<boolean>(true)
   const errorMessage = state<string>('')
+  const wsStatus = state<string>('CLOSED')
+
+  let groupSeq = 0
+  let jobsSeq = 0
+  let hasLoadedJobs = false
 
   function loadGroup(id: string): void {
+    const seq = ++groupSeq
     fetch('/api/groups/' + encodeURIComponent(id))
       .then((res: Response) => {
         if (!res.ok) throw new Error(res.status === 404 ? 'Group not found' : 'HTTP ' + res.status)
         return res.json()
       })
       .then((group: GroupData) => {
+        if (seq !== groupSeq) return
         groupName.set(group.name || id)
         useTitle((group.name || id) + ' — bun-queue')
 
@@ -66,28 +74,62 @@
         errorMessage.set('')
       })
       .catch((e: unknown) => {
+        if (seq !== groupSeq) return
         errorMessage.set(e instanceof Error ? e.message : 'Failed to load group')
       })
   }
 
   function loadJobs(id: string): void {
-    loading.set(true)
+    const seq = ++jobsSeq
+    if (!hasLoadedJobs) loading.set(true)
     fetch('/api/groups/' + encodeURIComponent(id) + '/jobs')
       .then((res: Response) => {
         if (!res.ok) throw new Error('HTTP ' + res.status)
         return res.json()
       })
-      .then((data: GroupJob[]) => { jobs.set(data || []) })
+      .then((data: GroupJob[]) => {
+        if (seq !== jobsSeq) return
+        jobs.set(data || [])
+        hasLoadedJobs = true
+      })
       .catch((e: unknown) => { console.error('Failed to load group jobs:', e) })
-      .finally(() => { loading.set(false) })
+      .finally(() => {
+        if (seq === jobsSeq) loading.set(false)
+      })
   }
+
+  function jobLink(job: GroupJob): string {
+    return '/jobs/' + encodeURIComponent(job.id) + (job.queue ? '?queue=' + encodeURIComponent(job.queue) : '')
+  }
+
+  const debouncedReload = useDebounce(() => {
+    const id = activeGroupId()
+    if (!id) return
+    loadGroup(id)
+    loadJobs(id)
+  }, 500)
 
   effect(() => {
     const id = activeGroupId()
     if (!id) return
+    hasLoadedJobs = false
     groupName.set(id)
     loadGroup(id)
     loadJobs(id)
+  })
+
+  onMount((): (() => void) => {
+    const disconnect = connectDashboardSocket({
+      channel: 'dashboard',
+      onStatusChange: (s: 'OPEN' | 'CLOSED') => { wsStatus.set(s) },
+      events: {
+        'job.added': debouncedReload,
+        'job.completed': debouncedReload,
+        'job.failed': debouncedReload,
+        'group.removed': debouncedReload,
+      },
+    })
+    return () => { disconnect() }
   })
 </script>
 
@@ -174,7 +216,7 @@
               </td>
               <td class='px-3 py-2.5 text-xs text-zinc-400 border-b border-zinc-800'>{{ formatTime(job.updatedAt || job.createdAt) }}</td>
               <td class='px-3 py-2.5 text-[0.8125rem] border-b border-zinc-800'>
-                <StxLink :to='"/jobs/" + encodeURIComponent(job.id)' class='no-underline text-indigo-400 hover:underline'>View</StxLink>
+                <StxLink :to='jobLink(job)' class='no-underline text-indigo-400 hover:underline'>View</StxLink>
               </td>
             </tr>
           </template>

@@ -66,6 +66,7 @@
   }
 
   const depsStore = useDependencies()
+  const { connectDashboardSocket } = stx.helpers
 
   let simulation: any = null
 
@@ -151,7 +152,16 @@
     node.append('circle')
       .attr('class', 'node-circle')
       .attr('r', 12)
+      .attr('tabindex', '0')
+      .attr('role', 'button')
+      .attr('aria-label', (d: GraphNode) => 'Inspect job ' + (d.name || d.id) + ' (' + (d.status || 'waiting') + ')')
       .attr('fill', (d: GraphNode) => getStatusColor(d.status))
+      .on('keydown', function(event: KeyboardEvent, d: GraphNode) {
+        if ((event.key === 'Enter' || event.key === ' ') && d.id) {
+          event.preventDefault()
+          navigate('/jobs/' + encodeURIComponent(d.id))
+        }
+      })
       .on('mouseover', function(event: MouseEvent, d: GraphNode) {
         d3.select(this).attr('r', 16).attr('stroke-width', 3)
         tooltipName.set(d.name || d.label || 'Job')
@@ -226,6 +236,20 @@
     }
     statusMessage.set('')
     buildGraph(data)
+  })
+
+  const debouncedReload = useDebounce(() => { depsStore.refetch() }, 600)
+
+  onMount((): (() => void) => {
+    const disconnect = connectDashboardSocket({
+      channel: 'dashboard',
+      events: {
+        'job.added': debouncedReload,
+        'job.completed': debouncedReload,
+        'job.failed': debouncedReload,
+      },
+    })
+    return () => { disconnect() }
   })
 
   onDestroy(() => {

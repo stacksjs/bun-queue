@@ -11,7 +11,7 @@
 @section('content')
 <script client>
   useHead({ title: 'Queue Details — bun-queue' })
-  const { safeDecodeParam, upsertChart } = stx.helpers
+  const { safeDecodeParam, upsertChart, connectDashboardSocket } = stx.helpers
 
   interface QueueData {
     id: string
@@ -51,6 +51,11 @@
   const errorMessage = state<string>('')
   const actionMessage = state<string>('')
   const confirmingEmpty = state<boolean>(false)
+  const wsStatus = state<string>('CLOSED')
+
+  let queueSeq = 0
+  let jobsSeq = 0
+  let hasLoadedJobs = false
 
   const progressPct = derived<number>(() => {
     const total: number = statTotal()
@@ -63,12 +68,14 @@
 
   function loadQueue(qid: string): void {
     if (!qid) return
+    const seq = ++queueSeq
     fetch('/api/queues/' + encodeURIComponent(qid))
       .then((res: Response) => {
         if (!res.ok) throw new Error(res.status === 404 ? 'Queue not found' : 'HTTP ' + res.status)
         return res.json()
       })
       .then((q: QueueData) => {
+        if (seq !== queueSeq) return
         queueName.set(q.name || qid)
         queueStatus.set(q.status || 'active')
         statTotal.set(q.jobCount || 0)
@@ -79,26 +86,31 @@
         errorMessage.set('')
       })
       .catch((e: unknown) => {
+        if (seq !== queueSeq) return
         errorMessage.set(e instanceof Error ? e.message : 'Failed to load queue')
       })
   }
 
   function loadJobs(qid: string): void {
     if (!qid) return
-    loading.set(true)
+    const seq = ++jobsSeq
+    if (!hasLoadedJobs) loading.set(true)
     fetch('/api/jobs?queue=' + encodeURIComponent(qid))
       .then((res: Response) => {
         if (!res.ok) throw new Error('HTTP ' + res.status)
         return res.json()
       })
       .then((data: QueueJob[]) => {
+        if (seq !== jobsSeq) return
         jobs.set(data || [])
+        hasLoadedJobs = true
       })
       .catch((e: unknown) => {
+        if (seq !== jobsSeq) return
         errorMessage.set(e instanceof Error ? e.message : 'Failed to load jobs')
       })
       .finally(() => {
-        loading.set(false)
+        if (seq === jobsSeq) loading.set(false)
       })
   }
 
@@ -207,13 +219,38 @@
       })
   }
 
+  const debouncedRefresh = useDebounce(() => { refreshAll() }, 500)
+
   effect(() => {
     const qid = activeQueueId()
     if (!qid) return
+    hasLoadedJobs = false
     queueName.set(qid)
     loadQueue(qid)
     loadJobs(qid)
     loadThroughput(qid)
+  })
+
+  onMount((): (() => void) => {
+    const onQueueEvent = (ev: { queue?: string }): void => {
+      if (!ev?.queue || ev.queue === activeQueueId()) {
+        debouncedRefresh()
+      }
+    }
+    const disconnect = connectDashboardSocket({
+      channel: 'dashboard',
+      onStatusChange: (s: 'OPEN' | 'CLOSED') => { wsStatus.set(s) },
+      events: {
+        'job.added': onQueueEvent,
+        'job.active': onQueueEvent,
+        'job.completed': onQueueEvent,
+        'job.failed': onQueueEvent,
+        'job.removed': onQueueEvent,
+        'queue.paused': onQueueEvent,
+        'queue.resumed': onQueueEvent,
+      },
+    })
+    return () => { disconnect() }
   })
 
   onDestroy(() => {
@@ -229,10 +266,14 @@
 
   <div class='flex flex-wrap gap-4 items-center justify-between mb-6'>
     <div>
-      <h1 class='flex gap-3 items-center font-semibold text-xl text-zinc-50'>
+      <h1 class='flex flex-wrap gap-3 items-center font-semibold text-xl text-zinc-50'>
         <span>{{ queueName() }}</span>
         <span class='inline-flex items-center px-2 py-0.5 font-medium text-[0.6875rem] rounded-full' :class='queueBadgeClass(queueStatus())'>
           {{ queueStatus() }}
+        </span>
+        <span :if='wsStatus() === "OPEN"' class='inline-flex gap-1.5 items-center font-normal text-xs text-zinc-400'>
+          <span class='h-1.5 w-1.5 bg-emerald-500 rounded-full animate-pulse'></span>
+          Live
         </span>
       </h1>
       <p class='mt-1 text-[0.8125rem] text-zinc-400'>Queue details, operational controls, and job history</p>
@@ -338,7 +379,7 @@
               <td class='px-3 py-2.5 text-xs text-zinc-400 border-b border-zinc-800'>{{ formatTime(job.createdAt) }}</td>
               <td class='px-3 py-2.5 font-mono tabular-nums text-right text-xs text-zinc-400 border-b border-zinc-800'>{{ formatDuration(job.duration) }}</td>
               <td class='px-3 py-2.5 text-[0.8125rem] border-b border-zinc-800'>
-                <StxLink :to='"/jobs/" + encodeURIComponent(job.id)' class='no-underline text-indigo-400 hover:underline'>View</StxLink>
+                <StxLink :to='"/jobs/" + encodeURIComponent(job.id) + "?queue=" + encodeURIComponent(activeQueueId())' class='no-underline text-indigo-400 hover:underline'>View</StxLink>
               </td>
             </tr>
           </template>

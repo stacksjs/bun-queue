@@ -285,7 +285,17 @@ describe('bun-queue-dashboard', () => {
         expect(src).not.toContain('__BQ_WS_URL')
         expect(src).not.toMatch(/:class=['"][^'"]*\{\s*\}[^'"]*===/)
         expect(src).not.toMatch(/confirm\(/)
+        expect(src).not.toMatch(/\bsetInterval\s*\(/)
+        expect(src).not.toMatch(/\bdocument\./)
+        expect(src).not.toMatch(/\bwindow\./)
+        expect(src).not.toMatch(/\blocalStorage\./)
       }
+
+      // Realtime helper must authenticate via subprotocol, never URL ?token= query string
+      const realtimeSrc = readFileSync(join(root, 'functions', 'realtime.ts'), 'utf8')
+      expect(realtimeSrc).toContain('bun-queue-token.')
+      expect(realtimeSrc).not.toContain('?token=')
+      expect(realtimeSrc).not.toContain('&token=')
     })
   })
 })

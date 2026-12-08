@@ -23,10 +23,12 @@
   }
 
   const groupsStore = useGroups()
+  const { connectDashboardSocket } = stx.helpers
   const allGroups = groupsStore.data
   const loading = groupsStore.loading
   const errorMessage = derived<string>(() => groupsStore.error() || '')
   const searchQuery = state<string>('')
+  const wsStatus = state<string>('CLOSED')
 
   const filteredGroups = derived<Group[]>(() => {
     const query: string = searchQuery().toLowerCase().trim()
@@ -44,29 +46,52 @@
   function loadGroups(): void {
     groupsStore.refetch()
   }
+
+  const debouncedReload = useDebounce(() => { groupsStore.refetch() }, 500)
+
+  onMount((): (() => void) => {
+    const disconnect = connectDashboardSocket({
+      channel: 'dashboard',
+      onStatusChange: (s: 'OPEN' | 'CLOSED') => { wsStatus.set(s) },
+      events: {
+        'group.created': debouncedReload,
+        'group.removed': debouncedReload,
+        'job.added': debouncedReload,
+        'job.completed': debouncedReload,
+        'job.failed': debouncedReload,
+      },
+    })
+    return () => { disconnect() }
+  })
 </script>
 
 <div class='mx-auto p-6 max-w-[1200px]'>
   <div class='flex flex-wrap gap-4 items-center justify-between mb-6'>
     <div>
       <h1 class='font-semibold text-xl text-zinc-50'>Job Groups</h1>
-      <p class='mt-1 text-[0.8125rem] text-zinc-500'>Browse and manage job groups</p>
+      <p class='mt-1 text-[0.8125rem] text-zinc-400'>Browse and manage job groups</p>
     </div>
-    <div class='flex gap-3 items-center'>
+    <div class='flex flex-wrap gap-3 items-center'>
+      <div :if='wsStatus() === "OPEN"' class='flex gap-1.5 items-center' aria-live='polite'>
+        <span class='h-1.5 w-1.5 bg-emerald-500 rounded-full animate-pulse'></span>
+        <span class='text-xs text-zinc-400'>Live</span>
+      </div>
       <div class='relative'>
-        <svg class='absolute left-3 top-1/2 text-zinc-500 pointer-events-none -translate-y-1/2' width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><circle cx='11' cy='11' r='8'/><line x1='21' y1='21' x2='16.65' y2='16.65'/></svg>
+        <svg aria-hidden='true' class='absolute left-3 top-1/2 text-zinc-400 pointer-events-none -translate-y-1/2' width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><circle cx='11' cy='11' r='8'/><line x1='21' y1='21' x2='16.65' y2='16.65'/></svg>
         <input
           type='text'
-          class='pl-9 pr-3 py-2 w-[260px] text-[0.8125rem] text-zinc-50 placeholder:text-zinc-500 bg-[#141419] border border-zinc-800 outline-none rounded-md focus:border-indigo-500 duration-150 transition-colors'
+          aria-label='Search groups'
+          class='pl-9 pr-3 py-2 w-[260px] text-[0.8125rem] text-zinc-50 placeholder:text-zinc-400 bg-[#141419] border border-zinc-800 outline-none rounded-md focus:border-indigo-500 duration-150 transition-colors'
           placeholder='Search groups...'
           @input='searchQuery.set($event.target.value)'
         >
       </div>
       <button
-        class='inline-flex gap-1.5 items-center px-3 py-2 font-medium text-[0.8125rem] text-zinc-400 hover:text-zinc-50 bg-[#1e1e26] border border-zinc-800 rounded-md hover:border-indigo-500 duration-150 transition-all cursor-pointer'
+        type='button'
+        class='inline-flex gap-1.5 items-center px-3 py-2 font-medium text-[0.8125rem] text-zinc-300 hover:text-zinc-50 bg-[#1e1e26] border border-zinc-800 rounded-md hover:border-indigo-500 duration-150 transition-all cursor-pointer'
         @click='loadGroups()'
       >
-        <svg width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><polyline points='23 4 23 10 17 10'/><path d='M20.49 15a9 9 0 1 1-2.12-9.36L23 10'/></svg>
+        <svg aria-hidden='true' width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><polyline points='23 4 23 10 17 10'/><path d='M20.49 15a9 9 0 1 1-2.12-9.36L23 10'/></svg>
         Refresh
       </button>
     </div>
@@ -74,12 +99,12 @@
 
   <div>
     <!-- Loading state -->
-    <div :show='loading()' class='py-12 text-[0.8125rem] text-center text-zinc-500'>
+    <div :show='loading()' class='py-12 text-[0.8125rem] text-center text-zinc-400'>
       Loading groups...
     </div>
 
     <!-- Error state -->
-    <div :show='!loading() && errorMessage()' class='py-12 text-[0.8125rem] text-center text-zinc-500'>
+    <div :show='!loading() && errorMessage()' role='alert' class='py-12 text-[0.8125rem] text-center text-red-300'>
       {{ errorMessage() }}
     </div>
 
@@ -100,23 +125,23 @@
           <div class='flex flex-wrap gap-4 mb-4'>
             <div class='flex gap-1.5 items-center text-xs'>
               <span class='shrink-0 h-1.5 w-1.5 bg-indigo-500 rounded-full'></span>
-              <span class='text-zinc-500'>Active</span>
-              <span class='font-semibold tabular-nums text-zinc-400'>{{ group.active || group.activeJobs || 0 }}</span>
+              <span class='text-zinc-400'>Active</span>
+              <span class='font-semibold tabular-nums text-zinc-200'>{{ group.active || group.activeJobs || 0 }}</span>
             </div>
             <div class='flex gap-1.5 items-center text-xs'>
               <span class='shrink-0 h-1.5 w-1.5 bg-emerald-500 rounded-full'></span>
-              <span class='text-zinc-500'>Completed</span>
-              <span class='font-semibold tabular-nums text-zinc-400'>{{ group.completed || group.completedJobs || 0 }}</span>
+              <span class='text-zinc-400'>Completed</span>
+              <span class='font-semibold tabular-nums text-zinc-200'>{{ group.completed || group.completedJobs || 0 }}</span>
             </div>
             <div class='flex gap-1.5 items-center text-xs'>
               <span class='shrink-0 h-1.5 w-1.5 bg-red-500 rounded-full'></span>
-              <span class='text-zinc-500'>Failed</span>
-              <span class='font-semibold tabular-nums text-zinc-400'>{{ group.failed || group.failedJobs || 0 }}</span>
+              <span class='text-zinc-400'>Failed</span>
+              <span class='font-semibold tabular-nums text-zinc-200'>{{ group.failed || group.failedJobs || 0 }}</span>
             </div>
           </div>
 
           <div class='flex justify-end mt-auto pt-3 border-t border-zinc-800'>
-            <StxLink :to='"/groups/" + encodeURIComponent(group.id || group.name)' class='font-medium no-underline text-[0.8125rem] text-indigo-500 hover:text-indigo-400 hover:underline duration-150 transition-colors'>View Details &rarr;</StxLink>
+            <StxLink :to='"/groups/" + encodeURIComponent(group.id || group.name)' class='font-medium no-underline text-[0.8125rem] text-indigo-400 hover:text-indigo-300 hover:underline duration-150 transition-colors'>View Details &rarr;</StxLink>
           </div>
         </div>
       </template>

@@ -13,7 +13,7 @@
 @section('content')
 <script client>
   useHead({ title: 'Batch Details — bun-queue' })
-  const { formatTime, formatDuration, safeDecodeParam } = stx.helpers
+  const { formatTime, formatDuration, safeDecodeParam, connectDashboardSocket } = stx.helpers
 
   interface BatchData {
     id: string
@@ -32,6 +32,7 @@
 
   interface BatchJob {
     id: string
+    queue?: string
     name?: string
     status: string
     attempts?: number
@@ -56,6 +57,11 @@
   const jobs = state<BatchJob[]>([])
   const loading = state<boolean>(true)
   const errorMessage = state<string>('')
+  const wsStatus = state<string>('CLOSED')
+
+  let batchSeq = 0
+  let jobsSeq = 0
+  let hasLoadedJobs = false
 
   const pendingJobs = derived<number>(() =>
     Math.max(0, totalJobs() - processedJobs() - failedJobs())
@@ -73,12 +79,14 @@
   })
 
   function loadBatch(id: string): void {
+    const seq = ++batchSeq
     fetch('/api/batches/' + encodeURIComponent(id))
       .then((res: Response) => {
         if (!res.ok) throw new Error(res.status === 404 ? 'Batch not found' : 'HTTP ' + res.status)
         return res.json()
       })
       .then((batch: BatchData) => {
+        if (seq !== batchSeq) return
         batchName.set(batch.name || 'Batch ' + batch.id)
         batchStatus.set(batch.status || 'pending')
         useTitle((batch.name || 'Batch ' + batch.id) + ' — bun-queue')
@@ -93,27 +101,65 @@
         errorMessage.set('')
       })
       .catch((e: unknown) => {
+        if (seq !== batchSeq) return
         errorMessage.set(e instanceof Error ? e.message : 'Failed to load batch')
       })
   }
 
   function loadJobs(id: string): void {
-    loading.set(true)
+    const seq = ++jobsSeq
+    if (!hasLoadedJobs) loading.set(true)
     fetch('/api/batches/' + encodeURIComponent(id) + '/jobs')
       .then((res: Response) => {
         if (!res.ok) throw new Error('HTTP ' + res.status)
         return res.json()
       })
-      .then((data: BatchJob[]) => { jobs.set(data || []) })
+      .then((data: BatchJob[]) => {
+        if (seq !== jobsSeq) return
+        jobs.set(data || [])
+        hasLoadedJobs = true
+      })
       .catch((e: unknown) => { console.error('Failed to load batch jobs:', e) })
-      .finally(() => { loading.set(false) })
+      .finally(() => {
+        if (seq === jobsSeq) loading.set(false)
+      })
   }
 
-  effect(() => {
+  function jobLink(job: BatchJob): string {
+    return '/jobs/' + encodeURIComponent(job.id) + (job.queue ? '?queue=' + encodeURIComponent(job.queue) : '')
+  }
+
+  const debouncedReload = useDebounce(() => {
     const id = activeBatchId()
     if (!id) return
     loadBatch(id)
     loadJobs(id)
+  }, 400)
+
+  effect(() => {
+    const id = activeBatchId()
+    if (!id) return
+    hasLoadedJobs = false
+    loadBatch(id)
+    loadJobs(id)
+  })
+
+  onMount((): (() => void) => {
+    const onBatchEvent = (ev: { batchId?: string }): void => {
+      if (!ev?.batchId || ev.batchId === activeBatchId()) {
+        debouncedReload()
+      }
+    }
+    const disconnect = connectDashboardSocket({
+      channel: 'dashboard',
+      onStatusChange: (s: 'OPEN' | 'CLOSED') => { wsStatus.set(s) },
+      events: {
+        'batch.progress': onBatchEvent,
+        'batch.completed': onBatchEvent,
+        'batch.failed': onBatchEvent,
+      },
+    })
+    return () => { disconnect() }
   })
 </script>
 
@@ -228,7 +274,7 @@
               <td class='px-3 py-2.5 text-xs text-zinc-400 border-b border-zinc-800'>{{ formatTime(job.createdAt) }}</td>
               <td class='px-3 py-2.5 font-mono tabular-nums text-right text-xs text-zinc-400 border-b border-zinc-800'>{{ formatDuration(job.duration) }}</td>
               <td class='px-3 py-2.5 text-[0.8125rem] border-b border-zinc-800'>
-                <StxLink :to='"/jobs/" + encodeURIComponent(job.id)' class='no-underline text-indigo-400 hover:underline'>View</StxLink>
+                <StxLink :to='jobLink(job)' class='no-underline text-indigo-400 hover:underline'>View</StxLink>
               </td>
             </tr>
           </template>
