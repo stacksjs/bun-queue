@@ -62,7 +62,7 @@ export class WorkCoordinator {
   private readonly logger = createLogger('coordinator')
 
   private pollTimer: ReturnType<typeof setInterval> | null = null
-  private pollInFlight = false
+  private pollInFlight: Promise<void> | null = null
   private running = false
   private workers = 1
 
@@ -103,6 +103,10 @@ export class WorkCoordinator {
     if (this.pollTimer) {
       clearInterval(this.pollTimer)
       this.pollTimer = null
+    }
+
+    if (this.pollInFlight) {
+      await this.pollInFlight.catch(() => {})
     }
 
     await this.unregisterInstance()
@@ -162,17 +166,20 @@ export class WorkCoordinator {
 
     this.pollTimer = setInterval(() => {
       if (!this.running || this.pollInFlight) return
-      this.pollInFlight = true
-      void (async () => {
+      let run!: Promise<void>
+      run = (async () => {
         try {
           await this.sendHeartbeat()
           if (!this.running) return
           await this.coordinateWork()
         }
         finally {
-          this.pollInFlight = false
+          if (this.pollInFlight === run) {
+            this.pollInFlight = null
+          }
         }
       })()
+      this.pollInFlight = run
     }, this.pollInterval)
 
     if (typeof this.pollTimer.unref === 'function') {
@@ -201,6 +208,8 @@ export class WorkCoordinator {
       }
 
       if (!this.running) return
+      // Re-add to instances set so a transient pause/TTL expiry never permanently evicts this node
+      await this.redisClient.send('SADD', [this.getInstancesKey(), this.instanceId])
       await this.redisClient.send('SET', [
         this.getInstanceKey(this.instanceId),
         JSON.stringify(info),
@@ -236,7 +245,6 @@ export class WorkCoordinator {
       for (const id of instanceIds) {
         const infoJson = await this.redisClient.get(this.getInstanceKey(id))
         if (!infoJson) {
-          // Prune expired dead instance IDs from the set so it never leaks
           await this.redisClient.send('SREM', [instancesKey, id])
           await this.redisClient.send('DEL', [this.getAssignmentKey(id)])
           continue
@@ -254,7 +262,6 @@ export class WorkCoordinator {
 
       if (activeInstances.length === 0) return
 
-      // Sort deterministically so distribution is reproducible
       activeInstances.sort((a, b) => a.id.localeCompare(b.id))
 
       // Calculate target cluster workers from queue backlog (minimum 1 worker per active instance)
@@ -292,7 +299,8 @@ export class WorkCoordinator {
   }
 
   /**
-   * Calculate proportional worker distribution across active instances with loop safety.
+   * Calculate fair proportional worker distribution using largest-remainder allocation
+   * against the constant target budget (never skewing earlier nodes).
    */
   calculateWorkerDistribution(instances: InstanceInfo[], totalWorkers: number): Record<string, number> {
     const distribution: Record<string, number> = {}
@@ -305,34 +313,37 @@ export class WorkCoordinator {
     const totalCapacity = instances.reduce((sum, inst) => sum + Math.max(1, inst.maxWorkers), 0)
     if (totalCapacity === 0) return distribution
 
-    let remainingWorkers = Math.min(target, totalCapacity)
+    const budget = Math.min(target, totalCapacity)
+    let assignedTotal = 0
 
-    // First pass: proportional allocation
+    // First pass: exact proportional floor using constant `budget` (not shrinking remainder!)
+    const remainders: Array<{ instance: InstanceInfo, remainder: number }> = []
     for (const instance of instances) {
       const cap = Math.max(1, instance.maxWorkers)
-      const share = Math.floor((cap / totalCapacity) * remainingWorkers)
-      const assigned = Math.min(cap, share)
+      const exact = (cap / totalCapacity) * budget
+      const assigned = Math.min(cap, Math.floor(exact))
       distribution[instance.id] = assigned
-      remainingWorkers -= assigned
+      assignedTotal += assigned
+      remainders.push({ instance, remainder: exact - assigned })
     }
 
-    // Second pass: assign remaining workers to instances with available headroom
+    let remainingWorkers = budget - assignedTotal
+
+    // Second pass: distribute leftover workers by largest fractional remainder (then available headroom)
+    remainders.sort((a, b) => (b.remainder - a.remainder) || a.instance.id.localeCompare(b.instance.id))
+
     while (remainingWorkers > 0) {
       let madeProgress = false
-      const instancesByRoom = [...instances].sort(
-        (a, b) => (b.maxWorkers - (distribution[b.id] || 0)) - (a.maxWorkers - (distribution[a.id] || 0)),
-      )
-
-      for (const instance of instancesByRoom) {
+      for (const entry of remainders) {
         if (remainingWorkers <= 0) break
-        const current = distribution[instance.id] || 0
-        if (current < instance.maxWorkers) {
-          distribution[instance.id] = current + 1
+        const cap = Math.max(1, entry.instance.maxWorkers)
+        const current = distribution[entry.instance.id] || 0
+        if (current < cap) {
+          distribution[entry.instance.id] = current + 1
           remainingWorkers -= 1
           madeProgress = true
         }
       }
-
       if (!madeProgress) break
     }
 
@@ -345,11 +356,12 @@ export class WorkCoordinator {
       const instanceIds = await this.redisClient.send('SMEMBERS', [this.getInstancesKey()]) as string[]
       if (!instanceIds || instanceIds.length === 0) return stats
 
-      for (const id of instanceIds) {
-        const infoJson = await this.redisClient.get(this.getInstanceKey(id))
+      const infos = await Promise.all(instanceIds.map(id => this.redisClient.get(this.getInstanceKey(id))))
+      for (let i = 0; i < instanceIds.length; i++) {
+        const infoJson = infos[i]
         if (!infoJson) continue
         try {
-          stats[id] = JSON.parse(infoJson) as InstanceInfo
+          stats[instanceIds[i]] = JSON.parse(infoJson) as InstanceInfo
         }
         catch {
           // Ignore malformed entry

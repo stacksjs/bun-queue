@@ -1,8 +1,17 @@
 import type { RedisClient } from 'bun'
+import type { MetricsData } from './metrics'
 import type { Queue } from './queue'
-import type { Observable, ObservableOptions } from './types'
+import type { JobStatus, Observable, ObservableOptions } from './types'
 import { createLogger } from './logger'
 import { generateId, normalizeHash, toError } from './utils'
+
+export interface ObservableStats {
+  timestamp: number
+  queues: Record<string, {
+    counts: Record<JobStatus, number>
+    metrics: MetricsData | null
+  }>
+}
 
 export class QueueObservable {
   private readonly redisClient: RedisClient
@@ -13,10 +22,15 @@ export class QueueObservable {
   private readonly queues = new Map<string, Queue>()
   private readonly logger = createLogger('observable')
 
+  constructor(prefix: string, redisClient: RedisClient)
+  constructor(redisClient: RedisClient, prefix?: string)
   constructor(prefixOrClient: string | RedisClient, clientOrPrefix?: RedisClient | string) {
     if (typeof prefixOrClient === 'string') {
+      if (!clientOrPrefix || typeof clientOrPrefix === 'string') {
+        throw new Error('QueueObservable requires a RedisClient instance')
+      }
       this.prefix = prefixOrClient
-      this.redisClient = clientOrPrefix as RedisClient
+      this.redisClient = clientOrPrefix
     }
     else {
       this.redisClient = prefixOrClient
@@ -74,6 +88,15 @@ export class QueueObservable {
   }
 
   /**
+   * Register queue instances locally (useful after process restart before calling `startObservable`).
+   */
+  registerQueues(queues: Queue[]): void {
+    for (const queue of queues) {
+      this.queues.set(queue.name, queue)
+    }
+  }
+
+  /**
    * Start monitoring an observable with generation-fenced polling (prevents duplicate loops).
    */
   async startObservable(observableId: string): Promise<void> {
@@ -111,9 +134,14 @@ export class QueueObservable {
    * Stop monitoring an observable and invalidate any in-flight poll via generation bump.
    */
   async stopObservable(observableId: string): Promise<void> {
-    const observable = this.observables.get(observableId)
+    let observable = this.observables.get(observableId)
     if (!observable) {
-      throw new Error(`Observable ${observableId} not found`)
+      const fromRedis = await this.getObservable(observableId)
+      if (!fromRedis) {
+        throw new Error(`Observable ${observableId} not found`)
+      }
+      observable = fromRedis
+      this.observables.set(observableId, observable)
     }
 
     observable.running = false
@@ -210,14 +238,14 @@ export class QueueObservable {
       }
 
       try {
-        const stats: Record<string, any> = {
+        const stats: ObservableStats = {
           timestamp: Date.now(),
           queues: {},
         }
 
-        for (const queueName of current.queues) {
+        await Promise.all(current.queues.map(async (queueName) => {
           const queue = this.queues.get(queueName)
-          if (!queue) continue
+          if (!queue) return
 
           const [counts, metrics] = await Promise.all([
             queue.getJobCounts(),
@@ -225,9 +253,8 @@ export class QueueObservable {
           ])
 
           stats.queues[queueName] = { counts, metrics }
-        }
+        }))
 
-        // Re-check generation after awaits so stopped/removed observables never resurrect
         const latest = this.observables.get(observableId)
         if (!latest || !latest.running || this.generations.get(observableId) !== generation) {
           return
@@ -240,7 +267,6 @@ export class QueueObservable {
         this.logger.error(`Error monitoring observable ${observableId}: ${toError(err).message}`)
       }
 
-      // Only schedule next tick if still active on the exact same generation
       const after = this.observables.get(observableId)
       if (after && after.running && this.generations.get(observableId) === generation) {
         const timer = setTimeout(() => {
@@ -256,11 +282,11 @@ export class QueueObservable {
     void monitor()
   }
 
-  async getObservableStats(observableId: string): Promise<any | null> {
+  async getObservableStats(observableId: string): Promise<ObservableStats | null> {
     const raw = await this.redisClient.get(this.getObservableStatsKey(observableId))
     if (!raw) return null
     try {
-      return JSON.parse(raw)
+      return JSON.parse(raw) as ObservableStats
     }
     catch {
       return null

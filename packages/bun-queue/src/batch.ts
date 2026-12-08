@@ -88,21 +88,25 @@ export class BatchProcessor<T = any> {
       }
     }
     catch (err) {
-      // Clean up any jobs created prior to failure
+      // Full rollback of jobs AND batch metadata/set keys
       for (const job of createdJobs) {
         await this.queue.removeJob(job.id).catch(() => {})
       }
+      await this.redisClient.send('DEL', [batchKey, batchJobsKey]).catch(() => {})
+      await this.redisClient.send('SREM', [this.getBatchesSetKey(), batchId]).catch(() => {})
       throw toError(err)
     }
   }
 
   /**
-   * Atomically claim and process a batch (honoring `batchSize` chunking and `processTimeout`).
+   * Atomically claim and process a batch (honoring `batchSize` chunking and `processTimeout`
+   * with cooperative cancellation of remaining chunks on timeout).
    */
   async processBatch<R = any>(
     batchId: string,
     handler: (jobs: Job<T>[]) => Promise<R[]>,
   ): Promise<R[]> {
+    await this.queue.ensureReady()
     const batchKey = this.getBatchKey(batchId)
     const now = Date.now()
 
@@ -147,11 +151,14 @@ export class BatchProcessor<T = any> {
       ? batch.opts.processTimeout
       : undefined
 
+    let timedOut = false
     const runHandler = async (): Promise<R[]> => {
       const allResults: R[] = []
       for (let i = 0; i < jobs.length; i += chunkSize) {
+        if (timedOut) break
         const chunk = jobs.slice(i, i + chunkSize)
         const chunkResults = await handler(chunk)
+        if (timedOut) break
         allResults.push(...(Array.isArray(chunkResults) ? chunkResults : []))
 
         const progress = Math.min(100, Math.round(((i + chunk.length) / jobs.length) * 100))
@@ -166,7 +173,10 @@ export class BatchProcessor<T = any> {
     try {
       if (timeoutMs !== undefined) {
         const timeoutPromise = new Promise<never>((_, reject) => {
-          timeoutHandle = setTimeout(() => reject(new Error(`Batch ${batchId} timed out after ${timeoutMs}ms`)), timeoutMs)
+          timeoutHandle = setTimeout(() => {
+            timedOut = true
+            reject(new Error(`Batch ${batchId} timed out after ${timeoutMs}ms`))
+          }, timeoutMs)
           if (typeof timeoutHandle.unref === 'function') timeoutHandle.unref()
         })
         results = await Promise.race([runHandler(), timeoutPromise])
@@ -176,6 +186,7 @@ export class BatchProcessor<T = any> {
       }
     }
     catch (rawError) {
+      timedOut = true
       const error = toError(rawError)
       const finishedAt = Date.now()
 
@@ -200,7 +211,6 @@ export class BatchProcessor<T = any> {
       if (timeoutHandle) clearTimeout(timeoutHandle)
     }
 
-    // Mark batch & individual jobs completed OUTSIDE handler try/catch
     const finishedAt = Date.now()
     await this.redisClient.send('HSET', [
       batchKey,
@@ -221,14 +231,21 @@ export class BatchProcessor<T = any> {
   }
 
   /**
-   * Get all jobs in a batch in exact creation order.
+   * Get all jobs in a batch in exact creation order (chunked hydration).
    */
   async getBatchJobs(batchId: string): Promise<Job<T>[]> {
     const jobIds = await this.redisClient.send('LRANGE', [this.getBatchJobsKey(batchId), '0', '-1']) as string[]
     if (!jobIds || jobIds.length === 0) return []
 
-    const hydrated = await Promise.all(jobIds.map(id => this.queue.getJob(id)))
-    return hydrated.filter((j): j is Job<T> => j !== null)
+    const out: Job<T>[] = []
+    const chunkSize = 50
+    for (let i = 0; i < jobIds.length; i += chunkSize) {
+      const hydrated = await Promise.all(jobIds.slice(i, i + chunkSize).map(id => this.queue.getJob(id)))
+      for (const job of hydrated) {
+        if (job) out.push(job)
+      }
+    }
+    return out
   }
 
   /**
@@ -263,14 +280,29 @@ export class BatchProcessor<T = any> {
   }
 
   /**
-   * List all batches tracked on this queue.
+   * List all batches tracked on this queue, pruning expired/missing IDs from `:batches`.
    */
   async getAllBatches(): Promise<Batch<T>[]> {
     const batchIds = await this.redisClient.send('SMEMBERS', [this.getBatchesSetKey()]) as string[]
     if (!batchIds || batchIds.length === 0) return []
 
-    const results = await Promise.all(batchIds.map(id => this.getBatch(id)))
-    return results.filter((b): b is Batch<T> => b !== null)
+    const out: Batch<T>[] = []
+    const expiredIds: string[] = []
+    const chunkSize = 25
+    for (let i = 0; i < batchIds.length; i += chunkSize) {
+      const slice = batchIds.slice(i, i + chunkSize)
+      const results = await Promise.all(slice.map(id => this.getBatch(id)))
+      for (let j = 0; j < slice.length; j++) {
+        if (results[j]) out.push(results[j]!)
+        else expiredIds.push(slice[j])
+      }
+    }
+
+    if (expiredIds.length > 0) {
+      await this.redisClient.send('SREM', [this.getBatchesSetKey(), ...expiredIds]).catch(() => {})
+    }
+
+    return out
   }
 
   /**

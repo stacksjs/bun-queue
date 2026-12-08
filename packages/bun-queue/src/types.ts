@@ -25,14 +25,29 @@ export interface QueueConfig {
   database?: {
     path?: string
     table?: string
+    db?: any
   }
   table?: string
   prefix?: string
+  /**
+   * Format Redis keys with hash tags (`${prefix}:{${name}}`) so all keys for a
+   * queue hash to the same slot in Redis Cluster (prevents CROSSSLOT errors).
+   */
+  clusterHashTags?: boolean
   defaultJobOptions?: JobOptions
   limiter?: RateLimiter
   metrics?: {
     enabled: boolean
     collectInterval?: number
+    persistToRedis?: boolean
+  }
+  cleanup?: {
+    enabled?: boolean
+    interval?: number
+    maxAge?: number
+    maxCompleted?: number
+    maxFailed?: number
+    keepJobs?: boolean
   }
   stalledJobCheckInterval?: number
   maxStalledJobRetries?: number
@@ -71,12 +86,12 @@ export interface QueueManagerConfig {
   default?: string
   connections?: Record<string, QueueConnectionConfig>
   failed?: {
-    driver: RedisCompatibleDriverName | 'database'
+    driver: QueueDriverName
     table?: string
     prefix?: string
   }
   batching?: {
-    driver: RedisCompatibleDriverName | 'database'
+    driver: QueueDriverName
     table?: string
     prefix?: string
   }
@@ -90,12 +105,15 @@ export interface QueueConnectionConfig extends QueueConfig {
 export type { RedisClient }
 
 export type JobStatus = 'waiting' | 'active' | 'completed' | 'failed' | 'delayed' | 'paused'
+export type JobState = JobStatus | 'dependency-wait' | 'unknown'
 
 /**
  * Retry backoff, in milliseconds.
  *
  * The object form describes a strategy: `fixed` waits `delay` before every
  * retry, `exponential` doubles it each attempt (`delay * 2 ** (n - 1)`).
+ * Set `jitter: true` for full jitter `[0, delay]` or a fraction in `(0, 1]`
+ * for symmetric jitter around `delay`.
  *
  * The array form gives an explicit per-attempt schedule — `[1000, 5000, 30000]`
  * waits 1s after the first failure, 5s after the second, and 30s after the
@@ -107,6 +125,7 @@ export type BackoffOptions =
   | {
     type: 'fixed' | 'exponential'
     delay: number
+    jitter?: boolean | number
   }
   | number[]
 
@@ -130,6 +149,13 @@ export interface JobOptions {
     endDate?: Date | number
   }
   dependsOn?: string | string[]
+  /**
+   * Behavior when a prerequisite in `dependsOn` permanently fails:
+   * - `'wait'` (default): keep dependent blocked in `dependency-wait`
+   * - `'fail'`: fail the dependent job automatically
+   * - `'ignore'`: unblock the dependent job as if prerequisite completed
+   */
+  onDependencyFail?: 'wait' | 'fail' | 'ignore'
   keepJobs?: boolean
   deadLetter?: boolean | DeadLetterQueueOptions // Whether to use dead letter queue for this job
   /**
@@ -175,6 +201,13 @@ export interface QueueEvents {
   jobActive: (jobId: string) => void
   jobStalled: (jobId: string) => void
   jobDelayed: (jobId: string, delay: number) => void
+  jobRetried: (jobId: string, attemptsMade: number) => void
+  queuePaused: (queueName: string) => void
+  queueResumed: (queueName: string) => void
+  queueDrained: (queueName: string) => void
+  cronScheduled: (jobId: string, nextRunAt: number) => void
+  leaderElected: (instanceId: string, term: number) => void
+  leadershipLost: (instanceId: string) => void
   ready: () => void
   error: (error: Error) => void
   batchAdded: (batchId: string, jobIds: string[]) => void
@@ -253,4 +286,6 @@ export interface DeadLetterQueueOptions {
   processFailed?: boolean // Whether to automatically process failed jobs, defaults to false
   removeFromOriginalQueue?: boolean // Whether to remove the job from the original queue's failed list, defaults to true
   enabled?: boolean // Whether the dead letter queue is enabled by default, defaults to false
+  ttlSeconds?: number // Optional TTL in seconds for dead-lettered job hashes
+  maxSize?: number // Optional maximum number of jobs retained in the dead letter queue
 }

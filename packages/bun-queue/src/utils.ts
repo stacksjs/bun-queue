@@ -83,6 +83,7 @@ export function getRedisClient(queueConfig?: QueueConfig): RedisClient {
     return new DatabaseRedisClient({
       path: cfg.database?.path,
       table: cfg.database?.table || cfg.table,
+      db: cfg.database?.db,
     }) as unknown as RedisClient
   }
 
@@ -140,13 +141,58 @@ export function backoffDelay(backoff: BackoffOptions | undefined, attemptsMade: 
   if (!Number.isFinite(base) || base <= 0)
     return 0
 
+  let computed: number
   if (backoff.type === 'exponential') {
     const exponent = Math.min(Math.max(attemptsMade - 1, 0), 30)
     const delay = base * 2 ** exponent
-    return Number.isFinite(delay) ? Math.min(delay, MAX_BACKOFF_MS) : MAX_BACKOFF_MS
+    computed = Number.isFinite(delay) ? Math.min(delay, MAX_BACKOFF_MS) : MAX_BACKOFF_MS
+  }
+  else {
+    computed = Math.min(base, MAX_BACKOFF_MS)
   }
 
-  return Math.min(base, MAX_BACKOFF_MS)
+  if (backoff.jitter === true) {
+    return Math.floor(Math.random() * computed)
+  }
+  if (typeof backoff.jitter === 'number' && Number.isFinite(backoff.jitter) && backoff.jitter > 0) {
+    const factor = Math.min(1, backoff.jitter)
+    const spread = computed * factor
+    const jittered = computed - spread + (Math.random() * 2 * spread)
+    return Math.min(MAX_BACKOFF_MS, Math.max(0, Math.floor(jittered)))
+  }
+
+  return computed
+}
+
+let prioritySeqCounter = 0
+
+/**
+ * Encode a numeric priority (higher = processed first) + monotonic sequence number
+ * into an IEEE-754 exact integer ZSET score (lower score = popped first).
+ */
+export function encodePriorityScore(priority: number, seq?: number): number {
+  const clamped = Math.max(-1_000_000, Math.min(1_000_000, Math.floor(priority)))
+  const nextSeq = (seq ?? (prioritySeqCounter = (prioritySeqCounter + 1) % 1_000_000_000)) % 1_000_000_000
+  return (1_000_000 - clamped) * 1_000_000_000 + nextSeq
+}
+
+/**
+ * Decode the priority level back from an encoded ZSET score.
+ */
+export function decodePriorityFromScore(score: number): number {
+  return 1_000_000 - Math.floor(score / 1_000_000_000)
+}
+
+/**
+ * Safely serialize job payload data, throwing a clear error for unserializable values.
+ */
+export function safeSerializeJobData(data: unknown): string {
+  if (data === undefined) return 'null'
+  const serialized = JSON.stringify(data)
+  if (serialized === undefined) {
+    throw new TypeError('Job data must be JSON-serializable (cannot serialize top-level function or symbol)')
+  }
+  return serialized
 }
 
 /**
@@ -210,7 +256,7 @@ export interface ParsedJobHash {
  * Parses Redis hash into a job object safely.
  */
 export function parseJob(hash: Record<string, string> | null | undefined): ParsedJobHash | null {
-  if (!hash || Object.keys(hash).length === 0)
+  if (!hash || Object.keys(hash).length === 0 || !hash.id)
     return null
 
   const toOptNum = (v?: string): number | undefined => {

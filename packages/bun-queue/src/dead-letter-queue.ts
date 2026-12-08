@@ -5,10 +5,18 @@ import { Job } from './job'
 import { createLogger } from './logger'
 import { normalizeHash, toError } from './utils'
 
+export interface RepublishOptions {
+  resetRetries?: boolean
+  /** Strip stale `delay` from original options (default: true). */
+  stripDelay?: boolean
+  /** Strip stale `dependsOn` from original options (default: true). */
+  stripDependencies?: boolean
+}
+
 export class DeadLetterQueue<T = any> {
   readonly name: string
   readonly originalQueue: Queue<T>
-  readonly options: Required<DeadLetterQueueOptions>
+  readonly options: Required<Omit<DeadLetterQueueOptions, 'ttlSeconds' | 'maxSize'>> & Pick<DeadLetterQueueOptions, 'ttlSeconds' | 'maxSize'>
   private readonly logger = createLogger('dlq')
 
   constructor(queue: Queue<T>, options: DeadLetterQueueOptions = {}) {
@@ -22,6 +30,8 @@ export class DeadLetterQueue<T = any> {
       processFailed: options.processFailed ?? false,
       removeFromOriginalQueue: options.removeFromOriginalQueue ?? true,
       enabled: options.enabled ?? true,
+      ttlSeconds: options.ttlSeconds,
+      maxSize: options.maxSize,
     }
     this.name = `${queue.name}${this.options.queueSuffix}`
     this.logger.debug(`Dead letter queue ${this.name} initialized for queue ${queue.name}`)
@@ -36,7 +46,54 @@ export class DeadLetterQueue<T = any> {
   }
 
   /**
-   * Move a failed job to the dead letter queue, preserving its original options and timestamp.
+   * Return the number of jobs currently in the dead letter queue.
+   */
+  async count(): Promise<number> {
+    const len = await this.originalQueue.redisClient.send('LLEN', [this.getListKey()])
+    return Number(len) || 0
+  }
+
+  /**
+   * Fetch a single job from the dead letter queue by ID.
+   */
+  async getJob(jobId: string): Promise<Job<T> | null> {
+    const raw = await this.originalQueue.redisClient.send('HGETALL', [this.getDlqJobKey(jobId)])
+    const jobObj = normalizeHash(raw)
+    if (!jobObj) return null
+    return this.hydrateDlqJob(jobId, jobObj)
+  }
+
+  private hydrateDlqJob(jobId: string, jobObj: Record<string, string>): Job<T> {
+    const job = new Job<T>(this.originalQueue, jobId)
+    job.name = jobObj.name || this.originalQueue.name
+    try {
+      job.data = jobObj.data ? JSON.parse(jobObj.data) : ({} as T)
+    }
+    catch {
+      job.data = {} as T
+    }
+    try {
+      job.opts = jobObj.opts ? JSON.parse(jobObj.opts) : {}
+    }
+    catch {
+      job.opts = {}
+    }
+    job.failedReason = jobObj.failedReason
+    try {
+      job.stacktrace = jobObj.stacktrace ? JSON.parse(jobObj.stacktrace) : []
+    }
+    catch {
+      job.stacktrace = []
+    }
+    job.attemptsMade = Number.parseInt(jobObj.attemptsMade || '0', 10) || 0
+    job.timestamp = Number.parseInt(jobObj.originalTimestamp || jobObj.movedAt || '0', 10) || 0
+    job.finishedOn = Number.parseInt(jobObj.movedAt || '0', 10) || undefined
+    return job
+  }
+
+  /**
+   * Move a failed job to the dead letter queue, preserving its original options and timestamp,
+   * and enforcing optional `ttlSeconds` and `maxSize` bounds.
    */
   async moveToDeadLetter(job: Job<T>, reason: string): Promise<void> {
     try {
@@ -68,9 +125,23 @@ export class DeadLetterQueue<T = any> {
         String(job.timestamp || now),
       ])
 
+      if (this.options.ttlSeconds && this.options.ttlSeconds > 0) {
+        await this.originalQueue.redisClient.send('EXPIRE', [dlqJobKey, Math.ceil(this.options.ttlSeconds).toString()])
+      }
+
       // Deduplicate before pushing to DLQ list
       await this.originalQueue.redisClient.send('LREM', [dlqListKey, '0', job.id])
       await this.originalQueue.redisClient.send('LPUSH', [dlqListKey, job.id])
+
+      // Enforce optional maxSize cap, deleting evicted DLQ job hashes
+      if (this.options.maxSize !== undefined && this.options.maxSize > 0) {
+        const cap = Math.floor(this.options.maxSize)
+        const evicted = await this.originalQueue.redisClient.send('LRANGE', [dlqListKey, cap.toString(), '-1']) as string[]
+        if (evicted && evicted.length > 0) {
+          await this.originalQueue.redisClient.send('LTRIM', [dlqListKey, '0', (cap - 1).toString()])
+          await this.originalQueue.redisClient.send('DEL', evicted.map(id => this.getDlqJobKey(id)))
+        }
+      }
 
       if (this.options.removeFromOriginalQueue) {
         await this.originalQueue.removeJob(job.id)
@@ -105,32 +176,7 @@ export class DeadLetterQueue<T = any> {
         const raw = await this.originalQueue.redisClient.send('HGETALL', [this.getDlqJobKey(jobId)])
         const jobObj = normalizeHash(raw)
         if (!jobObj) return null
-
-        const job = new Job<T>(this.originalQueue, jobId)
-        job.name = jobObj.name || this.originalQueue.name
-        try {
-          job.data = jobObj.data ? JSON.parse(jobObj.data) : ({} as T)
-        }
-        catch {
-          job.data = {} as T
-        }
-        try {
-          job.opts = jobObj.opts ? JSON.parse(jobObj.opts) : {}
-        }
-        catch {
-          job.opts = {}
-        }
-        job.failedReason = jobObj.failedReason
-        try {
-          job.stacktrace = jobObj.stacktrace ? JSON.parse(jobObj.stacktrace) : []
-        }
-        catch {
-          job.stacktrace = []
-        }
-        job.attemptsMade = Number.parseInt(jobObj.attemptsMade || '0', 10) || 0
-        job.timestamp = Number.parseInt(jobObj.originalTimestamp || jobObj.movedAt || '0', 10) || 0
-        job.finishedOn = Number.parseInt(jobObj.movedAt || '0', 10) || undefined
-        return job
+        return this.hydrateDlqJob(jobId, jobObj)
       }))
 
       return hydrated.filter((j): j is Job<T> => j !== null)
@@ -142,24 +188,28 @@ export class DeadLetterQueue<T = any> {
   }
 
   /**
-   * Republish a job from the dead letter queue back to the original queue,
-   * preserving original options and clearing any stale job hash fields.
+   * Republish a job from the dead letter queue back to the original queue.
+   * Restores the job back into the DLQ list if re-enqueue fails (zero data loss)
+   * and strips stale `delay`/`dependsOn` by default.
    */
-  async republishJob(jobId: string, options: { resetRetries?: boolean } = {}): Promise<Job<T> | null> {
-    try {
-      const dlqListKey = this.getListKey()
-      const dlqJobKey = this.getDlqJobKey(jobId)
+  async republishJob(jobId: string, options: RepublishOptions = {}): Promise<Job<T> | null> {
+    const dlqListKey = this.getListKey()
+    const dlqJobKey = this.getDlqJobKey(jobId)
+    let claimedFromList = false
 
+    try {
       // Atomically claim the job from the DLQ list so concurrent republishers cannot duplicate
       const claimed = Number(await this.originalQueue.redisClient.send('LREM', [dlqListKey, '0', jobId]))
       if (claimed === 0) {
         this.logger.warn(`Job ${jobId} not found in dead letter queue ${this.name}`)
         return null
       }
+      claimedFromList = true
 
       const raw = await this.originalQueue.redisClient.send('HGETALL', [dlqJobKey])
       const jobObj = normalizeHash(raw)
       if (!jobObj) {
+        claimedFromList = false
         return null
       }
 
@@ -179,14 +229,20 @@ export class DeadLetterQueue<T = any> {
         originalOpts = {}
       }
 
+      const republishOpts: JobOptions = { ...originalOpts, jobId }
+      if (options.stripDelay !== false) {
+        delete republishOpts.delay
+      }
+      if (options.stripDependencies !== false) {
+        delete republishOpts.dependsOn
+      }
+
       // Clean any leftover original hash so stale finishedOn/failedReason cannot pollute the republished job
       await this.originalQueue.removeJob(jobId)
 
       const resetRetries = options.resetRetries ?? true
-      const newJob = await this.originalQueue.add(data, {
-        ...originalOpts,
-        jobId,
-      })
+      const newJob = await this.originalQueue.add(data, republishOpts)
+      claimedFromList = false
 
       if (!resetRetries) {
         const previousAttempts = Number.parseInt(jobObj.attemptsMade || '0', 10) || 0
@@ -206,10 +262,64 @@ export class DeadLetterQueue<T = any> {
       return newJob
     }
     catch (err) {
+      // Roll back DLQ list membership if we claimed it and failed before enqueue succeeded
+      if (claimedFromList) {
+        await this.originalQueue.redisClient.send('LPUSH', [dlqListKey, jobId]).catch(() => {})
+      }
       const error = toError(err)
       this.logger.error(`Error republishing job ${jobId} from dead letter queue ${this.name}: ${error.message}`)
       throw error
     }
+  }
+
+  /**
+   * Republish a specific batch of DLQ job IDs.
+   */
+  async republishBatch(jobIds: string[], options: RepublishOptions = {}): Promise<{ republished: number, failed: number }> {
+    let republished = 0
+    let failed = 0
+    for (const id of jobIds) {
+      try {
+        const job = await this.republishJob(id, options)
+        if (job) republished += 1
+        else failed += 1
+      }
+      catch {
+        failed += 1
+      }
+    }
+    return { republished, failed }
+  }
+
+  /**
+   * Republish up to `limit` (or all) jobs currently in the dead letter queue.
+   */
+  async republishAll(options: RepublishOptions & { limit?: number } = {}): Promise<{ republished: number, failed: number }> {
+    const end = options.limit && options.limit > 0 ? options.limit - 1 : -1
+    const jobIds = await this.originalQueue.redisClient.send('LRANGE', [
+      this.getListKey(),
+      '0',
+      end.toString(),
+    ]) as string[]
+    if (!jobIds || jobIds.length === 0) return { republished: 0, failed: 0 }
+    return this.republishBatch(jobIds, options)
+  }
+
+  /**
+   * Remove DLQ entries moved more than `maxAgeMs` milliseconds ago.
+   */
+  async pruneOlderThan(maxAgeMs: number): Promise<number> {
+    if (!Number.isFinite(maxAgeMs) || maxAgeMs < 0) return 0
+    const cutoff = Date.now() - maxAgeMs
+    const jobs = await this.getJobs()
+    let pruned = 0
+    for (const job of jobs) {
+      const movedAt = job.finishedOn ?? job.timestamp
+      if (movedAt && movedAt < cutoff) {
+        if (await this.removeJob(job.id)) pruned += 1
+      }
+    }
+    return pruned
   }
 
   /**

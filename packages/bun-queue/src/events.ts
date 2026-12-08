@@ -1,4 +1,4 @@
-import type { QueueEvents } from './types'
+import type { LogLevel, QueueEvents } from './types'
 import { EventEmitter } from 'node:events'
 import { createLogger } from './logger'
 import { toError } from './utils'
@@ -7,10 +7,13 @@ export class JobEvents extends EventEmitter {
   private readonly logger = createLogger('events')
   private readonly queueName: string
 
-  constructor(queueName: string) {
+  constructor(queueName: string, logLevel?: LogLevel) {
     super()
     this.queueName = queueName
     this.setMaxListeners(50)
+    if (logLevel) {
+      this.logger.setLevel(logLevel)
+    }
   }
 
   override on<K extends keyof QueueEvents>(event: K, listener: QueueEvents[K]): this
@@ -44,14 +47,19 @@ export class JobEvents extends EventEmitter {
   }
 
   /**
-   * Safely emit an event while isolating user listener exceptions so they
-   * cannot corrupt internal queue state transitions.
+   * Safely emit an event using `rawListeners()` so `.once()` wrappers auto-remove
+   * properly, while isolating both sync exceptions and async listener rejections.
    */
   private safeEmit(event: string, ...args: any[]): void {
-    const listeners = this.listeners(event)
+    const listeners = this.rawListeners(event)
     for (const listener of listeners) {
       try {
-        listener.apply(this, args)
+        const result = (listener as (...a: any[]) => unknown).apply(this, args)
+        if (result && typeof (result as PromiseLike<unknown>).then === 'function') {
+          Promise.resolve(result).catch((err) => {
+            this.logger.error(`Unhandled async error in "${event}" listener on queue ${this.queueName}: ${toError(err).message}`)
+          })
+        }
       }
       catch (err) {
         this.logger.error(`Error in "${event}" listener on queue ${this.queueName}: ${toError(err).message}`)
@@ -98,6 +106,35 @@ export class JobEvents extends EventEmitter {
   emitJobDelayed(jobId: string, delay: number): void {
     this.logger.debug(`Job ${jobId} delayed by ${delay}ms in queue ${this.queueName}`)
     this.safeEmit('jobDelayed', jobId, delay)
+  }
+
+  emitJobRetried(jobId: string, attemptsMade: number): void {
+    this.logger.debug(`Job ${jobId} scheduled for retry (attempt ${attemptsMade}) in queue ${this.queueName}`)
+    this.safeEmit('jobRetried', jobId, attemptsMade)
+  }
+
+  emitQueuePaused(queueName: string): void {
+    this.safeEmit('queuePaused', queueName)
+  }
+
+  emitQueueResumed(queueName: string): void {
+    this.safeEmit('queueResumed', queueName)
+  }
+
+  emitQueueDrained(queueName: string): void {
+    this.safeEmit('queueDrained', queueName)
+  }
+
+  emitCronScheduled(jobId: string, nextRunAt: number): void {
+    this.safeEmit('cronScheduled', jobId, nextRunAt)
+  }
+
+  emitLeaderElected(instanceId: string, term: number): void {
+    this.safeEmit('leaderElected', instanceId, term)
+  }
+
+  emitLeadershipLost(instanceId: string): void {
+    this.safeEmit('leadershipLost', instanceId)
   }
 
   emitReady(): void {

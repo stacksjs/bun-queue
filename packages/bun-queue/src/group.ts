@@ -5,7 +5,12 @@ import type { Group, GroupOptions, JobOptions } from './types'
 import { scriptLoader } from './commands'
 import { createLogger } from './logger'
 import { normalizeHash } from './utils'
+import { Worker } from './worker'
 
+/**
+ * Permit-handoff async semaphore: guarantees `active` never exceeds `max` even
+ * when a synchronous `acquire()` races with a microtask wake-up from `release()`.
+ */
 class AsyncSemaphore {
   private active = 0
   private readonly waiters: Array<() => void> = []
@@ -17,41 +22,57 @@ class AsyncSemaphore {
       this.active += 1
       return
     }
+    // Permit is transferred directly by `release()` before resolving; do NOT increment again.
     await new Promise<void>(resolve => this.waiters.push(resolve))
-    this.active += 1
   }
 
   release(): void {
-    this.active = Math.max(0, this.active - 1)
     const next = this.waiters.shift()
-    if (next) next()
+    if (next) {
+      // Hand off active permit directly to next waiter (active count stays unchanged)
+      next()
+    }
+    else {
+      this.active = Math.max(0, this.active - 1)
+    }
   }
 }
 
 export class QueueGroup<T = any> {
   private readonly queues = new Map<string, Queue<T>>()
   private readonly groupQueues = new Map<string, Set<string>>()
-  private readonly activeGroups = new Map<string, Queue<T>[]>()
+  private readonly activeWorkers = new Map<string, Worker<T>[]>()
   private readonly redisClient: RedisClient
   private readonly prefix: string
+  private readonly clusterHashTags: boolean
   private readonly logger = createLogger('group')
 
-  constructor(prefixOrClient: string | RedisClient, clientOrPrefix?: RedisClient | string) {
+  constructor(prefix: string, redisClient: RedisClient, options?: { clusterHashTags?: boolean })
+  constructor(redisClient: RedisClient, prefix?: string, options?: { clusterHashTags?: boolean })
+  constructor(
+    prefixOrClient: string | RedisClient,
+    clientOrPrefix?: RedisClient | string,
+    options?: { clusterHashTags?: boolean },
+  ) {
     if (typeof prefixOrClient === 'string') {
+      if (!clientOrPrefix || typeof clientOrPrefix === 'string') {
+        throw new Error('QueueGroup requires a RedisClient instance')
+      }
       this.prefix = prefixOrClient
-      this.redisClient = clientOrPrefix as RedisClient
+      this.redisClient = clientOrPrefix
     }
     else {
       this.redisClient = prefixOrClient
       this.prefix = typeof clientOrPrefix === 'string' ? clientOrPrefix : 'queue'
     }
+    this.clusterHashTags = Boolean(options?.clusterHashTags)
   }
 
   /**
    * Add a queue to a group (supporting multi-group membership without clobbering existing group metadata).
    */
   async addQueue(queue: Queue<T>, groupOptions: GroupOptions): Promise<void> {
-    const { name: groupName, limit = 1000, maxConcurrency = 5 } = groupOptions
+    const groupName = groupOptions.name
     const queueName = queue.name
 
     const existingSet = this.groupQueues.get(groupName)
@@ -73,16 +94,29 @@ export class QueueGroup<T = any> {
     await this.redisClient.send('SADD', [groupKey, queueName])
     await this.redisClient.send('SADD', [this.getGroupsSetKey(), groupName])
 
-    if (isNewGroup || groupOptions.limit !== undefined || groupOptions.maxConcurrency !== undefined) {
+    if (isNewGroup) {
       await this.redisClient.send('HSET', [
         groupMetaKey,
         'name',
         groupName,
         'limit',
-        String(limit),
+        String(groupOptions.limit ?? 1000),
         'maxConcurrency',
-        String(maxConcurrency),
+        String(groupOptions.maxConcurrency ?? 5),
       ])
+    }
+    else {
+      // Only update fields explicitly provided so adding another queue never clobbers group settings
+      const updates: string[] = []
+      if (groupOptions.limit !== undefined) {
+        updates.push('limit', String(groupOptions.limit))
+      }
+      if (groupOptions.maxConcurrency !== undefined) {
+        updates.push('maxConcurrency', String(groupOptions.maxConcurrency))
+      }
+      if (updates.length > 0) {
+        await this.redisClient.send('HSET', [groupMetaKey, ...updates])
+      }
     }
 
     if (isNewGroup) {
@@ -112,12 +146,11 @@ export class QueueGroup<T = any> {
       this.groupQueues.get(gName)?.delete(queueName)
       if (remaining === 0) {
         this.groupQueues.delete(gName)
-        this.activeGroups.delete(gName)
+        await this.closeGroup(gName)
         queue?.events.emitGroupRemoved(gName)
       }
     }
 
-    // Only delete from local queue registry if no groups still reference it
     let stillReferenced = false
     for (const set of this.groupQueues.values()) {
       if (set.has(queueName)) {
@@ -133,7 +166,7 @@ export class QueueGroup<T = any> {
   }
 
   /**
-   * Get all groups using the dedicated groups set (no blocking `KEYS` scan or colon-split fragility).
+   * Get all groups using the dedicated groups set (no blocking `KEYS` scan).
    */
   async getAllGroups(): Promise<Group[]> {
     const groupNames = await this.redisClient.send('SMEMBERS', [this.getGroupsSetKey()]) as string[]
@@ -161,13 +194,14 @@ export class QueueGroup<T = any> {
   }
 
   /**
-   * Process jobs across all queues in a group with a shared group-wide concurrency cap.
+   * Process jobs across all queues in a group with a shared group-wide concurrency cap,
+   * using dedicated Worker instances so stopping a group never destroys shared Queue clients.
    */
   async processGroup<R = any>(
     groupName: string,
     handler: (job: Job<T>, queueName: string) => Promise<R>,
   ): Promise<void> {
-    if (this.activeGroups.has(groupName)) {
+    if (this.activeWorkers.has(groupName)) {
       await this.closeGroup(groupName)
     }
 
@@ -176,8 +210,12 @@ export class QueueGroup<T = any> {
       throw new Error(`Group ${groupName} not found`)
     }
 
-    const semaphore = new AsyncSemaphore(Math.max(1, group.maxConcurrency))
-    const startedQueues: Queue<T>[] = []
+    const maxConcurrency = Math.max(1, group.maxConcurrency)
+    const semaphore = new AsyncSemaphore(maxConcurrency)
+    const workers: Worker<T>[] = []
+
+    // Distribute per-queue claim cap fairly while allowing burst up to maxConcurrency
+    const perQueueConcurrency = Math.max(1, Math.min(maxConcurrency, Math.ceil(maxConcurrency / Math.max(1, group.queues.length)) + 1))
 
     for (const queueName of group.queues) {
       const queue = this.queues.get(queueName)
@@ -186,7 +224,8 @@ export class QueueGroup<T = any> {
         continue
       }
 
-      queue.process(group.maxConcurrency, async (job) => {
+      await queue.ensureReady()
+      const worker = new Worker<T>(queue, perQueueConcurrency, async (job) => {
         await semaphore.acquire()
         try {
           return await handler(job, queueName)
@@ -195,12 +234,12 @@ export class QueueGroup<T = any> {
           semaphore.release()
         }
       })
-
-      startedQueues.push(queue)
+      worker.start()
+      workers.push(worker)
     }
 
-    this.activeGroups.set(groupName, startedQueues)
-    this.logger.info(`Started processing group ${groupName} with shared maxConcurrency ${group.maxConcurrency}`)
+    this.activeWorkers.set(groupName, workers)
+    this.logger.info(`Started processing group ${groupName} with shared maxConcurrency ${maxConcurrency}`)
   }
 
   /**
@@ -216,10 +255,9 @@ export class QueueGroup<T = any> {
       .map(name => this.queues.get(name))
       .filter((q): q is Queue<T> => q !== undefined)
 
-    // Count only pending/in-flight jobs (waiting + active + delayed), NOT completed/failed history
+    const countsList = await Promise.all(targetQueues.map(q => q.getJobCounts()))
     let pendingJobs = 0
-    for (const queue of targetQueues) {
-      const counts = await queue.getJobCounts()
+    for (const counts of countsList) {
       pendingJobs += counts.waiting + counts.active + counts.delayed
     }
 
@@ -227,46 +265,44 @@ export class QueueGroup<T = any> {
       throw new Error(`Group ${groupName} has reached its pending job limit of ${group.limit}`)
     }
 
-    const jobs: Job<T>[] = []
-    for (const queue of targetQueues) {
-      const job = await queue.add(data, options)
-      jobs.push(job)
-    }
-
-    return jobs
+    return Promise.all(targetQueues.map(queue => queue.add(data, options)))
   }
 
   /**
-   * Close all queues actively processing for a group.
+   * Stop only this group's workers without closing shared member Queues or Redis clients.
    */
   async closeGroup(groupName: string): Promise<void> {
-    const started = this.activeGroups.get(groupName)
-    if (!started) return
-    this.activeGroups.delete(groupName)
+    const workers = this.activeWorkers.get(groupName)
+    if (!workers) return
+    this.activeWorkers.delete(groupName)
 
-    await Promise.allSettled(started.map(q => q.close()))
+    await Promise.allSettled(workers.map(w => w.stop()))
     this.logger.info(`Closed workers for group ${groupName}`)
   }
 
   /**
-   * Close all active groups and release tracked references.
+   * Stop all active group workers and release tracked references.
    */
   async closeAll(): Promise<void> {
-    const names = Array.from(this.activeGroups.keys())
+    const names = Array.from(this.activeWorkers.keys())
     for (const groupName of names) {
       await this.closeGroup(groupName)
     }
   }
 
+  private getKeyBase(): string {
+    return this.clusterHashTags ? `${this.prefix}:{groups}` : this.prefix
+  }
+
   private getGroupsSetKey(): string {
-    return `${this.prefix}:groups`
+    return `${this.getKeyBase()}:groups`
   }
 
   private getGroupKey(groupName: string): string {
-    return `${this.prefix}:group:${groupName}`
+    return `${this.getKeyBase()}:group:${groupName}`
   }
 
   private getGroupMetaKey(groupName: string): string {
-    return `${this.prefix}:group:${groupName}:meta`
+    return `${this.getKeyBase()}:group:${groupName}:meta`
   }
 }

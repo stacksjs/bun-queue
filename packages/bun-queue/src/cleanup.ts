@@ -3,30 +3,37 @@ import { createLogger } from './logger'
 import { toError } from './utils'
 
 export interface CleanupOptions {
-  /**
-   * Maximum number of evictable completed jobs to retain (default: 1000)
-   */
+  /** Whether automatic cleanup is enabled (default: true) */
+  enabled?: boolean
+  /** Maximum number of evictable completed jobs to retain (default: 1000) */
   maxCompletedJobs?: number
-
-  /**
-   * Maximum number of evictable failed jobs to retain (default: 1000)
-   */
+  /** Alias for maxCompletedJobs */
+  maxCompleted?: number
+  /** Maximum number of evictable failed jobs to retain (default: 1000) */
   maxFailedJobs?: number
-
-  /**
-   * Maximum lifetime of completed jobs in milliseconds (default: 7 days)
-   */
+  /** Alias for maxFailedJobs */
+  maxFailed?: number
+  /** Maximum lifetime of completed jobs in milliseconds (default: 7 days) */
   completedJobLifetime?: number
-
-  /**
-   * Maximum lifetime of failed jobs in milliseconds (default: 30 days)
-   */
+  /** Maximum lifetime of failed jobs in milliseconds (default: 30 days) */
   failedJobLifetime?: number
-
-  /**
-   * Cleanup interval in milliseconds (default: 1 hour)
-   */
+  /** Shared max age alias in milliseconds */
+  maxAge?: number
+  /** Cleanup interval in milliseconds (default: 1 hour) */
   cleanupInterval?: number
+  /** Alias for cleanupInterval */
+  interval?: number
+  /** Keep all jobs by default */
+  keepJobs?: boolean
+}
+
+interface ResolvedCleanupOptions {
+  maxCompletedJobs: number
+  maxFailedJobs: number
+  completedJobLifetime: number
+  failedJobLifetime: number
+  cleanupInterval: number
+  keepJobs: boolean
 }
 
 export class CleanupService {
@@ -34,8 +41,9 @@ export class CleanupService {
   private readonly logger = createLogger('cleanup')
   private timer: ReturnType<typeof setInterval> | null = null
   private running = false
+  private stopped = false
   private inFlight: Promise<void> | null = null
-  private readonly options: Required<CleanupOptions>
+  private readonly options: ResolvedCleanupOptions
 
   constructor(queue: Queue, options: CleanupOptions = {}) {
     this.queue = queue
@@ -43,11 +51,12 @@ export class CleanupService {
       this.logger.setLevel(queue.getLogLevel())
     }
     this.options = {
-      maxCompletedJobs: Math.max(0, options.maxCompletedJobs ?? 1000),
-      maxFailedJobs: Math.max(0, options.maxFailedJobs ?? 1000),
-      completedJobLifetime: Math.max(0, options.completedJobLifetime ?? 7 * 24 * 60 * 60 * 1000),
-      failedJobLifetime: Math.max(0, options.failedJobLifetime ?? 30 * 24 * 60 * 60 * 1000),
-      cleanupInterval: Math.max(100, options.cleanupInterval ?? 60 * 60 * 1000),
+      maxCompletedJobs: Math.max(0, options.maxCompletedJobs ?? options.maxCompleted ?? 1000),
+      maxFailedJobs: Math.max(0, options.maxFailedJobs ?? options.maxFailed ?? 1000),
+      completedJobLifetime: Math.max(0, options.completedJobLifetime ?? options.maxAge ?? 7 * 24 * 60 * 60 * 1000),
+      failedJobLifetime: Math.max(0, options.failedJobLifetime ?? options.maxAge ?? 30 * 24 * 60 * 60 * 1000),
+      cleanupInterval: Math.max(100, options.cleanupInterval ?? options.interval ?? 60 * 60 * 1000),
+      keepJobs: Boolean(options.keepJobs),
     }
 
     this.logger.debug(`Cleanup service created for queue ${queue.name}`)
@@ -56,12 +65,13 @@ export class CleanupService {
   start(): void {
     if (this.running) return
     this.running = true
+    this.stopped = false
 
     this.logger.info(`Starting cleanup service for queue ${this.queue.name}`)
 
     this.timer = setInterval(() => {
       if (!this.running || this.inFlight) return
-      const run = this.cleanup().finally(() => {
+      const run = this.cleanup(true).finally(() => {
         if (this.inFlight === run) {
           this.inFlight = null
         }
@@ -77,6 +87,7 @@ export class CleanupService {
   async stop(): Promise<void> {
     if (!this.running && !this.inFlight) return
     this.running = false
+    this.stopped = true
 
     if (this.timer) {
       clearInterval(this.timer)
@@ -91,17 +102,18 @@ export class CleanupService {
   }
 
   /**
-   * Run cleanup of completed and failed jobs.
+   * Run cleanup of completed and failed jobs in paginated windows to avoid OOM.
    */
-  async cleanup(): Promise<void> {
-    if (!this.queue.isLeader()) {
+  async cleanup(fromTimer = false): Promise<void> {
+    if (this.options.keepJobs || !this.queue.isLeader()) {
       return
     }
 
     try {
       this.logger.debug(`Running cleanup for queue ${this.queue.name}`)
-      await this.cleanupByStatus('completed', this.options.maxCompletedJobs, this.options.completedJobLifetime)
-      await this.cleanupByStatus('failed', this.options.maxFailedJobs, this.options.failedJobLifetime)
+      await this.cleanupByStatus('completed', this.options.maxCompletedJobs, this.options.completedJobLifetime, fromTimer)
+      if (fromTimer && this.stopped) return
+      await this.cleanupByStatus('failed', this.options.maxFailedJobs, this.options.failedJobLifetime, fromTimer)
     }
     catch (error) {
       this.logger.error(`Error during cleanup for queue ${this.queue.name}: ${toError(error).message}`)
@@ -112,40 +124,53 @@ export class CleanupService {
     status: 'completed' | 'failed',
     maxRetained: number,
     maxLifetimeMs: number,
+    fromTimer: boolean,
   ): Promise<void> {
-    const jobs = await this.queue.getJobs(status)
-    if (jobs.length === 0) return
+    const listKey = this.queue.getKey(status)
+    const total = Number(await this.queue.redisClient.send('LLEN', [listKey])) || 0
+    if (total === 0) return
 
     const now = Date.now()
-    const evictable = jobs.filter(job => !job.opts.keepJobs)
-    if (evictable.length === 0) return
-
+    const pageSize = 200
+    const evictableMeta: Array<{ id: string, refTime: number }> = []
     const idsToRemove = new Set<string>()
 
-    // 1. Remove jobs older than maxLifetimeMs (falling back to timestamp if finishedOn missing)
-    for (const job of evictable) {
-      const refTime = job.finishedOn ?? job.timestamp
-      if (refTime && now - refTime > maxLifetimeMs) {
-        idsToRemove.add(job.id)
+    // Scan list in bounded windows instead of hydrating every job hash into memory simultaneously
+    for (let offset = 0; offset < total; offset += pageSize) {
+      if (fromTimer && this.stopped) return
+      const jobs = await this.queue.getJobs(status, offset, offset + pageSize - 1)
+      if (jobs.length === 0) break
+
+      for (const job of jobs) {
+        if (job.opts.keepJobs) continue
+        const refTime = job.finishedOn ?? job.timestamp
+        if (refTime && now - refTime > maxLifetimeMs) {
+          idsToRemove.add(job.id)
+        }
+        else {
+          evictableMeta.push({ id: job.id, refTime })
+        }
       }
     }
 
-    // 2. Keep at most maxRetained evictable jobs (oldest evicted first)
-    const remainingEvictable = evictable.filter(job => !idsToRemove.has(job.id))
-    if (remainingEvictable.length > maxRetained) {
-      const excessCount = remainingEvictable.length - maxRetained
-      remainingEvictable.sort((a, b) => (a.finishedOn ?? a.timestamp) - (b.finishedOn ?? b.timestamp))
+    // Keep at most maxRetained evictable jobs (oldest evicted first)
+    if (evictableMeta.length > maxRetained) {
+      const excessCount = evictableMeta.length - maxRetained
+      evictableMeta.sort((a, b) => a.refTime - b.refTime)
       for (let i = 0; i < excessCount; i++) {
-        idsToRemove.add(remainingEvictable[i].id)
+        idsToRemove.add(evictableMeta[i].id)
       }
     }
 
     if (idsToRemove.size === 0) return
 
     this.logger.info(`Removing ${idsToRemove.size} ${status} jobs from queue ${this.queue.name}`)
-    for (const jobId of idsToRemove) {
-      if (!this.running && this.timer !== null) break
-      await this.queue.removeJob(jobId)
+    const toDelete = Array.from(idsToRemove)
+    const chunkSize = 50
+    for (let i = 0; i < toDelete.length; i += chunkSize) {
+      if (fromTimer && this.stopped) break
+      const chunk = toDelete.slice(i, i + chunkSize)
+      await Promise.all(chunk.map(jobId => this.queue.removeJob(jobId)))
     }
   }
 }
