@@ -292,15 +292,18 @@ async function main(): Promise<void> {
   // trigger dashboard WS updates even when running in separate processes.
   const prevCounts = new Map<string, Record<string, number>>()
   let diffTimer: ReturnType<typeof setInterval> | null = null
+  let diffInFlight = false
   if (handle.broadcast && queues.length > 0) {
     const broadcast = handle.broadcast
     diffTimer = setInterval(async () => {
+      if (diffInFlight) return
+      diffInFlight = true
       try {
-        for (const q of queues) {
+        await Promise.allSettled(queues.map(async (q) => {
           const counts = (await q.getJobCounts()) as unknown as Record<string, number>
           const prev = prevCounts.get(q.name)
           prevCounts.set(q.name, counts)
-          if (!prev) continue
+          if (!prev) return
 
           if ((counts.completed || 0) > (prev.completed || 0)) {
             broadcast.broadcast('dashboard', 'job.completed', { queue: q.name, count: counts.completed, timestamp: Date.now() })
@@ -314,10 +317,13 @@ async function main(): Promise<void> {
           if ((counts.active || 0) !== (prev.active || 0)) {
             broadcast.broadcast('dashboard', 'job.active', { queue: q.name, count: counts.active, timestamp: Date.now() })
           }
-        }
+        }))
       }
       catch {
         // ignore transient Redis polling error
+      }
+      finally {
+        diffInFlight = false
       }
     }, 2000)
     if (typeof (diffTimer as any).unref === 'function') {

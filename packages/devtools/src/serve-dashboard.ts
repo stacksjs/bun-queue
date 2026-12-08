@@ -17,10 +17,12 @@ import {
   errorResponse,
   fetchBatchById,
   fetchBatchJobs,
-  fetchDlqJobs,
+  fetchDlqJobsWithTotal,
+  fetchHealthCheck,
   fetchJobById,
   fetchJobGroupById,
   fetchJobGroupJobs,
+  fetchJobLogs,
   fetchQueueById,
   getQueuesFromConfig,
   InvalidRequestError,
@@ -33,6 +35,8 @@ import {
   resumeCronSchedule,
   resumeQueueById,
   retryJobById,
+  triggerCronSchedule,
+  updateJobData,
 } from './api'
 
 export type RequestHandler = (req: Request) => Response | Promise<Response>
@@ -88,6 +92,23 @@ interface CachedBrowserBundle {
 
 const browserBundleCache = new Map<string, CachedBrowserBundle>()
 const MAX_BROWSER_BUNDLE_CACHE = 64
+
+interface CachedStxPage {
+  mtimeMs: number
+  html: string
+  etag: string
+}
+
+const stxPageCache = new Map<string, CachedStxPage>()
+const MAX_STX_PAGE_CACHE = 64
+
+let cachedStxModulePromise: Promise<any> | null = null
+function getStxModule(): Promise<any> {
+  if (!cachedStxModulePromise) {
+    cachedStxModulePromise = import('@stacksjs/stx')
+  }
+  return cachedStxModulePromise
+}
 
 const DEFAULT_MAX_REQUEST_BODY_SIZE = 1024 * 1024 // 1 MiB
 const MAX_WS_CHANNELS_PER_SOCKET = 50
@@ -804,6 +825,32 @@ export function dashboardRequestHandlers(
       return ok ? Response.json({ retried: true, id }) : notFound('Job')
     }
 
+    // GET /api/jobs/:id/logs
+    const jobLogsMatch = pathname.match(/^\/api\/jobs\/([^/]+)\/logs$/)
+    if (jobLogsMatch) {
+      if (req.method !== 'GET') return methodNotAllowed()
+      const id = safeDecodeParam(jobLogsMatch[1])
+      if (!id) return badRequest('Invalid job ID encoding')
+      const queueName = url.searchParams.get('queue') ?? undefined
+      const res = await fetchJobLogs(resolved, id, queueName)
+      return res ? Response.json(res) : notFound('Job')
+    }
+
+    // PATCH /api/jobs/:id/data
+    const jobDataMatch = pathname.match(/^\/api\/jobs\/([^/]+)\/data$/)
+    if (jobDataMatch) {
+      if (req.method !== 'PATCH') return methodNotAllowed()
+      const csrfErr = checkCsrf()
+      if (csrfErr) return csrfErr
+      const id = safeDecodeParam(jobDataMatch[1])
+      if (!id) return badRequest('Invalid job ID encoding')
+      const body = await readBody()
+      if (!('data' in body)) return badRequest('Request body must contain a "data" field')
+      const queueName = url.searchParams.get('queue') ?? (typeof body.queue === 'string' ? body.queue : undefined)
+      const updated = await updateJobData(resolved, id, body.data, queueName)
+      return updated ? Response.json(updated) : notFound('Job')
+    }
+
     // GET / DELETE /api/jobs/:id
     const jobMatch = pathname.match(/^\/api\/jobs\/([^/]+)$/)
     if (jobMatch) {
@@ -856,7 +903,8 @@ export function dashboardRequestHandlers(
       if (!queueId) return badRequest('Invalid queue ID encoding')
       if (req.method === 'GET') {
         const { limit, offset } = parsePaginationQuery(url)
-        return Response.json(await fetchDlqJobs(resolved, queueId, limit, offset))
+        const { jobs, total } = await fetchDlqJobsWithTotal(resolved, queueId, limit, offset)
+        return Response.json(jobs, { headers: { 'X-Total-Count': String(total) } })
       }
       if (req.method === 'DELETE') {
         const csrfErr = checkCsrf()
@@ -919,8 +967,8 @@ export function dashboardRequestHandlers(
       return found ? Response.json(found) : notFound('Queue')
     }
 
-    // POST /api/schedules/:queue/:id/(pause|resume)
-    const scheduleAction = pathname.match(/^\/api\/schedules\/([^/]+)\/([^/]+)\/(pause|resume)$/)
+    // POST /api/schedules/:queue/:id/(pause|resume|trigger)
+    const scheduleAction = pathname.match(/^\/api\/schedules\/([^/]+)\/([^/]+)\/(pause|resume|trigger)$/)
     if (scheduleAction) {
       if (req.method !== 'POST') return methodNotAllowed()
       const csrfErr = checkCsrf()
@@ -928,6 +976,10 @@ export function dashboardRequestHandlers(
       const queueId = safeDecodeParam(scheduleAction[1])
       const scheduleId = safeDecodeParam(scheduleAction[2])
       if (!queueId || !scheduleId) return badRequest('Invalid schedule parameters')
+      if (scheduleAction[3] === 'trigger') {
+        const res = await triggerCronSchedule(resolved, queueId, scheduleId)
+        return res ? Response.json(res, { status: 201 }) : notFound('Schedule')
+      }
       const ok = scheduleAction[3] === 'pause'
         ? await pauseCronSchedule(resolved, queueId, scheduleId)
         : await resumeCronSchedule(resolved, queueId, scheduleId)
@@ -1235,16 +1287,23 @@ async function bundleSafeBrowserModule(realPath: string): Promise<{ body: string
   return { body, contentType: 'application/javascript; charset=utf-8' }
 }
 
-async function renderStxPage(
+async function renderStxPageCached(
   filePath: string,
   params: Record<string, string>,
   req: Request,
-): Promise<string> {
-  const stx: any = await import('@stacksjs/stx')
+): Promise<{ html: string, etag: string }> {
+  const url = new URL(req.url)
+  const cacheKey = `${filePath}:${url.pathname}`
+  const mtimeMs = statSync(filePath).mtimeMs
+  const existing = stxPageCache.get(cacheKey)
+  if (existing && existing.mtimeMs === mtimeMs) {
+    return { html: existing.html, etag: existing.etag }
+  }
+
+  const stx: any = await getStxModule()
   const rawTemplate = await Bun.file(filePath).text()
   const { serverScripts, templateContent } = extractServerScripts(rawTemplate)
 
-  const url = new URL(req.url)
   const context: Record<string, any> = {
     __filename: filePath,
     __dirname: dirname(filePath),
@@ -1282,7 +1341,14 @@ async function renderStxPage(
   output = await stx.injectRouterScript(output, {
     container: stxConfig.router?.container || 'main',
   })
-  return output
+
+  const etag = `"${createHash('sha256').update(output).digest('hex').slice(0, 16)}"`
+  if (stxPageCache.size >= MAX_STX_PAGE_CACHE) {
+    const oldest = stxPageCache.keys().next().value
+    if (oldest) stxPageCache.delete(oldest)
+  }
+  stxPageCache.set(cacheKey, { mtimeMs, html: output, etag })
+  return { html: output, etag }
 }
 
 function getPeerIp(req: Request, server?: Server<any>): string {
@@ -1535,6 +1601,18 @@ export async function serveDashboard(options: DashboardConfig = {}): Promise<Das
       const isApi = pathname.startsWith('/api/')
       const isMutating = req.method === 'POST' || req.method === 'PUT' || req.method === 'PATCH' || req.method === 'DELETE'
 
+      // 0. Unauthenticated liveness/readiness probe for load balancers & orchestrators
+      if (pathname === '/healthz') {
+        if (req.method !== 'GET' && req.method !== 'HEAD') {
+          return withSecurityHeaders(Response.json({ error: 'Method not allowed' }, { status: 405 }), true)
+        }
+        const health = await fetchHealthCheck(config)
+        return withSecurityHeaders(
+          Response.json(health, { status: health.status === 'ok' ? 200 : 503 }),
+          true,
+        )
+      }
+
       // 1. WebSocket upgrade at /ws (enforces rate-limit + origin + auth/token + per-IP limit)
       if (pathname === '/ws' && wsHub) {
         const wsAuth = authorizeWsUpgrade(req, ip, trustedProxy)
@@ -1598,7 +1676,7 @@ export async function serveDashboard(options: DashboardConfig = {}): Promise<Das
 
       // 6. STX internal runtime/router/stores/crosswind assets (authenticated above!)
       if (pathname === '/_stx/runtime.js' || pathname === '/_stx/router.js') {
-        const stx: any = await import('@stacksjs/stx')
+        const stx: any = await getStxModule()
         const content = pathname === '/_stx/runtime.js'
           ? await stx.getCachedSignalsRuntime(false)
           : await stx.getCachedRouterScript()
@@ -1611,7 +1689,7 @@ export async function serveDashboard(options: DashboardConfig = {}): Promise<Das
       }
 
       if (pathname === '/_stx/stores.js') {
-        const stx: any = await import('@stacksjs/stx')
+        const stx: any = await getStxModule()
         const code = typeof stx.getStoreScript === 'function' ? await stx.getStoreScript(storesDir) : null
         return withSecurityHeaders(new Response(code ?? '', {
           status: code === null ? 404 : 200,
@@ -1624,7 +1702,7 @@ export async function serveDashboard(options: DashboardConfig = {}): Promise<Das
 
       const crosswindAsset = pathname.match(/^\/_stx\/crosswind\.([a-f0-9]{16})\.css$/)
       if (crosswindAsset) {
-        const stx: any = await import('@stacksjs/stx')
+        const stx: any = await getStxModule()
         const css = typeof stx.getCrosswindServeAsset === 'function'
           ? stx.getCrosswindServeAsset(crosswindAsset[1])
           : undefined
@@ -1680,15 +1758,25 @@ export async function serveDashboard(options: DashboardConfig = {}): Promise<Das
         }
       }
 
-      // 8. STX page routes
+      // 8. STX page routes (cached HTML shell + ETag / 304)
       const matchedPage = matchPageRoute(pathname, pageRoutes)
       if (matchedPage) {
         try {
-          const html = await renderStxPage(matchedPage.filePath, matchedPage.params, req)
+          const { html, etag } = await renderStxPageCached(matchedPage.filePath, matchedPage.params, req)
+          if (req.headers.get('if-none-match') === etag) {
+            return withSecurityHeaders(new Response(null, {
+              status: 304,
+              headers: {
+                'ETag': etag,
+                'Cache-Control': `${assetCacheScope}, no-cache`,
+              },
+            }), false)
+          }
           return withSecurityHeaders(new Response(html, {
             headers: {
               'Content-Type': 'text/html; charset=utf-8',
-              'Cache-Control': 'no-store',
+              'ETag': etag,
+              'Cache-Control': `${assetCacheScope}, no-cache`,
             },
           }), false)
         }

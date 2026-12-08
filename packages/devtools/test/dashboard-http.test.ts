@@ -309,4 +309,148 @@ describe('Live single-port Dashboard HTTP + WebSocket Server', () => {
     expect(got429).toBe(true)
     expect(Number(retryAfter)).toBeGreaterThanOrEqual(1)
   })
+
+  it('serves /healthz, /api/metrics/prometheus, job logs/data PATCH, cron nextRun/trigger, workers Record shape, X-Total-Count, multi-queue DLQ offset, and STX ETag 304', async () => {
+    const store = new MemoryStore()
+    const prefix = `step7_${Date.now()}`
+    const q1 = new Queue<any>('alpha', {
+      driver: 'memory',
+      memory: { store },
+      prefix,
+      logLevel: 'silent',
+      stalledJobCheckInterval: 0,
+      metrics: { enabled: true, collectInterval: 60000 },
+      horizontalScaling: { enabled: true, instanceId: 'node-alpha-1', maxWorkersPerInstance: 4 },
+    })
+    const q2 = new Queue<any>('beta', {
+      driver: 'memory',
+      memory: { store },
+      prefix,
+      logLevel: 'silent',
+      stalledJobCheckInterval: 0,
+      metrics: { enabled: true, collectInterval: 60000 },
+    })
+    openQueues.push(q1, q2)
+
+    const parent = await q1.add({ step: 'parent' }, { priority: 2 })
+    const child = await q1.add({ step: 'child' }, { dependsOn: [parent.id], priority: 5 })
+    await parent.log('first log line')
+    await parent.log('second log line')
+    await q1.pause()
+    q1.process(1, async () => {})
+    await Bun.sleep(20)
+
+    // Seed DLQ across both queues to verify multi-queue offset pagination
+    const dlq1 = q1.getDeadLetterQueue()
+    const dlq2 = q2.getDeadLetterQueue()
+    const d1 = await q1.add({ d: 1 })
+    const d2 = await q2.add({ d: 2 })
+    await dlq1.moveToDeadLetter(d1, 'err-1')
+    await dlq2.moveToDeadLetter(d2, 'err-2')
+
+    // Schedule a real cron job on q1
+    const schedId = await q1.scheduleCron({
+      jobId: 'nightly-sync',
+      cronExpression: '0 2 * * *',
+      data: { sync: true },
+    })
+
+    const handle = await serveDashboard({
+      port: 0,
+      host: '127.0.0.1',
+      queues: [q1, q2],
+      auth: { enabled: true, username: 'ops', password: 'pw' },
+    })
+    openHandles.push(handle)
+    const baseUrl = `http://127.0.0.1:${handle.port}`
+    const authHeader = `Basic ${Buffer.from('ops:pw').toString('base64')}`
+
+    // 1. Unauthenticated /healthz returns 200 even with Basic Auth enabled
+    const healthRes = await fetch(`${baseUrl}/healthz`)
+    expect(healthRes.status).toBe(200)
+    const health = (await healthRes.json()) as { status: string, queues: { total: number, reachable: number } }
+    expect(health.status).toBe('ok')
+    expect(health.queues.total).toBe(2)
+    expect(health.queues.reachable).toBe(2)
+
+    // 2. Authenticated /api/metrics/prometheus returns text/plain Prometheus exposition
+    const promRes = await fetch(`${baseUrl}/api/metrics/prometheus`, { headers: { Authorization: authHeader } })
+    expect(promRes.status).toBe(200)
+    expect(promRes.headers.get('content-type')).toContain('text/plain')
+    const promBody = await promRes.text()
+    expect(promBody).toContain('bun_queue_jobs_waiting{queue="alpha"}')
+    expect(promBody).toContain('bun_queue_jobs_waiting{queue="beta"}')
+
+    // 3. Job details include rich fields + /logs + PATCH /data
+    const jobRes = await fetch(`${baseUrl}/api/jobs/${encodeURIComponent(child.id)}?queue=alpha`, { headers: { Authorization: authHeader } })
+    expect(jobRes.status).toBe(200)
+    const jobJson = (await jobRes.json()) as any
+    expect(jobJson.priority).toBe(5)
+    expect(jobJson.dependencies).toEqual([parent.id])
+
+    const logsRes = await fetch(`${baseUrl}/api/jobs/${encodeURIComponent(parent.id)}/logs?queue=alpha`, { headers: { Authorization: authHeader } })
+    expect(logsRes.status).toBe(200)
+    const logsJson = (await logsRes.json()) as { logs: string[] }
+    expect(logsJson.logs.length).toBe(2)
+    expect(logsJson.logs[0]).toContain('first log line')
+
+    const patchRes = await fetch(`${baseUrl}/api/jobs/${encodeURIComponent(parent.id)}/data?queue=alpha`, {
+      method: 'PATCH',
+      headers: { Authorization: authHeader, Origin: baseUrl, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ data: { step: 'parent-edited', v: 2 } }),
+    })
+    expect(patchRes.status).toBe(200)
+    const patched = (await patchRes.json()) as any
+    expect(patched.data).toEqual({ step: 'parent-edited', v: 2 })
+
+    // 4. Cron schedules read real nextRun & runCount + POST /trigger creates a real job
+    const schedRes = await fetch(`${baseUrl}/api/schedules`, { headers: { Authorization: authHeader } })
+    expect(schedRes.status).toBe(200)
+    const schedules = (await schedRes.json()) as any[]
+    const nightly = schedules.find(s => s.id === schedId)
+    expect(nightly).toBeDefined()
+    expect(nightly.nextRun).toBeTruthy()
+    expect(nightly.runCount).toBe(0)
+
+    const trigRes = await fetch(`${baseUrl}/api/schedules/alpha/${encodeURIComponent(schedId)}/trigger`, {
+      method: 'POST',
+      headers: { Authorization: authHeader, Origin: baseUrl },
+    })
+    expect(trigRes.status).toBe(201)
+    const trigJson = (await trigRes.json()) as { triggered: boolean, jobId: string }
+    expect(trigJson.triggered).toBe(true)
+    expect(await q1.getJob(trigJson.jobId)).not.toBeNull()
+
+    // 5. Workers endpoint reads Record<string, InstanceInfo> accurately
+    const workersRes = await fetch(`${baseUrl}/api/workers`, { headers: { Authorization: authHeader } })
+    expect(workersRes.status).toBe(200)
+    const workers = (await workersRes.json()) as any[]
+    const alphaWorker = workers.find(w => w.queue === 'alpha')
+    expect(alphaWorker.enabled).toBe(true)
+    expect(alphaWorker.instanceCount).toBeGreaterThanOrEqual(1)
+    expect(alphaWorker.instances[0].id).toBe('node-alpha-1')
+    expect(alphaWorker.instances[0].maxWorkers).toBe(4)
+
+    // 6. X-Total-Count header on /api/jobs & multi-queue DLQ offset pagination
+    const jobsRes = await fetch(`${baseUrl}/api/jobs?queue=alpha&status=waiting&limit=1&offset=0`, { headers: { Authorization: authHeader } })
+    expect(jobsRes.status).toBe(200)
+    expect(Number(jobsRes.headers.get('x-total-count'))).toBeGreaterThanOrEqual(2)
+
+    const dlqPage2 = await fetch(`${baseUrl}/api/dlq?limit=1&offset=1`, { headers: { Authorization: authHeader } })
+    expect(dlqPage2.status).toBe(200)
+    expect(dlqPage2.headers.get('x-total-count')).toBe('2')
+    const dlqItems = (await dlqPage2.json()) as any[]
+    expect(dlqItems.length).toBe(1)
+    expect(dlqItems[0].queue).toBe('beta')
+
+    // 7. Cached STX HTML shell returns ETag and 304 Not Modified
+    const page1 = await fetch(`${baseUrl}/`, { headers: { Authorization: authHeader } })
+    expect(page1.status).toBe(200)
+    const etag = page1.headers.get('etag')
+    expect(etag).toBeTruthy()
+    const page2 = await fetch(`${baseUrl}/`, {
+      headers: { 'Authorization': authHeader, 'If-None-Match': etag! },
+    })
+    expect(page2.status).toBe(304)
+  })
 })

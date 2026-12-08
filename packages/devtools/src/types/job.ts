@@ -14,6 +14,11 @@ export interface JobData {
   failedAt?: string
   updatedAt?: string
   duration?: number
+  dependencies?: string[]
+  stacktrace?: string[]
+  progress?: number
+  priority?: number
+  stalledCount?: number
 }
 
 export enum JobStatus {

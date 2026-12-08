@@ -70,6 +70,7 @@ export interface CronScheduleData {
   id: string
   queue: string
   cronExpression: string
+  every?: number
   timezone?: string
   paused?: boolean
   nextRun?: string
@@ -89,6 +90,9 @@ export interface WorkerClusterInfo {
     id: string
     status?: string
     jobsProcessed?: number
+    workersAssigned?: number
+    maxWorkers?: number
+    jobsPerWorker?: number
     lastHeartbeat?: number
   }>
 }
