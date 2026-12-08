@@ -1,37 +1,49 @@
 export { BatchProcessor } from './batch'
-export { config } from './config'
+export { type CleanupOptions, CleanupService } from './cleanup'
+export { config, getConfig, setConfig } from './config'
+export { type CronJobOptions, type CronSchedule, CronScheduler } from './cron-scheduler'
 export { DeadLetterQueue } from './dead-letter-queue'
 export {
   batch,
-  type Batch,
-  type BatchOptions,
   type BatchResult,
   chain,
   dispatch,
   DispatchableChain,
   dispatchAfter,
+  type DispatchBatch,
+  type DispatchBatchOptions,
   dispatchChain,
   type DispatchChain,
   dispatchFunction,
+  dispatchHandler,
   dispatchIf,
   dispatchSync,
   dispatchUnless,
   JobBatch,
   type QueuedClosure,
 } from './dispatch'
-export { DistributedLock } from './distributed-lock'
+export { DistributedLock, type FencedLockResult, type LockOptions } from './distributed-lock'
+export { DatabaseRedisClient, getDefaultMemoryStore, MemoryRedisClient, MemoryStore } from './drivers'
 export { JobEvents } from './events'
-// Failed Jobs Management
-export * from './failed'
+export {
+  DatabaseFailedJobProvider,
+  type FailedJob,
+  FailedJobManager,
+  type FailedJobManagerOptions,
+  type FailedJobProvider,
+  RedisFailedJobProvider,
+} from './failed'
 export { QueueGroup } from './group'
 export { Job } from './job'
-// Job Base Classes
 export {
   type Dispatchable,
   type InteractsWithQueue,
   JobBase,
   type JobContract,
+  type JobDispatchOptions,
   type JobMiddleware,
+  type ShouldBatch,
+  type ShouldBeUnique,
   type ShouldQueue,
 } from './job-base'
 export {
@@ -41,27 +53,52 @@ export {
   type JobProcessorOptions,
   setGlobalJobProcessor,
 } from './job-processor'
-// Job Classes API
-export * from './jobs'
-export { LeaderElection } from './leader-election'
-export { createLogger } from './logger'
+export {
+  clearJobRegistry,
+  getRegisteredHandler,
+  getRegisteredJob,
+  getRegisteredJobs,
+  type JobConstructor,
+  type NamedJobHandler,
+  registerHandler,
+  registerJob,
+  unregisterHandler,
+  unregisterJob,
+} from './job-registry'
+export {
+  type BatchableJob,
+  Bus,
+  type BusBatch,
+  type BusBatchOptions,
+  type PendingBatch,
+} from './jobs/bus'
+export { LeaderElection, type LeaderElectionOptions } from './leader-election'
+export { createLogger, Logger, logger } from './logger'
+export { Metrics, type MetricsData } from './metrics'
 export {
   FailureMiddleware,
   JobMiddlewareStack,
+  Middleware,
   middleware,
   type MiddlewareStack,
+  OverlappingJobError,
+  RateLimited,
+  RateLimitExceededError,
   RateLimitMiddleware,
+  SkipIfBatchCancelled,
+  SkipIfBatchCancelledMiddleware,
   SkipIfMiddleware,
   ThrottleMiddleware,
+  ThrottlesExceptions,
+  ThrottlesExceptionsMiddleware,
+  UniqueJobConflictError,
   UniqueJobMiddleware,
+  WithoutOverlapping,
   WithoutOverlappingMiddleware,
 } from './middleware'
 export { QueueObservable } from './observable'
-
 export { PriorityQueue } from './priority-queue'
-
 export { Queue } from './queue'
-
 export {
   closeQueueManager,
   getQueueManager as getManager,
@@ -70,18 +107,41 @@ export {
   QueueManager,
   setQueueManager,
 } from './queue-manager'
-
-export { RateLimiter } from './rate-limiter'
-
-export * from './types'
-
-export type { QueueConnectionConfig, QueueDriverName, QueueManagerConfig, RedisCompatibleDriverName } from './types'
-
-export { getRedisClient, resolveRedisUrl } from './utils'
-
-export { WorkCoordinator } from './work-coordinator'
-
-export { Worker } from './worker'
-
-// Queue Workers
-export * from './workers'
+export { RateLimiter, type RateLimitResult } from './rate-limiter'
+export { StalledJobChecker } from './stalled-checker'
+export {
+  type BackoffOptions,
+  type Batch,
+  type BatchOptions,
+  type DeadLetterQueueOptions,
+  DEFAULT_PRIORITY_LEVEL,
+  type Group,
+  type GroupOptions,
+  type Job as JobRecord,
+  type JobOptions,
+  type JobStatus,
+  type LogLevel,
+  MAX_PRIORITY_LEVELS,
+  type Observable,
+  type ObservableOptions,
+  type PriorityLevel,
+  type PriorityQueueOptions,
+  type QueueConfig,
+  type QueueConnectionConfig,
+  type QueueDriverName,
+  type QueueEvents,
+  type QueueManagerConfig,
+  type RateLimiter as RateLimiterConfig,
+  type RedisClient,
+  type RedisCompatibleDriverName,
+} from './types'
+export { backoffDelay, generateId, getKey, getRedisClient, normalizeHash, parseJob, resolveRedisUrl, scanKeys } from './utils'
+export { type InstanceInfo, WorkCoordinator, type WorkCoordinatorOptions } from './work-coordinator'
+export { JobTimeoutError, LockContentionError, Worker } from './worker'
+export {
+  QueueWorker,
+  type WorkerEvents,
+  WorkerManager,
+  type WorkerOptions,
+  type WorkerStats,
+} from './workers'

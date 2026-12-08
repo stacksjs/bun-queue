@@ -1,372 +1,359 @@
-import type { Job as QueueJob } from '../job'
-import type { JobBase as Job } from '../job-base'
-import type { QueueManagerConfig } from '../types'
+import type { Job } from '../job'
+import type { QueueManager } from '../queue-manager'
+import type { QueueDriverName, QueueManagerConfig } from '../types'
+import { EventEmitter } from 'node:events'
 import process from 'node:process'
+import { scriptLoader } from '../commands'
 import { FailedJobManager } from '../failed'
+import { JobProcessor } from '../job-processor'
 import { createLogger } from '../logger'
-import { backoffDelay } from '../utils'
+import { getQueueManager } from '../queue-manager'
+import { backoffDelay, generateId, toError } from '../utils'
 
 export interface WorkerOptions {
-  name?: string
   connection?: string
-  queue?: string[]
+  queue?: string | string[]
+  name?: string
   delay?: number
-  memory?: number
-  timeout?: number
-  sleep?: number
+  memory?: number // Memory limit in MB
+  timeout?: number // Job timeout in ms
+  sleep?: number // Sleep time when no jobs in ms
   maxTries?: number
   force?: boolean
   stopWhenEmpty?: boolean
   maxJobs?: number
-  maxTime?: number
-  rest?: number
+  maxTime?: number // Max time in seconds
+  rest?: number // Rest time between jobs in ms
 }
 
 export interface WorkerEvents {
-  jobProcessing: (job: QueueJob<any>) => void
-  jobProcessed: (job: QueueJob<any>, result: any) => void
-  jobFailed: (job: QueueJob<any>, error: Error) => void
-  jobRetry: (job: QueueJob<any>) => void
-  jobTimeout: (job: QueueJob<any>) => void
+  jobProcessing: (job: Job<any>) => void
+  jobProcessed: (job: Job<any>, result: any) => void
+  jobFailed: (job: Job<any>, error: Error) => void
+  jobRetry: (job: Job<any>) => void
   workerStopping: (status: number) => void
+  memoryExceeded: () => void
 }
 
 export interface WorkerStats {
   jobsProcessed: number
-  runtime: number
+  jobsFailed: number
+  startTime: Date
+  uptime: number
+  memoryUsage: number
   isRunning: boolean
-  lastRestart: number
 }
 
+/**
+ * Laravel-style queue worker built on top of `bun-queue`'s atomic Lua job claiming,
+ * `JobProcessor` class/handler hydration + middleware, real backoff retries,
+ * and `FailedJobManager` logging.
+ */
 export class QueueWorker {
-  private logger = createLogger()
-  private failedJobManager: FailedJobManager
+  private readonly manager: QueueManager
+  private readonly failedJobManager: FailedJobManager
+  private readonly processor: JobProcessor
+  private readonly emitter = new EventEmitter()
+  private readonly options: Required<Omit<WorkerOptions, 'queue'>> & { queues: string[] }
+  private readonly logger = createLogger('queue-worker')
+
   private isRunning = false
   private shouldStop = false
+  private workPromise: Promise<void> | null = null
   private jobsProcessed = 0
-  private startTime = Date.now()
-  private lastRestart = Date.now()
-  private events: Partial<WorkerEvents> = {}
+  private jobsFailed = 0
+  private startTime = new Date()
 
-  constructor(
-    private config: QueueManagerConfig,
-    private options: WorkerOptions = {},
-  ) {
-    this.failedJobManager = new FailedJobManager(
-      config.failed?.driver || 'redis',
-      config.failed,
-    )
-
-    if (options.name) {
-      this.logger.info(`Queue worker "${options.name}" initialized`)
-    }
-  }
-
-  async work(): Promise<void> {
-    this.isRunning = true
-    this.shouldStop = false
-    this.startTime = Date.now()
-    this.jobsProcessed = 0
-
-    this.logger.info('Queue worker started')
-
-    while (!this.shouldStop && this.isRunning) {
-      try {
-        await this.runNextJob()
-        await this.checkLimits()
-      }
-      catch (error) {
-        this.logger.error('Worker error:', error)
-        await this.sleep(this.options.sleep || 3000)
-      }
-    }
-
-    this.logger.info('Queue worker stopped')
-  }
-
-  async stop(status: number = 0, options: { wait?: boolean } = {}): Promise<void> {
-    this.shouldStop = true
-
-    if (options.wait) {
-      // Wait for current job to finish
-      while (this.isRunning) {
-        await this.sleep(100)
-      }
+  constructor(configOrManager?: QueueManagerConfig | QueueManager, options: WorkerOptions = {}) {
+    if (configOrManager && 'connection' in configOrManager && typeof configOrManager.connection === 'function') {
+      this.manager = configOrManager as QueueManager
     }
     else {
-      this.isRunning = false
+      this.manager = getQueueManager(configOrManager as QueueManagerConfig | undefined)
     }
 
-    this.events.workerStopping?.(status)
-    this.logger.info(`Worker stopped with status ${status}`)
+    const failedDriver: QueueDriverName = (configOrManager && 'failed' in configOrManager && configOrManager.failed?.driver)
+      ? configOrManager.failed.driver
+      : (this.manager.connection(options.connection).config.driver || 'redis')
+
+    this.failedJobManager = new FailedJobManager(failedDriver, {
+      prefix: (configOrManager && 'failed' in configOrManager) ? configOrManager.failed?.prefix : undefined,
+      table: (configOrManager && 'failed' in configOrManager) ? configOrManager.failed?.table : undefined,
+      queueConfig: this.manager.connection(options.connection).config,
+    })
+
+    this.processor = new JobProcessor({
+      logLevel: this.manager.connection(options.connection).config.logLevel,
+    })
+
+    const queues = Array.isArray(options.queue)
+      ? options.queue
+      : options.queue
+        ? options.queue.split(',').map(q => q.trim()).filter(Boolean)
+        : ['default']
+
+    this.options = {
+      connection: options.connection || this.manager.getDefaultConnection(),
+      queues: queues.length > 0 ? queues : ['default'],
+      name: options.name || `worker_${generateId()}`,
+      delay: options.delay ?? 0,
+      memory: options.memory ?? 128,
+      timeout: options.timeout ?? 60000,
+      sleep: options.sleep ?? 50,
+      maxTries: options.maxTries ?? 3,
+      force: options.force ?? false,
+      stopWhenEmpty: options.stopWhenEmpty ?? false,
+      maxJobs: options.maxJobs ?? 0,
+      maxTime: options.maxTime ?? 0,
+      rest: options.rest ?? 0,
+    }
   }
 
+  /**
+   * Run the worker loop until stopped or limit reached.
+   * Always resets `isRunning = false` in `finally` so `stop({ wait: true })` never deadlocks.
+   */
+  async work(): Promise<void> {
+    if (this.isRunning) {
+      throw new Error('Worker is already running')
+    }
+
+    this.isRunning = true
+    this.shouldStop = false
+    this.startTime = new Date()
+
+    this.logger.info(`Starting worker "${this.options.name}" on ${this.options.connection} (${this.options.queues.join(', ')})`)
+
+    const loop = (async () => {
+      try {
+        while (!this.shouldStop) {
+          if (this.shouldStopDueToLimits()) {
+            break
+          }
+
+          const processed = await this.runNextJob()
+
+          if (!processed) {
+            if (this.options.stopWhenEmpty) {
+              this.logger.info('No jobs available, stopping worker (stopWhenEmpty)')
+              break
+            }
+            await this.sleep(this.options.sleep)
+          }
+          else if (this.options.rest > 0) {
+            await this.sleep(this.options.rest)
+          }
+        }
+      }
+      finally {
+        this.isRunning = false
+        this.workPromise = null
+        this.emitter.emit('workerStopping', 0)
+        this.logger.info(`Worker "${this.options.name}" stopped (processed=${this.jobsProcessed}, failed=${this.jobsFailed})`)
+      }
+    })()
+
+    this.workPromise = loop
+    return loop
+  }
+
+  /**
+   * Gracefully stop the worker. Never deadlocks even with `{ wait: true }`.
+   */
+  async stop(status = 0, options: { wait?: boolean } = {}): Promise<void> {
+    this.shouldStop = true
+    if (options.wait && this.workPromise) {
+      await this.workPromise.catch(() => {})
+    }
+    else if (!this.isRunning) {
+      this.emitter.emit('workerStopping', status)
+    }
+  }
+
+  /**
+   * Restart the worker cleanly.
+   */
   async restart(): Promise<void> {
     await this.stop(0, { wait: true })
-    this.lastRestart = Date.now()
-    await this.work()
+    return this.work()
   }
 
-  private async runNextJob(): Promise<void> {
-    const { getQueueManager } = await import('../queue-manager')
-    const queueManager = getQueueManager(this.config)
+  /**
+   * Atomically claim and execute the next available job across configured queues.
+   */
+  private async runNextJob(): Promise<boolean> {
+    const conn = this.manager.connection(this.options.connection)
 
-    const connection = queueManager.connection(this.options.connection)
-    const queues = this.options.queue || ['default']
+    for (const queueName of this.options.queues) {
+      const queue = conn.queue(queueName)
+      await queue.ensureReady()
 
-    for (const queueName of queues) {
-      const queue = connection.queue(queueName)
+      // Promote due delayed jobs atomically
+      await scriptLoader.execCommand(
+        queue.redisClient,
+        'promoteDelayed',
+        [queue.getKey('delayed'), queue.getKey('waiting')],
+        [Date.now().toString(), '100'],
+      )
 
-      // Get next job from queue
-      const job = await this.getNextJob(queue)
-      if (job) {
-        await this.processJob(job, queueName)
-        return
+      const leaseToken = generateId()
+      const claimedAt = Date.now()
+      const claimed = await scriptLoader.execCommand(
+        queue.redisClient,
+        'claimJobs',
+        [
+          queue.getKey('waiting'),
+          queue.getKey('active'),
+          queue.getKey('meta:paused'),
+          queue.getKey('active-leases'),
+        ],
+        ['1', claimedAt.toString(), leaseToken],
+      ) as string[]
+
+      if (!claimed || claimed.length === 0) continue
+
+      const jobId = claimed[0]
+      const job = await queue.getJob(jobId)
+      if (!job) {
+        await queue.redisClient.send('LREM', [queue.getKey('active'), '0', jobId]).catch(() => {})
+        await queue.redisClient.send('HDEL', [queue.getKey('active-leases'), jobId]).catch(() => {})
+        continue
       }
+
+      job.leaseToken = leaseToken
+      await queue.redisClient.send('HSET', [
+        queue.getJobKey(jobId),
+        'processedOn',
+        claimedAt.toString(),
+        'heartbeatAt',
+        claimedAt.toString(),
+        'leaseToken',
+        leaseToken,
+      ])
+      job.processedOn = claimedAt
+      job.heartbeatAt = claimedAt
+      queue.events.emitJobActive(jobId)
+
+      await this.processClaimedJob(job, leaseToken)
+      return true
     }
 
-    // No jobs found, sleep
-    if (this.options.stopWhenEmpty) {
-      this.shouldStop = true
+    return false
+  }
+
+  private async processClaimedJob(queueJob: Job<any>, leaseToken: string): Promise<void> {
+    this.emitter.emit('jobProcessing', queueJob)
+    const timeout = queueJob.opts.timeout ?? this.options.timeout
+
+    try {
+      const result = await this.processor.processWithTimeout(queueJob, timeout)
+      await queueJob.moveToCompleted(result, leaseToken)
+      await queueJob.queue.onJobCompleted(queueJob)
+
+      this.jobsProcessed += 1
+      this.emitter.emit('jobProcessed', queueJob, result)
+    }
+    catch (rawError) {
+      const error = toError(rawError)
+      await this.handleJobException(queueJob, error, leaseToken)
+    }
+  }
+
+  private async handleJobException(queueJob: Job<any>, error: Error, leaseToken: string): Promise<void> {
+    const maxTries = queueJob.opts.attempts ?? this.options.maxTries
+    const nextAttempt = queueJob.attemptsMade + 1
+
+    if (nextAttempt < maxTries) {
+      const configuredBackoff = queueJob.opts.backoff
+      const delayMs = configuredBackoff
+        ? backoffDelay(configuredBackoff, nextAttempt)
+        : this.options.delay > 0
+          ? this.options.delay
+          : 0
+
+      if (delayMs > 0) {
+        await queueJob.moveToDelayedRetry(error, Date.now() + delayMs, leaseToken)
+      }
+      else {
+        await queueJob.retryImmediately(error, leaseToken)
+      }
+      this.emitter.emit('jobRetry', queueJob)
       return
     }
 
-    await this.sleep(this.options.sleep || 3000)
-  }
+    await queueJob.moveToFailed(error, undefined, leaseToken)
+    await queueJob.queue.onJobFailed(queueJob)
+    this.jobsFailed += 1
 
-  private async getNextJob(queue: any): Promise<QueueJob<any> | null> {
+    let serializedPayload = '{}'
     try {
-      // Get waiting jobs
-      const waitingJobs = await queue.getJobs('waiting', 0, 0)
-      if (waitingJobs.length > 0) {
-        return waitingJobs[0]
-      }
-
-      // Check delayed jobs that are ready
-      const delayedJobs = await queue.getJobs('delayed')
-      for (const job of delayedJobs) {
-        if (job.timestamp + job.delay <= Date.now()) {
-          return job
-        }
-      }
-
-      return null
+      serializedPayload = JSON.stringify(queueJob.data ?? {})
     }
-    catch (error) {
-      this.logger.error('Error getting next job:', error)
-      return null
-    }
-  }
-
-  private async processJob(queueJob: QueueJob<any>, queueName: string): Promise<void> {
-    const startTime = Date.now()
-
-    try {
-      this.events.jobProcessing?.(queueJob)
-      this.logger.debug(`Processing job ${queueJob.id} from queue ${queueName}`)
-
-      // Move job to active
-      // await queueJob.moveToActive()
-
-      // Process the job
-      const result = await this.executeJob(queueJob)
-
-      // Move job to completed
-      await queueJob.moveToCompleted(result)
-
-      const duration = Date.now() - startTime
-      this.logger.debug(`Job ${queueJob.id} completed in ${duration}ms`)
-
-      this.events.jobProcessed?.(queueJob, result)
-      this.jobsProcessed++
-    }
-    catch (error) {
-      await this.handleJobException(queueJob, error as Error, queueName)
-    }
-  }
-
-  private async executeJob(queueJob: QueueJob<any>): Promise<any> {
-    const jobData = queueJob.data
-
-    // Check if this is a job class
-    if (this.isJobClass(jobData)) {
-      return this.executeJobClass(queueJob, jobData)
+    catch {
+      serializedPayload = '{}'
     }
 
-    // Handle regular data jobs
-    return jobData
-  }
-
-  private async executeJobClass(queueJob: QueueJob<any>, jobData: any): Promise<any> {
-    const { job: jobInstance, args = [] } = jobData as {
-      job: Job
-      args: any[]
-    }
-
-    // Set the queue job reference
-    jobInstance.job = queueJob
-
-    // Check timeout
-    const timeout = jobInstance.timeout || this.options.timeout || 60000
-    const timeoutPromise = new Promise((_, reject) => {
-      setTimeout(() => reject(new Error('Job timeout')), timeout)
-    })
-
-    try {
-      // Execute with timeout
-      const result = await Promise.race([
-        jobInstance.handle(...args),
-        timeoutPromise,
-      ])
-
-      return result
-    }
-    catch (error) {
-      if ((error as Error).message === 'Job timeout') {
-        this.events.jobTimeout?.(queueJob)
-        throw new Error(`Job ${queueJob.id} timed out after ${timeout}ms`)
-      }
-      throw error
-    }
-  }
-
-  private async handleJobException(queueJob: QueueJob<any>, error: Error, queueName: string): Promise<void> {
-    this.logger.error(`Job ${queueJob.id} failed:`, error)
-
-    const maxTries = this.getJobMaxTries(queueJob)
-
-    if (queueJob.attemptsMade < maxTries) {
-      // Retry the job
-      await this.retryJob(queueJob, error)
-    }
-    else {
-      // Move to failed
-      await this.failJob(queueJob, error, queueName)
-    }
-
-    this.events.jobFailed?.(queueJob, error)
-  }
-
-  private async retryJob(queueJob: QueueJob<any>, _error: Error): Promise<void> {
-    const delay = this.calculateRetryDelay(queueJob)
-
-    this.logger.info(`Retrying job ${queueJob.id} in ${delay}ms (attempt ${queueJob.attemptsMade + 1})`)
-
-    // In a real implementation, you'd reschedule the job with delay
-    this.events.jobRetry?.(queueJob)
-  }
-
-  private async failJob(queueJob: QueueJob<any>, error: Error, queueName: string): Promise<void> {
-    // Log to failed jobs
     await this.failedJobManager.log(
-      this.options.connection || 'default',
-      queueName,
-      JSON.stringify(queueJob.data),
+      this.options.connection,
+      queueJob.queue.name,
+      serializedPayload,
       error,
     )
 
-    // Move job to failed
-    await queueJob.moveToFailed(error)
-
-    // Call job's failed method if it exists
-    const jobData = queueJob.data
-    if (this.isJobClass(jobData) && typeof jobData.job.failed === 'function') {
-      try {
-        await jobData.job.failed(error)
-      }
-      catch (failedError) {
-        this.logger.error(`Job failed method threw error:`, failedError)
-      }
-    }
-
-    this.logger.error(`Job ${queueJob.id} failed permanently after ${queueJob.attemptsMade} attempts`)
+    this.emitter.emit('jobFailed', queueJob, error)
   }
 
-  private isJobClass(data: any): boolean {
-    return (
-      data
-      && typeof data === 'object'
-      && data.class
-      && data.method
-      && data.job
-      && typeof data.job.handle === 'function'
-    )
-  }
-
-  private getJobMaxTries(queueJob: QueueJob<any>): number {
-    const jobData = queueJob.data
-
-    if (this.isJobClass(jobData) && jobData.job.tries) {
-      return jobData.job.tries
+  private shouldStopDueToLimits(): boolean {
+    if (this.options.maxJobs > 0 && this.jobsProcessed >= this.options.maxJobs) {
+      this.logger.info(`Reached max jobs limit (${this.options.maxJobs})`)
+      return true
     }
 
-    return queueJob.opts.attempts || this.options.maxTries || 3
-  }
-
-  private calculateRetryDelay(queueJob: QueueJob<any>): number {
-    const jobData = queueJob.data
-
-    if (this.isJobClass(jobData) && jobData.job.backoff) {
-      const backoff = jobData.job.backoff
-      // `attemptsMade` has not been incremented for the attempt that just
-      // failed on this path, so shift it to the 1-based count backoffDelay
-      // expects. Entries are milliseconds, matching the `{ type, delay }`
-      // form — they used to be multiplied by 1000 here, which turned the
-      // documented `[1000, 2000, 4000]` into waits of 16 to 66 minutes.
-      return backoffDelay(Array.isArray(backoff) ? backoff : [backoff], queueJob.attemptsMade + 1)
-    }
-
-    // Default exponential backoff
-    return Math.min(1000 * 2 ** queueJob.attemptsMade, 30000)
-  }
-
-  private async checkLimits(): Promise<void> {
-    // Check max jobs limit
-    if (this.options.maxJobs && this.jobsProcessed >= this.options.maxJobs) {
-      this.logger.info(`Worker stopping: processed ${this.jobsProcessed} jobs (limit: ${this.options.maxJobs})`)
-      this.shouldStop = true
-      return
-    }
-
-    // Check max time limit
-    if (this.options.maxTime) {
-      const runtime = Date.now() - this.startTime
-      if (runtime >= this.options.maxTime * 1000) {
-        this.logger.info(`Worker stopping: runtime ${runtime}ms exceeded limit ${this.options.maxTime}s`)
-        this.shouldStop = true
-        return
+    if (this.options.maxTime > 0) {
+      const elapsedSeconds = (Date.now() - this.startTime.getTime()) / 1000
+      if (elapsedSeconds >= this.options.maxTime) {
+        this.logger.info(`Reached max time limit (${this.options.maxTime}s)`)
+        return true
       }
     }
 
-    // Check memory limit
-    if (this.options.memory) {
-      const memoryUsage = process.memoryUsage()
-      const memoryMB = memoryUsage.heapUsed / 1024 / 1024
-
-      if (memoryMB > this.options.memory) {
-        this.logger.info(`Worker stopping: memory usage ${memoryMB}MB exceeded limit ${this.options.memory}MB`)
-        this.shouldStop = true
+    if (this.options.memory > 0) {
+      const memoryUsageMB = process.memoryUsage().heapUsed / 1024 / 1024
+      if (memoryUsageMB >= this.options.memory) {
+        this.logger.warn(`Memory limit exceeded (${memoryUsageMB.toFixed(1)}MB >= ${this.options.memory}MB)`)
+        this.emitter.emit('memoryExceeded')
+        return true
       }
     }
+
+    return false
   }
 
-  private async sleep(ms: number): Promise<void> {
-    return new Promise(resolve => setTimeout(resolve, ms))
+  private sleep(ms: number): Promise<void> {
+    return new Promise((resolve) => {
+      const t = setTimeout(resolve, Math.max(1, ms))
+      if (typeof t.unref === 'function') t.unref()
+    })
   }
 
-  // Event registration
-  on<K extends keyof WorkerEvents>(event: K, callback: WorkerEvents[K]): this {
-    this.events[event] = callback
+  on<K extends keyof WorkerEvents>(event: K, listener: WorkerEvents[K]): this {
+    this.emitter.on(event, listener)
     return this
   }
 
-  // Stats
+  off<K extends keyof WorkerEvents>(event: K, listener: WorkerEvents[K]): this {
+    this.emitter.off(event, listener)
+    return this
+  }
+
   getStats(): WorkerStats {
     return {
       jobsProcessed: this.jobsProcessed,
-      runtime: Date.now() - this.startTime,
+      jobsFailed: this.jobsFailed,
+      startTime: this.startTime,
+      uptime: Math.floor((Date.now() - this.startTime.getTime()) / 1000),
+      memoryUsage: Math.round((process.memoryUsage().heapUsed / 1024 / 1024) * 100) / 100,
       isRunning: this.isRunning,
-      lastRestart: this.lastRestart,
     }
   }
 }

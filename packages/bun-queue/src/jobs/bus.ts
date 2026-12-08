@@ -1,240 +1,403 @@
-import type { Job as QueueJob } from '../job'
-import type { JobBase as Job } from '../job-base'
+import type { Job } from '../job'
+import type { JobContract } from '../job-base'
+import { dispatch, dispatchAfter, dispatchChain, dispatchIf, dispatchSync, dispatchUnless } from '../dispatch'
+import { getQueueManager } from '../queue-manager'
+import { generateId, toError } from '../utils'
 
-export interface BatchableJob extends Job {
+export interface BatchableJob extends JobContract {
   batchId?: string
-  allowFailures?: boolean
 }
 
-export interface Batch {
+export interface BusBatchOptions {
+  name?: string
+  queue?: string
+  connection?: string
+  allowFailures?: boolean
+  allowedFailures?: number
+  concurrency?: number
+  timeout?: number
+}
+
+export interface BatchResult {
+  id: string
+  jobs: Job<any>[]
+  completed: number
+  failed: number
+  total: number
+}
+
+export interface BusBatch {
   id: string
   name?: string
+  total: number
   totalJobs: number
   pendingJobs: number
   processedJobs: number
   failedJobs: number
+  failedJobIds: string[]
+  options: BusBatchOptions
   createdAt: Date
-  finishedAt?: Date
   cancelledAt?: Date
+  finishedAt?: Date
+  progress: () => number
+  finished: () => boolean
+  cancelled: () => boolean
+  hasFailures: () => boolean
+  cancel: () => Promise<void>
+  delete: () => Promise<void>
 }
 
 export interface PendingBatch {
-  add: (jobs: Job | Job[]) => this
-  before: (callback: (batch: Batch) => void) => this
-  progress: (callback: (batch: Batch) => void) => this
-  then: (callback: (batch: Batch) => void) => this
-  catch: (callback: (batch: Batch, error: Error) => void) => this
-  finally: (callback: (batch: Batch) => void) => this
-  allowFailures: (failures?: number) => this
-  onQueue: (queue: string) => this
-  onConnection: (connection: string) => this
-  dispatch: () => Promise<Batch>
+  add: (jobs: JobContract | JobContract[]) => PendingBatch
+  name: (name: string) => PendingBatch
+  onQueue: (queue: string) => PendingBatch
+  onConnection: (connection: string) => PendingBatch
+  allowFailures: (allow?: boolean | number) => PendingBatch
+  withConcurrency: (concurrency: number) => PendingBatch
+  withTimeout: (timeoutMs: number) => PendingBatch
+  before: (callback: (batch: BusBatch) => void | Promise<void>) => PendingBatch
+  progress: (callback: (batch: BusBatch) => void | Promise<void>) => PendingBatch
+  onSuccess: (callback: (batch: BusBatch) => void | Promise<void>) => PendingBatch
+  then: (callback: (batch: BusBatch) => void | Promise<void>) => PendingBatch
+  catch: (callback: (batch: BusBatch, error: Error) => void | Promise<void>) => PendingBatch
+  finally: (callback: (batch: BusBatch) => void | Promise<void>) => PendingBatch
+  dispatch: () => Promise<BusBatch>
 }
 
+function clonePreservingPrototype<T extends object>(instance: T): T {
+  return Object.assign(Object.create(Object.getPrototypeOf(instance)), instance)
+}
+
+/**
+ * Unified event-driven JobBatch (replaces both legacy `dispatch.ts:JobBatch` and
+ * the polling `jobs/bus.ts:JobBatch`). Subscribes to `Queue.events` instead of
+ * leaking infinite `setTimeout` polling loops, persists batch state in Redis,
+ * and properly tracks completions, failures, and cancellation.
+ */
 export class JobBatch implements PendingBatch {
-  private jobs: Job[] = []
-  private beforeCallbacks: Array<(batch: Batch) => void> = []
-  private progressCallbacks: Array<(batch: Batch) => void> = []
-  private thenCallbacks: Array<(batch: Batch) => void> = []
-  private catchCallbacks: Array<(batch: Batch, error: Error) => void> = []
-  private finallyCallbacks: Array<(batch: Batch) => void> = []
-  private allowedFailures?: number
-  private queueName?: string
-  private connectionName?: string
+  private readonly jobs: JobContract[] = []
+  private readonly batchOptions: BusBatchOptions = {}
+  private readonly beforeCallbacks: Array<(batch: BusBatch) => void | Promise<void>> = []
+  private readonly progressCallbacks: Array<(batch: BusBatch) => void | Promise<void>> = []
+  private readonly successCallbacks: Array<(batch: BusBatch) => void | Promise<void>> = []
+  private readonly catchCallbacks: Array<(batch: BusBatch, error: Error) => void | Promise<void>> = []
+  private readonly finallyCallbacks: Array<(batch: BusBatch) => void | Promise<void>> = []
+  private readonly unsubscribers: Array<() => void> = []
 
-  constructor(private batchName?: string) {}
+  constructor(options?: string | BusBatchOptions) {
+    if (typeof options === 'string') {
+      this.batchOptions.name = options
+    }
+    else if (options) {
+      Object.assign(this.batchOptions, options)
+    }
+  }
 
-  add(jobs: Job | Job[]): this {
-    const jobArray = Array.isArray(jobs) ? jobs : [jobs]
-    this.jobs.push(...jobArray)
+  add(jobs: JobContract | JobContract[]): PendingBatch {
+    if (Array.isArray(jobs)) {
+      this.jobs.push(...jobs)
+    }
+    else {
+      this.jobs.push(jobs)
+    }
     return this
   }
 
-  before(callback: (batch: Batch) => void): this {
+  name(name: string): PendingBatch {
+    this.batchOptions.name = name
+    return this
+  }
+
+  onQueue(queue: string): PendingBatch {
+    this.batchOptions.queue = queue
+    return this
+  }
+
+  onConnection(connection: string): PendingBatch {
+    this.batchOptions.connection = connection
+    return this
+  }
+
+  allowFailures(allow: boolean | number = true): PendingBatch {
+    if (typeof allow === 'number') {
+      this.batchOptions.allowFailures = allow > 0
+      this.batchOptions.allowedFailures = allow
+    }
+    else {
+      this.batchOptions.allowFailures = allow
+    }
+    return this
+  }
+
+  withConcurrency(concurrency: number): PendingBatch {
+    this.batchOptions.concurrency = concurrency
+    return this
+  }
+
+  withTimeout(timeoutMs: number): PendingBatch {
+    this.batchOptions.timeout = timeoutMs
+    return this
+  }
+
+  before(callback: (batch: BusBatch) => void | Promise<void>): PendingBatch {
     this.beforeCallbacks.push(callback)
     return this
   }
 
-  progress(callback: (batch: Batch) => void): this {
+  progress(callback: (batch: BusBatch) => void | Promise<void>): PendingBatch {
     this.progressCallbacks.push(callback)
     return this
   }
 
-  then(callback: (batch: Batch) => void): this {
-    this.thenCallbacks.push(callback)
+  onSuccess(callback: (batch: BusBatch) => void | Promise<void>): PendingBatch {
+    this.successCallbacks.push(callback)
     return this
   }
 
-  catch(callback: (batch: Batch, error: Error) => void): this {
+  /**
+   * Register a completion callback. Note: avoid returning a `PendingBatch` directly
+   * from an `async` function without calling `.dispatch()`.
+   */
+  then(callback: (batch: BusBatch) => void | Promise<void>): PendingBatch {
+    this.successCallbacks.push(callback)
+    return this
+  }
+
+  catch(callback: (batch: BusBatch, error: Error) => void | Promise<void>): PendingBatch {
     this.catchCallbacks.push(callback)
     return this
   }
 
-  finally(callback: (batch: Batch) => void): this {
+  finally(callback: (batch: BusBatch) => void | Promise<void>): PendingBatch {
     this.finallyCallbacks.push(callback)
     return this
   }
 
-  allowFailures(failures: number = Infinity): this {
-    this.allowedFailures = failures
-    return this
-  }
+  async dispatch(): Promise<BusBatch> {
+    const batchId = `batch_${generateId()}`
+    const manager = getQueueManager()
+    const connectionName = this.batchOptions.connection || manager.getDefaultConnection()
+    const queueName = this.batchOptions.queue || 'default'
+    const queue = manager.connection(connectionName).queue(queueName)
+    const batchKey = `${queue.keyPrefix}:batch:${batchId}`
 
-  onQueue(queue: string): this {
-    this.queueName = queue
-    return this
-  }
-
-  onConnection(connection: string): this {
-    this.connectionName = connection
-    return this
-  }
-
-  async dispatch(): Promise<Batch> {
-    const batchId = `batch_${Date.now()}_${Math.random().toString(36).substring(2)}`
-
-    const batch: Batch = {
+    const batchState: BusBatch = {
       id: batchId,
-      name: this.batchName,
+      name: this.batchOptions.name,
+      total: this.jobs.length,
       totalJobs: this.jobs.length,
       pendingJobs: this.jobs.length,
       processedJobs: 0,
       failedJobs: 0,
+      failedJobIds: [],
+      options: { ...this.batchOptions },
       createdAt: new Date(),
+      progress() {
+        return this.totalJobs === 0 ? 100 : Math.round((this.processedJobs / this.totalJobs) * 100)
+      },
+      finished() {
+        return this.finishedAt !== undefined
+      },
+      cancelled() {
+        return this.cancelledAt !== undefined
+      },
+      hasFailures() {
+        return this.failedJobs > 0
+      },
+      cancel: async (): Promise<void> => {
+        if (batchState.cancelledAt) return
+        batchState.cancelledAt = new Date()
+        await queue.redisClient.send('HSET', [batchKey, 'status', 'cancelled']).catch(() => {})
+        this.cleanupListeners()
+      },
+      delete: async (): Promise<void> => {
+        this.cleanupListeners()
+        await queue.redisClient.send('DEL', [batchKey]).catch(() => {})
+        await queue.redisClient.send('SREM', [`${queue.keyPrefix}:batches`, batchId]).catch(() => {})
+      },
     }
 
-    // Execute before callbacks
-    this.beforeCallbacks.forEach(callback => callback(batch))
+    await queue.ensureReady()
+    await queue.redisClient.send('HSET', [
+      batchKey,
+      'id',
+      batchId,
+      'name',
+      this.batchOptions.name || batchId,
+      'status',
+      this.jobs.length === 0 ? 'completed' : 'waiting',
+      'totalJobs',
+      String(this.jobs.length),
+      'timestamp',
+      String(batchState.createdAt.getTime()),
+    ])
+    await queue.redisClient.send('SADD', [`${queue.keyPrefix}:batches`, batchId])
 
-    // Set batch properties on jobs and dispatch them
-    const dispatchPromises = this.jobs.map(async (job, index) => {
-      // Set batch properties
-      if ('batchId' in job) {
-        (job as BatchableJob).batchId = batchId
+    await this.invokeCallbacks(this.beforeCallbacks, batchState)
+
+    // Handle empty batch immediately
+    if (this.jobs.length === 0) {
+      batchState.finishedAt = new Date()
+      await this.invokeCallbacks(this.successCallbacks, batchState)
+      await this.invokeCallbacks(this.finallyCallbacks, batchState)
+      return batchState
+    }
+
+    const trackedJobIds = new Set<string>()
+    let finalized = false
+
+    const finalizeBatch = async (): Promise<void> => {
+      if (finalized) return
+      finalized = true
+      batchState.finishedAt = new Date()
+      this.cleanupListeners()
+
+      const finalStatus = batchState.cancelled()
+        ? 'cancelled'
+        : batchState.hasFailures() && !this.batchOptions.allowFailures
+          ? 'failed'
+          : 'completed'
+
+      await queue.redisClient.send('HSET', [
+        batchKey,
+        'status',
+        finalStatus,
+        'finishedAt',
+        String(batchState.finishedAt.getTime()),
+        'progress',
+        '100',
+      ]).catch(() => {})
+
+      if (!batchState.hasFailures() || this.batchOptions.allowFailures) {
+        await this.invokeCallbacks(this.successCallbacks, batchState)
       }
-      if ('allowFailures' in job && this.allowedFailures !== undefined) {
-        (job as BatchableJob).allowFailures = this.allowedFailures !== undefined
+      await this.invokeCallbacks(this.finallyCallbacks, batchState)
+    }
+
+    const onCompleted = (jobId: string): void => {
+      if (!trackedJobIds.has(jobId) || finalized) return
+      trackedJobIds.delete(jobId)
+      batchState.processedJobs += 1
+      batchState.pendingJobs = Math.max(0, batchState.pendingJobs - 1)
+      void this.invokeCallbacks(this.progressCallbacks, batchState)
+      if (batchState.pendingJobs === 0) {
+        void finalizeBatch()
       }
+    }
 
-      // Override queue and connection if specified
-      if (this.queueName)
-        job.onQueue(this.queueName)
-      if (this.connectionName)
-        job.onConnection(this.connectionName)
+    const onFailed = (jobId: string, error: Error): void => {
+      if (!trackedJobIds.has(jobId) || finalized) return
+      trackedJobIds.delete(jobId)
+      batchState.failedJobs += 1
+      batchState.failedJobIds.push(jobId)
+      batchState.processedJobs += 1
+      batchState.pendingJobs = Math.max(0, batchState.pendingJobs - 1)
 
-      try {
-        const queueJob = await job.dispatch()
+      void this.invokeCatchCallbacks(batchState, error)
 
-        // Monitor job completion
-        this.monitorJob(queueJob, batch, index)
+      const maxAllowed = this.batchOptions.allowedFailures
+      const exceededFailures = !this.batchOptions.allowFailures
+        || (maxAllowed !== undefined && batchState.failedJobs > maxAllowed)
 
-        return queueJob
+      if (exceededFailures) {
+        void batchState.cancel().then(() => finalizeBatch())
       }
-      catch (error) {
-        batch.failedJobs++
-        batch.pendingJobs--
-
-        this.progressCallbacks.forEach(callback => callback(batch))
-        this.catchCallbacks.forEach(callback => callback(batch, error as Error))
-
-        throw error
+      else if (batchState.pendingJobs === 0) {
+        void finalizeBatch()
       }
-    })
+    }
+
+    queue.events.on('jobCompleted', onCompleted)
+    queue.events.on('jobFailed', onFailed)
+    this.unsubscribers.push(
+      () => queue.events.off('jobCompleted', onCompleted),
+      () => queue.events.off('jobFailed', onFailed),
+    )
 
     try {
-      await Promise.all(dispatchPromises)
-      return batch
+      for (const job of this.jobs) {
+        const cloned = clonePreservingPrototype(job) as BatchableJob
+        if (this.batchOptions.queue) cloned.queue = this.batchOptions.queue
+        if (this.batchOptions.connection) cloned.connection = this.batchOptions.connection
+        cloned.batchId = batchId
+
+        const queuedJob = await queue.dispatchJob(cloned)
+        trackedJobIds.add(queuedJob.id)
+      }
     }
-    catch (error) {
-      // Handle batch-level errors
-      this.catchCallbacks.forEach(callback => callback(batch, error as Error))
+    catch (rawError) {
+      const error = toError(rawError)
+      this.cleanupListeners()
+      await this.invokeCatchCallbacks(batchState, error)
+      await this.invokeCallbacks(this.finallyCallbacks, batchState)
       throw error
+    }
+
+    return batchState
+  }
+
+  private cleanupListeners(): void {
+    for (const unsub of this.unsubscribers.splice(0)) {
+      unsub()
     }
   }
 
-  private async monitorJob(queueJob: QueueJob<any>, batch: Batch, _jobIndex: number): Promise<void> {
-    // This is a simplified monitoring approach
-    // In a real implementation, you'd want to use proper event listeners
-
-    const checkJob = async () => {
-      await queueJob.refresh()
-
-      if (queueJob.finishedOn) {
-        if (queueJob.failedReason) {
-          batch.failedJobs++
-        }
-        else {
-          batch.processedJobs++
-        }
-        batch.pendingJobs--
-
-        // Execute progress callbacks
-        this.progressCallbacks.forEach(callback => callback(batch))
-
-        // Check if batch is complete
-        if (batch.pendingJobs === 0) {
-          batch.finishedAt = new Date()
-
-          if (batch.failedJobs === 0 || (this.allowedFailures && batch.failedJobs <= this.allowedFailures)) {
-            this.thenCallbacks.forEach(callback => callback(batch))
-          }
-          else {
-            this.catchCallbacks.forEach(callback =>
-              callback(batch, new Error(`Batch failed with ${batch.failedJobs} failed jobs`)),
-            )
-          }
-
-          this.finallyCallbacks.forEach(callback => callback(batch))
-        }
+  private async invokeCallbacks(
+    callbacks: Array<(batch: BusBatch) => void | Promise<void>>,
+    batchState: BusBatch,
+  ): Promise<void> {
+    for (const cb of callbacks) {
+      try {
+        await cb(batchState)
       }
-      else {
-        // Job still pending, check again later
-        setTimeout(checkJob, 1000)
+      catch {
+        // Isolate user callback errors
       }
     }
+  }
 
-    setTimeout(checkJob, 100)
+  private async invokeCatchCallbacks(batchState: BusBatch, error: Error): Promise<void> {
+    for (const cb of this.catchCallbacks) {
+      try {
+        await cb(batchState, error)
+      }
+      catch {
+        // Isolate user callback errors
+      }
+    }
   }
 }
 
+export function batch(options?: string | BusBatchOptions): PendingBatch {
+  return new JobBatch(options)
+}
+
 export class Bus {
-  static batch(name?: string): PendingBatch {
-    return new JobBatch(name)
+  static batch(options?: string | BusBatchOptions): PendingBatch {
+    return new JobBatch(options)
   }
 
-  static async dispatch(job: Job, ...args: any[]): Promise<QueueJob<any>> {
-    return job.dispatch(...args)
+  static async dispatch(job: JobContract, ...args: any[]): Promise<Job<any>> {
+    return dispatch(job, ...args)
   }
 
-  static async dispatchSync(job: Job, ...args: any[]): Promise<any> {
-    return job.dispatchSync(...args)
+  static async dispatchSync(job: JobContract, ...args: any[]): Promise<any> {
+    return dispatchSync(job, ...args)
   }
 
-  static async dispatchIf(
-    condition: boolean,
-    job: Job,
-    ...args: any[]
-  ): Promise<QueueJob<any> | null> {
-    return job.dispatchIf(condition, ...args)
+  static async dispatchIf(condition: boolean, job: JobContract, ...args: any[]): Promise<Job<any> | null> {
+    return dispatchIf(condition, job, ...args)
   }
 
-  static async dispatchUnless(
-    condition: boolean,
-    job: Job,
-    ...args: any[]
-  ): Promise<QueueJob<any> | null> {
-    return job.dispatchUnless(condition, ...args)
+  static async dispatchUnless(condition: boolean, job: JobContract, ...args: any[]): Promise<Job<any> | null> {
+    return dispatchUnless(condition, job, ...args)
   }
 
-  static async dispatchAfter(
-    delay: number,
-    job: Job,
-    ...args: any[]
-  ): Promise<QueueJob<any>> {
-    return job.dispatchAfter(delay, ...args)
+  static async dispatchAfter(delay: number, job: JobContract, ...args: any[]): Promise<Job<any>> {
+    return dispatchAfter(delay, job, ...args)
   }
 
-  static chain(jobs: Job[]): Promise<QueueJob<any>[]> {
-    return Promise.all(jobs.map(job => job.dispatch()))
+  static async chain(jobs: JobContract[]): Promise<Job<any>[]> {
+    return dispatchChain(jobs)
   }
 }

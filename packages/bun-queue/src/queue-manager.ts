@@ -1,160 +1,206 @@
-import type { Queue as QueueInstance } from './queue'
 import type { QueueConnectionConfig, QueueManagerConfig } from './types'
-import { config } from './config'
+import { config as globalConfig } from './config'
+import { MemoryStore } from './drivers/memory-client'
+import { createLogger } from './logger'
 import { Queue } from './queue'
+import { resolveRedisUrl } from './utils'
 
-// Convert simple QueueConfig to QueueManagerConfig
+export interface QueueConnection {
+  name: string
+  config: QueueConnectionConfig
+  queues: Map<string, Queue<any>>
+  queue: <T = any>(name?: string) => Queue<T>
+  close: () => Promise<void>
+}
+
 function createDefaultManagerConfig(): QueueManagerConfig {
   return {
     default: 'redis',
     connections: {
       redis: {
         driver: 'redis',
-        ...config,
-      } as QueueConnectionConfig,
+        redis: {
+          url: resolveRedisUrl({ driver: 'redis', redis: globalConfig.redis }),
+        },
+        prefix: globalConfig.prefix || 'queue',
+        logLevel: globalConfig.logLevel,
+      },
       dragonfly: {
         driver: 'dragonfly',
-        ...config,
-      } as QueueConnectionConfig,
+        dragonfly: {
+          url: resolveRedisUrl({ driver: 'dragonfly', dragonfly: globalConfig.dragonfly }),
+        },
+        prefix: globalConfig.prefix || 'queue',
+        logLevel: globalConfig.logLevel,
+      },
       valkey: {
         driver: 'valkey',
-        ...config,
-      } as QueueConnectionConfig,
+        valkey: {
+          url: resolveRedisUrl({ driver: 'valkey', valkey: globalConfig.valkey }),
+        },
+        prefix: globalConfig.prefix || 'queue',
+        logLevel: globalConfig.logLevel,
+      },
       memory: {
         driver: 'memory',
-        prefix: 'test_queues',
-        defaultJobOptions: {
-          attempts: 1,
-        },
-      } as QueueConnectionConfig,
-    },
-    failed: {
-      driver: 'redis',
-      prefix: 'failed_jobs',
-    },
-    batching: {
-      driver: 'redis',
-      prefix: 'job_batches',
+        prefix: globalConfig.prefix || 'queue',
+        logLevel: globalConfig.logLevel,
+      },
+      database: {
+        driver: 'database',
+        table: 'bun_queue_kv',
+        prefix: globalConfig.prefix || 'queue',
+        logLevel: globalConfig.logLevel,
+      },
     },
   }
 }
 
-export interface QueueConnection {
-  name: string
-  config: QueueConnectionConfig
-  queues: Map<string, QueueInstance<any>>
-
-  queue: <T = any>(name?: string) => QueueInstance<T>
-}
-
 export class QueueManager {
-  private connections: Map<string, QueueConnection> = new Map()
-  private config: QueueManagerConfig
+  private readonly connections = new Map<string, QueueConnection>()
+  private readonly config: QueueManagerConfig
+  private readonly logger = createLogger('manager')
 
-  constructor(managerConfig?: Partial<QueueManagerConfig>) {
-    const defaultManagerConfig = createDefaultManagerConfig()
+  constructor(config?: QueueManagerConfig) {
+    const defaults = createDefaultManagerConfig()
     this.config = {
-      ...defaultManagerConfig,
-      ...managerConfig,
+      default: config?.default || defaults.default || 'redis',
       connections: {
-        ...defaultManagerConfig.connections,
-        ...managerConfig?.connections,
+        ...defaults.connections,
+        ...config?.connections,
+      },
+      failed: config?.failed,
+      batching: config?.batching,
+    }
+  }
+
+  /**
+   * Get or create a named queue connection.
+   */
+  connection(name?: string): QueueConnection {
+    const connectionName = name || this.config.default || 'redis'
+
+    if (this.connections.has(connectionName)) {
+      return this.connections.get(connectionName)!
+    }
+
+    const connectionConfig = this.config.connections?.[connectionName]
+    if (!connectionConfig) {
+      throw new Error(`Queue connection "${connectionName}" not configured`)
+    }
+
+    const connection = this.createConnection(connectionName, connectionConfig)
+    this.connections.set(connectionName, connection)
+    return connection
+  }
+
+  private createConnection(name: string, rawConfig: QueueConnectionConfig): QueueConnection {
+    const queues = new Map<string, Queue<any>>()
+    // Share one MemoryStore per memory connection so queues on the same connection see shared state
+    const connectionConfig: QueueConnectionConfig = rawConfig.driver === 'memory' && !rawConfig.memory?.store
+      ? { ...rawConfig, memory: { store: new MemoryStore() } }
+      : { ...rawConfig }
+
+    return {
+      name,
+      config: connectionConfig,
+      queues,
+      queue: <T = any>(queueName = 'default'): Queue<T> => {
+        if (!queues.has(queueName)) {
+          const q = new Queue<T>(queueName, connectionConfig)
+          queues.set(queueName, q)
+        }
+        return queues.get(queueName) as Queue<T>
+      },
+      close: async (): Promise<void> => {
+        const list = Array.from(queues.values())
+        queues.clear()
+        await Promise.allSettled(list.map(q => q.close()))
       },
     }
   }
 
-  connection(name?: string): QueueConnection {
-    const connectionName = name || this.config.default!
+  queue<T = any>(name = 'default', connection?: string): Queue<T> {
+    return this.connection(connection).queue<T>(name)
+  }
 
-    if (!this.connections.has(connectionName)) {
-      const connectionConfig = this.config.connections?.[connectionName]
-      if (!connectionConfig) {
-        throw new Error(`Queue connection "${connectionName}" is not configured`)
-      }
+  getDefaultConnection(): string {
+    return this.config.default || 'redis'
+  }
 
-      const connection: QueueConnection = {
-        name: connectionName,
-        config: connectionConfig,
-        queues: new Map(),
-
-        queue<T = any>(queueName?: string): QueueInstance<T> {
-          const name = queueName || 'default'
-
-          if (!this.queues.has(name)) {
-            // Use Queue with enhanced job class support
-            const queue = new Queue<T>(name, this.config)
-            this.queues.set(name, queue)
-          }
-
-          return this.queues.get(name)!
-        },
-      }
-
-      this.connections.set(connectionName, connection)
+  setDefaultConnection(name: string): void {
+    if (!this.config.connections?.[name]) {
+      throw new Error(`Queue connection "${name}" not configured`)
     }
-
-    return this.connections.get(connectionName)!
+    this.config.default = name
   }
 
-  queue<T = any>(name?: string): QueueInstance<T> {
-    return this.connection().queue<T>(name)
-  }
-
-  async closeAll(): Promise<void> {
-    const closePromises: Promise<void>[] = []
-
-    for (const connection of this.connections.values()) {
-      for (const queue of connection.queues.values()) {
-        closePromises.push(queue.close())
-      }
+  /**
+   * Add or replace a connection configuration, closing & evicting any stale cached connection.
+   */
+  async addConnection(name: string, config: QueueConnectionConfig): Promise<void> {
+    if (this.connections.has(name)) {
+      const existing = this.connections.get(name)!
+      this.connections.delete(name)
+      await existing.close()
     }
-
-    await Promise.all(closePromises)
-    this.connections.clear()
-  }
-
-  getConnections(): string[] {
-    return Object.keys(this.config.connections || {})
-  }
-
-  addConnection(name: string, config: QueueConnectionConfig): void {
     if (!this.config.connections) {
       this.config.connections = {}
     }
     this.config.connections[name] = config
   }
 
-  removeConnection(name: string): void {
-    if (this.connections.has(name)) {
-      const connection = this.connections.get(name)!
-      // Close all queues in this connection
-      for (const queue of connection.queues.values()) {
-        queue.close()
-      }
+  /**
+   * Remove a connection and cleanly close all queues opened on it.
+   */
+  async removeConnection(name: string): Promise<void> {
+    const existing = this.connections.get(name)
+    if (existing) {
       this.connections.delete(name)
+      await existing.close()
     }
+
     if (this.config.connections) {
       delete this.config.connections[name]
     }
-  }
 
-  setDefaultConnection(name: string): void {
-    if (!this.config.connections?.[name]) {
-      throw new Error(`Queue connection "${name}" is not configured`)
+    if (this.config.default === name) {
+      const remaining = Object.keys(this.config.connections || {})
+      this.config.default = remaining[0] || 'redis'
     }
-    this.config.default = name
   }
 
-  getDefaultConnection(): string {
-    return this.config.default || 'redis'
+  getConnections(): string[] {
+    return Object.keys(this.config.connections || {})
+  }
+
+  /**
+   * Return already-initialized connections without lazily creating unused ones.
+   */
+  getActiveConnections(): QueueConnection[] {
+    return Array.from(this.connections.values())
+  }
+
+  async close(): Promise<void> {
+    const active = Array.from(this.connections.values())
+    this.connections.clear()
+    await Promise.allSettled(active.map(c => c.close()))
+    this.logger.info('All queue connections closed')
+  }
+
+  async closeAll(): Promise<void> {
+    return this.close()
   }
 }
 
-// Global queue manager instance
 let globalQueueManager: QueueManager | null = null
 
-export function getQueueManager(config?: Partial<QueueManagerConfig>): QueueManager {
+export function getQueueManager(config?: QueueManagerConfig): QueueManager {
   if (!globalQueueManager) {
+    globalQueueManager = new QueueManager(config)
+  }
+  else if (config) {
+    // Re-create if caller explicitly passes a fresh configuration
     globalQueueManager = new QueueManager(config)
   }
   return globalQueueManager
@@ -166,7 +212,8 @@ export function setQueueManager(manager: QueueManager): void {
 
 export async function closeQueueManager(): Promise<void> {
   if (globalQueueManager) {
-    await globalQueueManager.closeAll()
+    const mgr = globalQueueManager
     globalQueueManager = null
+    await mgr.close()
   }
 }

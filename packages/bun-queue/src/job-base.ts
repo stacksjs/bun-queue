@@ -1,49 +1,63 @@
 import type { Job } from './job'
-import type { JobOptions } from './types'
+import type { BackoffOptions, JobOptions } from './types'
+import { type JobConstructor, registerJob } from './job-registry'
+import { JobMiddlewareStack } from './middleware'
+import { getQueueManager } from './queue-manager'
+import { JobTimeoutError } from './worker'
 
-export interface ShouldQueue {
-  handle: (...args: any[]) => Promise<any> | any
+export interface JobMiddleware {
+  handle: (job: JobContract, next: () => Promise<any>) => Promise<any>
 }
 
 export interface ShouldBeUnique {
   uniqueId: () => string
+  uniqueFor?: number
 }
 
 export interface ShouldBatch {
   batchId?: string
 }
 
-export interface Queueable {
-  onQueue: (queue: string) => this
-  onConnection: (connection: string) => this
-  withDelay: (delay: number) => this
-  allOnQueue: (queue: string) => this
-  allOnConnection: (connection: string) => this
-}
-
-export interface JobContract extends ShouldQueue {
+export interface ShouldQueue {
   queue?: string
   connection?: string
   delay?: number
   tries?: number
   timeout?: number
-  backoff?: number[]
+  backoff?: BackoffOptions
   maxExceptions?: number
   deleteWhenMissingModels?: boolean
-  middleware?: JobMiddleware[]
-  uniqueId?: () => string | undefined
-  tags?: string[]
   failOnTimeout?: boolean
-  job?: Job<any>
+  middleware?: JobMiddleware[]
+  tags?: string[]
+  uniqueId?: () => string
+}
+
+export interface JobContract extends ShouldQueue {
+  handle: (...args: any[]) => Promise<any> | any
+  failed?: (error: Error) => Promise<void> | void
   dispatch?: (...args: any[]) => Promise<Job<any>>
   dispatchSync?: (...args: any[]) => Promise<any>
   dispatchIf?: (condition: boolean, ...args: any[]) => Promise<Job<any> | null>
   dispatchUnless?: (condition: boolean, ...args: any[]) => Promise<Job<any> | null>
   dispatchAfter?: (delay: number, ...args: any[]) => Promise<Job<any>>
+  onQueue?: (queue: string) => this
+  onConnection?: (connection: string) => this
+  withDelay?: (delay: number) => this
+  withTries?: (tries: number) => this
+  withTimeout?: (timeout: number) => this
+  withBackoff?: (backoff: BackoffOptions) => this
+  withTags?: (...tags: string[]) => this
+  withMiddleware?: (...middleware: JobMiddleware[]) => this
+  job?: Job<any>
 }
 
-export interface JobMiddleware {
-  handle: (job: JobContract, next: () => Promise<void>) => Promise<void>
+export interface InteractsWithQueue {
+  job?: Job<any>
+  attempts: () => number
+  delete: () => Promise<void>
+  fail: (exception?: Error | string) => Promise<void>
+  release: (delay?: number) => Promise<void>
 }
 
 export interface Dispatchable {
@@ -54,60 +68,77 @@ export interface Dispatchable {
   dispatchAfter: (delay: number, ...args: any[]) => Promise<Job<any>>
 }
 
-export interface InteractsWithQueue {
+/**
+ * Base class for Laravel-inspired job classes.
+ * Automatically registers subclasses in `JobRegistry` so workers can rehydrate
+ * instances cleanly after a Redis round-trip.
+ */
+export abstract class JobBase implements JobContract, InteractsWithQueue, Dispatchable {
+  queue?: string
+  connection?: string
+  delay?: number
+  tries?: number = 3
+  timeout?: number
+  backoff?: BackoffOptions
+  maxExceptions?: number
+  deleteWhenMissingModels?: boolean = false
+  failOnTimeout?: boolean = false
+  middleware?: JobMiddleware[] = []
+  tags?: string[] = []
   job?: Job<any>
-  fail: (exception?: Error) => Promise<void>
-  release: (delay?: number) => Promise<void>
-  delete: () => Promise<void>
-}
 
-export abstract class JobBase implements JobContract, Queueable, Dispatchable, InteractsWithQueue {
-  public queue?: string
-  public connection?: string
-  public delay?: number
-  public tries?: number = 3
-  public timeout?: number
-  public backoff?: number[]
-  public maxExceptions?: number
-  public deleteWhenMissingModels?: boolean = false
-  public middleware?: JobMiddleware[] = []
-  public tags?: string[] = []
-  public failOnTimeout?: boolean = false
-
-  public job?: Job<any>
+  constructor() {
+    const ctor = this.constructor as JobConstructor
+    if (ctor && ctor !== (JobBase as unknown as JobConstructor)) {
+      registerJob(ctor)
+    }
+  }
 
   abstract handle(...args: any[]): Promise<any> | any
 
+  uniqueId?(): string
+
+  failed?(_error: Error): Promise<void> | void
+
+  /**
+   * Dispatch this job onto the configured queue, serializing only plain payload fields.
+   */
   async dispatch(...args: any[]): Promise<Job<any>> {
-    const queueManager = await getQueueManager()
-    const queue = queueManager.connection(this.connection).queue(this.queue)
+    const manager = getQueueManager()
+    const connection = this.connection || manager.getDefaultConnection()
+    const queueName = this.queue || 'default'
 
-    // Check if this is an EnhancedQueue for enhanced support
-    if ('dispatchJob' in queue && typeof queue.dispatchJob === 'function') {
-      return (queue as any).dispatchJob(this, ...args)
-    }
-
-    // Fallback to regular queue.add for compatibility
-    const jobOptions: JobOptions = {
-      delay: this.delay,
-      attempts: this.tries,
-      timeout: this.timeout,
-      backoff: this.backoff,
-      jobId: this.uniqueId?.(),
-    }
-
-    const jobData = {
-      class: this.constructor.name,
-      method: 'handle',
-      args,
-      job: this,
-    }
-
-    return queue.add(jobData, jobOptions)
+    const queue = manager.connection(connection).queue(queueName)
+    return queue.dispatchJob(this, ...args)
   }
 
+  /**
+   * Execute this job synchronously right now (running its middleware stack and timeout).
+   */
   async dispatchSync(...args: any[]): Promise<any> {
-    return this.handle(...args)
+    const execute = async (): Promise<any> => {
+      if (this.middleware && this.middleware.length > 0) {
+        const stack = new JobMiddlewareStack(this, this.middleware)
+        return stack.execute(async () => this.handle(...args))
+      }
+      return this.handle(...args)
+    }
+
+    if (this.timeout && this.timeout > 0) {
+      let handle: ReturnType<typeof setTimeout> | null = null
+      try {
+        const timeoutPromise = new Promise<never>((_, reject) => {
+          handle = setTimeout(() => reject(new JobTimeoutError(this.timeout!)), this.timeout)
+          if (typeof handle.unref === 'function') handle.unref()
+        })
+        return await Promise.race([execute(), timeoutPromise])
+      }
+      finally {
+        if (handle) clearTimeout(handle)
+      }
+    }
+
+    return execute()
   }
 
   async dispatchIf(condition: boolean, ...args: any[]): Promise<Job<any> | null> {
@@ -118,7 +149,10 @@ export abstract class JobBase implements JobContract, Queueable, Dispatchable, I
   }
 
   async dispatchUnless(condition: boolean, ...args: any[]): Promise<Job<any> | null> {
-    return this.dispatchIf(!condition, ...args)
+    if (!condition) {
+      return this.dispatch(...args)
+    }
+    return null
   }
 
   async dispatchAfter(delay: number, ...args: any[]): Promise<Job<any>> {
@@ -141,16 +175,6 @@ export abstract class JobBase implements JobContract, Queueable, Dispatchable, I
     return this
   }
 
-  allOnQueue(queue: string): this {
-    this.queue = queue
-    return this
-  }
-
-  allOnConnection(connection: string): this {
-    this.connection = connection
-    return this
-  }
-
   withTries(tries: number): this {
     this.tries = tries
     return this
@@ -161,13 +185,8 @@ export abstract class JobBase implements JobContract, Queueable, Dispatchable, I
     return this
   }
 
-  withBackoff(backoff: number[]): this {
+  withBackoff(backoff: BackoffOptions): this {
     this.backoff = backoff
-    return this
-  }
-
-  withMiddleware(...middleware: JobMiddleware[]): this {
-    this.middleware = [...(this.middleware || []), ...middleware]
     return this
   }
 
@@ -176,28 +195,13 @@ export abstract class JobBase implements JobContract, Queueable, Dispatchable, I
     return this
   }
 
-  async fail(exception?: Error): Promise<void> {
-    if (this.job) {
-      await this.job.moveToFailed(exception || new Error('Job failed manually'))
-    }
+  withMiddleware(...middleware: JobMiddleware[]): this {
+    this.middleware = [...(this.middleware || []), ...middleware]
+    return this
   }
 
-  async release(delay?: number): Promise<void> {
-    if (this.job && delay) {
-      // Re-queue the job with a delay
-      const queueManager = await getQueueManager()
-      const queue = queueManager.connection(this.connection).queue(this.queue)
-
-      const jobData = {
-        class: this.constructor.name,
-        method: 'handle',
-        args: [] as any[],
-        job: this,
-      }
-
-      await queue.add(jobData, { delay })
-      await this.job.remove()
-    }
+  attempts(): number {
+    return this.job?.attemptsMade ?? 0
   }
 
   async delete(): Promise<void> {
@@ -206,26 +210,29 @@ export abstract class JobBase implements JobContract, Queueable, Dispatchable, I
     }
   }
 
-  uniqueId(): string | undefined {
-    return undefined
+  async fail(exception?: Error | string): Promise<void> {
+    if (this.job) {
+      const error = typeof exception === 'string' ? new Error(exception) : (exception || new Error('Job failed'))
+      await this.job.moveToFailed(error)
+    }
+  }
+
+  /**
+   * Release the job back onto the queue after `delay` ms (default 0), preserving
+   * original arguments, options, and attemptsMade without creating circular JSON.
+   */
+  async release(delay = 0): Promise<void> {
+    if (!this.job) return
+
+    const delayMs = Math.max(0, delay)
+    const releaseErr = new Error(`Job released back to queue${delayMs > 0 ? ` for ${delayMs}ms` : ''}`)
+    if (delayMs > 0) {
+      await this.job.moveToDelayedRetry(releaseErr, Date.now() + delayMs)
+    }
+    else {
+      await this.job.retryImmediately(releaseErr)
+    }
   }
 }
 
-let queueManagerInstance: QueueManager | null = null
-
-export async function getQueueManager(): Promise<QueueManager> {
-  if (!queueManagerInstance) {
-    const { QueueManager } = await import('./queue-manager')
-    queueManagerInstance = new QueueManager()
-  }
-  return queueManagerInstance
-}
-
-export interface QueueManager {
-  connection: (name?: string) => QueueConnection
-  queue: (name?: string) => any
-}
-
-export interface QueueConnection {
-  queue: (name?: string) => any
-}
+export type JobDispatchOptions = Pick<JobOptions, 'delay' | 'attempts' | 'timeout' | 'backoff' | 'priority'>

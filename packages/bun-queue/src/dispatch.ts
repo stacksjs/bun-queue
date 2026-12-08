@@ -1,56 +1,37 @@
 import type { Job } from './job'
 import type { JobContract } from './job-base'
+import type { BackoffOptions } from './types'
+import { registerHandler } from './job-registry'
 import { getQueueManager } from './queue-manager'
+import { generateId } from './utils'
 
-export async function dispatch<T extends JobContract>(
-  job: T,
-  ...args: any[]
-): Promise<Job<any>> {
-  return job.dispatch?.(...args) ?? Promise.reject(new Error('Job dispatch method not implemented'))
-}
-
-export async function dispatchSync<T extends JobContract>(
-  job: T,
-  ...args: any[]
-): Promise<any> {
-  return job.dispatchSync?.(...args) ?? Promise.reject(new Error('Job dispatchSync method not implemented'))
-}
-
-export async function dispatchIf<T extends JobContract>(
-  condition: boolean,
-  job: T,
-  ...args: any[]
-): Promise<Job<any> | null> {
-  return job.dispatchIf?.(condition, ...args) ?? Promise.reject(new Error('Job dispatchIf method not implemented'))
-}
-
-export async function dispatchUnless<T extends JobContract>(
-  condition: boolean,
-  job: T,
-  ...args: any[]
-): Promise<Job<any> | null> {
-  return job.dispatchUnless?.(condition, ...args) ?? Promise.reject(new Error('Job dispatchUnless method not implemented'))
-}
-
-export async function dispatchAfter<T extends JobContract>(
-  delay: number,
-  job: T,
-  ...args: any[]
-): Promise<Job<any>> {
-  return job.dispatchAfter?.(delay, ...args) ?? Promise.reject(new Error('Job dispatchAfter method not implemented'))
+export interface QueuedClosure {
+  type: 'handler'
+  handlerName: string
+  args: any[]
 }
 
 export interface DispatchChain {
-  onQueue: (queue: string) => this
-  onConnection: (connection: string) => this
-  delay: (ms: number) => this
-  after: (delay: number) => this
-  withTries: (attempts: number) => this
-  withTimeout: (timeout: number) => this
-  withBackoff: (backoff: number[]) => this
-  withTags: (...tags: string[]) => this
+  onQueue: (queue: string) => DispatchChain
+  onConnection: (connection: string) => DispatchChain
+  delay: (delay: number) => DispatchChain
+  withDelay: (delay: number) => DispatchChain
+  tries: (tries: number) => DispatchChain
+  withTries: (tries: number) => DispatchChain
+  timeout: (timeout: number) => DispatchChain
+  withTimeout: (timeout: number) => DispatchChain
+  backoff: (backoff: BackoffOptions) => DispatchChain
+  withBackoff: (backoff: BackoffOptions) => DispatchChain
+  tags: (...tags: string[]) => DispatchChain
+  withTags: (...tags: string[]) => DispatchChain
   dispatch: () => Promise<Job<any>>
   dispatchSync: () => Promise<any>
+  dispatchIf: (condition: boolean) => Promise<Job<any> | null>
+  dispatchUnless: (condition: boolean) => Promise<Job<any> | null>
+}
+
+function clonePreservingPrototype<T extends object>(instance: T): T {
+  return Object.assign(Object.create(Object.getPrototypeOf(instance)), instance)
 }
 
 export class DispatchableChain implements DispatchChain {
@@ -61,207 +42,249 @@ export class DispatchableChain implements DispatchChain {
   private delayMs?: number
   private attempts?: number
   private timeoutMs?: number
-  private backoffArray?: number[]
-  private jobTags?: string[]
+  private backoffConfig?: BackoffOptions
+  private jobTags: string[] = []
 
   constructor(job: JobContract, ...args: any[]) {
     this.jobInstance = job
     this.args = args
   }
 
-  onQueue(queue: string): this {
+  onQueue(queue: string): DispatchChain {
     this.queueName = queue
     return this
   }
 
-  onConnection(connection: string): this {
+  onConnection(connection: string): DispatchChain {
     this.connectionName = connection
     return this
   }
 
-  delay(ms: number): this {
-    this.delayMs = ms
+  delay(delay: number): DispatchChain {
+    this.delayMs = delay
     return this
   }
 
-  after(delay: number): this {
+  withDelay(delay: number): DispatchChain {
     return this.delay(delay)
   }
 
-  withTries(attempts: number): this {
-    this.attempts = attempts
+  tries(tries: number): DispatchChain {
+    this.attempts = tries
     return this
   }
 
-  withTimeout(timeout: number): this {
+  withTries(tries: number): DispatchChain {
+    return this.tries(tries)
+  }
+
+  timeout(timeout: number): DispatchChain {
     this.timeoutMs = timeout
     return this
   }
 
-  withBackoff(backoff: number[]): this {
-    this.backoffArray = backoff
+  withTimeout(timeout: number): DispatchChain {
+    return this.timeout(timeout)
+  }
+
+  backoff(backoff: BackoffOptions): DispatchChain {
+    this.backoffConfig = backoff
     return this
   }
 
-  withTags(...tags: string[]): this {
-    this.jobTags = tags
+  withBackoff(backoff: BackoffOptions): DispatchChain {
+    return this.backoff(backoff)
+  }
+
+  tags(...tags: string[]): DispatchChain {
+    this.jobTags.push(...tags)
     return this
+  }
+
+  withTags(...tags: string[]): DispatchChain {
+    return this.tags(...tags)
+  }
+
+  private buildConfiguredJob(): JobContract {
+    const job = clonePreservingPrototype(this.jobInstance)
+    if (this.queueName !== undefined) job.queue = this.queueName
+    if (this.connectionName !== undefined) job.connection = this.connectionName
+    if (this.delayMs !== undefined) job.delay = this.delayMs
+    if (this.attempts !== undefined) job.tries = this.attempts
+    if (this.timeoutMs !== undefined) job.timeout = this.timeoutMs
+    if (this.backoffConfig !== undefined) job.backoff = this.backoffConfig
+    if (this.jobTags.length > 0) {
+      job.tags = [...(job.tags || []), ...this.jobTags]
+    }
+    return job
   }
 
   async dispatch(): Promise<Job<any>> {
-    const job = { ...this.jobInstance }
+    const job = this.buildConfiguredJob()
+    if (typeof job.dispatch === 'function') {
+      return job.dispatch(...this.args)
+    }
 
-    if (this.queueName)
-      job.queue = this.queueName
-    if (this.connectionName)
-      job.connection = this.connectionName
-    if (this.delayMs)
-      job.delay = this.delayMs
-    if (this.attempts)
-      job.tries = this.attempts
-    if (this.timeoutMs)
-      job.timeout = this.timeoutMs
-    if (this.backoffArray)
-      job.backoff = this.backoffArray
-    if (this.jobTags)
-      job.tags = [...(job.tags || []), ...this.jobTags]
-
-    return job.dispatch?.(...this.args) ?? Promise.reject(new Error('Job dispatch method not implemented'))
+    const manager = getQueueManager()
+    const conn = job.connection || manager.getDefaultConnection()
+    const queue = manager.connection(conn).queue(job.queue || 'default')
+    return queue.dispatchJob(job, ...this.args)
   }
 
   async dispatchSync(): Promise<any> {
-    return this.jobInstance.dispatchSync?.(...this.args) ?? Promise.reject(new Error('Job dispatchSync method not implemented'))
+    const job = this.buildConfiguredJob()
+    if (typeof job.dispatchSync === 'function') {
+      return job.dispatchSync(...this.args)
+    }
+    return job.handle(...this.args)
+  }
+
+  async dispatchIf(condition: boolean): Promise<Job<any> | null> {
+    if (condition) {
+      return this.dispatch()
+    }
+    return null
+  }
+
+  async dispatchUnless(condition: boolean): Promise<Job<any> | null> {
+    if (!condition) {
+      return this.dispatch()
+    }
+    return null
   }
 }
 
-export function chain<T extends JobContract>(
-  job: T,
-  ...args: any[]
-): DispatchableChain {
+export async function dispatch(job: JobContract, ...args: any[]): Promise<Job<any>> {
+  if (typeof job.dispatch === 'function') {
+    return job.dispatch(...args)
+  }
+  const manager = getQueueManager()
+  const queue = manager.connection(job.connection).queue(job.queue || 'default')
+  return queue.dispatchJob(job, ...args)
+}
+
+export async function dispatchSync(job: JobContract, ...args: any[]): Promise<any> {
+  if (typeof job.dispatchSync === 'function') {
+    return job.dispatchSync(...args)
+  }
+  return job.handle(...args)
+}
+
+export async function dispatchIf(condition: boolean, job: JobContract, ...args: any[]): Promise<Job<any> | null> {
+  if (condition) {
+    return dispatch(job, ...args)
+  }
+  return null
+}
+
+export async function dispatchUnless(condition: boolean, job: JobContract, ...args: any[]): Promise<Job<any> | null> {
+  if (!condition) {
+    return dispatch(job, ...args)
+  }
+  return null
+}
+
+export async function dispatchAfter(delay: number, job: JobContract, ...args: any[]): Promise<Job<any>> {
+  if (typeof job.dispatchAfter === 'function') {
+    return job.dispatchAfter(delay, ...args)
+  }
+  const configured = clonePreservingPrototype(job)
+  configured.delay = delay
+  return dispatch(configured, ...args)
+}
+
+export function chain(job: JobContract, ...args: any[]): DispatchChain {
   return new DispatchableChain(job, ...args)
 }
 
-export interface Batch {
-  id: string
-  name?: string
-  jobs: JobContract[]
-  options?: BatchOptions
-  dispatch: () => Promise<BatchResult>
-}
+/**
+ * Dispatch jobs sequentially by wiring `dependsOn` between consecutive jobs so
+ * job N+1 executes only after job N succeeds.
+ */
+export async function dispatchChain(jobs: JobContract[]): Promise<Job<any>[]> {
+  if (jobs.length === 0) return []
 
-export interface BatchOptions {
-  allowFailures?: boolean
-  concurrency?: number
-  timeout?: number
-  onQueue?: string
-  onConnection?: string
-}
+  const manager = getQueueManager()
+  const dispatched: Job<any>[] = []
+  let previousJobId: string | undefined
 
-export interface BatchResult {
-  id: string
-  jobs: Job<any>[]
-  completed: number
-  failed: number
-  total: number
-}
+  for (const job of jobs) {
+    const conn = job.connection || manager.getDefaultConnection()
+    const queue = manager.connection(conn).queue(job.queue || 'default')
 
-export class JobBatch implements Batch {
-  public id: string
-  public name?: string
-  public jobs: JobContract[] = []
-  public options?: BatchOptions
-
-  constructor(name?: string) {
-    this.id = `batch_${Date.now()}_${Math.random().toString(36).substring(2)}`
-    this.name = name
-  }
-
-  add(job: JobContract): this {
-    this.jobs.push(job)
-    return this
-  }
-
-  addMany(jobs: JobContract[]): this {
-    this.jobs.push(...jobs)
-    return this
-  }
-
-  allowFailures(allow = true): this {
-    this.options = { ...this.options, allowFailures: allow }
-    return this
-  }
-
-  withConcurrency(concurrency: number): this {
-    this.options = { ...this.options, concurrency }
-    return this
-  }
-
-  withTimeout(timeout: number): this {
-    this.options = { ...this.options, timeout }
-    return this
-  }
-
-  onQueue(queue: string): this {
-    this.options = { ...this.options, onQueue: queue }
-    return this
-  }
-
-  onConnection(connection: string): this {
-    this.options = { ...this.options, onConnection: connection }
-    return this
-  }
-
-  async dispatch(): Promise<BatchResult> {
-    const jobPromises = this.jobs.map(async (job) => {
-      const jobClone = { ...job }
-      if (this.options?.onQueue)
-        jobClone.queue = this.options.onQueue
-      if (this.options?.onConnection)
-        jobClone.connection = this.options.onConnection
-
-      const dispatchResult = await jobClone.dispatch?.()
-      if (!dispatchResult) {
-        throw new Error('Job dispatch method not implemented or returned undefined')
-      }
-      return dispatchResult
-    })
-
-    const dispatchedJobs = await Promise.all(jobPromises)
-
-    return {
-      id: this.id,
-      jobs: dispatchedJobs,
-      completed: 0,
-      failed: 0,
-      total: dispatchedJobs.length,
+    const payload: Record<string, any> = {}
+    for (const [k, v] of Object.entries(job)) {
+      if (k === 'job' || k === 'middleware' || typeof v === 'function') continue
+      payload[k] = v
     }
+
+    const queued = await queue.add(
+      {
+        class: job.constructor.name,
+        method: 'handle',
+        args: [],
+        payload,
+      },
+      {
+        delay: job.delay,
+        attempts: job.tries,
+        timeout: job.timeout,
+        backoff: job.backoff,
+        jobId: job.uniqueId?.(),
+        dependsOn: previousJobId,
+      },
+    )
+
+    dispatched.push(queued)
+    previousJobId = queued.id
   }
+
+  return dispatched
 }
 
-export function batch(name?: string): JobBatch {
-  return new JobBatch(name)
+/**
+ * Dispatch a registered named handler safely (zero `eval`/`Function` serialization).
+ */
+export async function dispatchHandler(
+  handlerName: string,
+  args: any[] = [],
+  options: { queue?: string, connection?: string, delay?: number, attempts?: number, timeout?: number } = {},
+): Promise<Job<QueuedClosure>> {
+  const manager = getQueueManager()
+  const queue = manager.connection(options.connection).queue<QueuedClosure>(options.queue || 'default')
+  return queue.add(
+    {
+      type: 'handler',
+      handlerName,
+      args,
+    },
+    {
+      delay: options.delay,
+      attempts: options.attempts,
+      timeout: options.timeout,
+    },
+  )
 }
 
-export function dispatchChain(jobs: JobContract[]): Promise<Job<any>[]> {
-  return Promise.all(jobs.map(job => job.dispatch?.() ?? Promise.reject(new Error('Job dispatch method not implemented'))))
-}
-
-export interface QueuedClosure {
-  (...args: any[]): Promise<any> | any
-}
-
+/**
+ * Register a function in-process under an auto-generated handler ID and dispatch it safely
+ * without ever serializing executable JavaScript code into Redis.
+ */
 export async function dispatchFunction(
-  fn: QueuedClosure,
-  ...args: any[]
-): Promise<Job<any>> {
-  const queueManager = getQueueManager()
-  const queue = queueManager.queue('closures')
-
-  const jobData = {
-    type: 'closure',
-    function: fn.toString(),
-    args,
-  }
-
-  return queue.add(jobData)
+  fn: (...args: any[]) => Promise<any> | any,
+  args: any[] = [],
+  options: { queue?: string, connection?: string, delay?: number, attempts?: number, timeout?: number } = {},
+): Promise<Job<QueuedClosure>> {
+  const handlerName = `fn:${fn.name || 'anonymous'}:${generateId()}`
+  registerHandler(handlerName, fn)
+  return dispatchHandler(handlerName, args, options)
 }
+
+// Re-export the unified Batch builder from `./jobs/bus` so there is only ONE batch API
+export {
+  batch,
+  type BatchResult,
+  type BusBatch as DispatchBatch,
+  type BusBatchOptions as DispatchBatchOptions,
+  JobBatch,
+} from './jobs/bus'

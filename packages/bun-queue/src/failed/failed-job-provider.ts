@@ -1,4 +1,8 @@
-/* eslint-disable no-console */
+import type { RedisClient } from 'bun'
+import type { QueueConfig } from '../types'
+import { Database } from 'bun:sqlite'
+import { createLogger } from '../logger'
+import { generateId, getRedisClient, normalizeHash } from '../utils'
 
 export interface FailedJob {
   id: string
@@ -16,119 +20,245 @@ export interface FailedJobProvider {
   forget: (id: string) => Promise<boolean>
   flush: (hours?: number) => Promise<void>
   prune: (hours: number) => Promise<number>
+  count: () => Promise<number>
 }
 
-export class RedisFailedJobProvider implements FailedJobProvider {
-  private prefix: string
+function sanitizeTableName(name: string): string {
+  if (!/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(name)) {
+    throw new Error(`Invalid SQL table name: "${name}"`)
+  }
+  return name
+}
 
-  constructor(prefix: string = 'failed_jobs') {
+/**
+ * Real Redis/Valkey/Dragonfly/Memory-backed FailedJobProvider using a sorted set
+ * indexed by failure timestamp plus per-job hashes.
+ */
+export class RedisFailedJobProvider implements FailedJobProvider {
+  private readonly prefix: string
+  private readonly client: RedisClient
+  private readonly ownsClient: boolean
+  private readonly logger = createLogger('failed-jobs')
+
+  constructor(prefix = 'failed_jobs', clientOrConfig?: RedisClient | QueueConfig) {
     this.prefix = prefix
+    if (clientOrConfig && 'send' in clientOrConfig && typeof clientOrConfig.send === 'function') {
+      this.client = clientOrConfig as RedisClient
+      this.ownsClient = false
+    }
+    else {
+      this.client = getRedisClient(clientOrConfig as QueueConfig | undefined)
+      this.ownsClient = true
+    }
   }
 
-  async log(_connection: string, _queue: string, _payload: string, _exception: Error): Promise<string> {
-    const id = `failed_${Date.now()}_${Math.random().toString(36).substring(2)}`
+  close(): void {
+    if (this.ownsClient) {
+      this.client.close()
+    }
+  }
 
-    const _failedJob: FailedJob = {
+  private indexKey(): string {
+    return `${this.prefix}:index`
+  }
+
+  private itemKey(id: string): string {
+    return `${this.prefix}:item:${id}`
+  }
+
+  async log(connection: string, queue: string, payload: string, exception: Error): Promise<string> {
+    const id = `failed_${generateId()}`
+    const failedAtMs = Date.now()
+    const exceptionText = exception.stack || exception.message || String(exception)
+
+    await this.client.send('HSET', [
+      this.itemKey(id),
+      'id',
       id,
-      connection: _connection,
-      queue: _queue,
-      payload: _payload,
-      exception: _exception.stack || _exception.message,
-      failed_at: new Date(),
+      'connection',
+      connection,
+      'queue',
+      queue,
+      'payload',
+      payload,
+      'exception',
+      exceptionText,
+      'failed_at',
+      String(failedAtMs),
+    ])
+    await this.client.send('ZADD', [this.indexKey(), String(failedAtMs), id])
+
+    this.logger.debug(`Logged failed job ${id} from queue ${queue}`)
+    return id
+  }
+
+  async all(): Promise<FailedJob[]> {
+    const ids = await this.client.send('ZRANGE', [this.indexKey(), '0', '-1']) as string[]
+    if (!ids || ids.length === 0) return []
+
+    const records = await Promise.all(ids.map(id => this.find(id)))
+    return records.filter((r): r is FailedJob => r !== null)
+  }
+
+  async find(id: string): Promise<FailedJob | null> {
+    const raw = await this.client.send('HGETALL', [this.itemKey(id)])
+    const hash = normalizeHash(raw)
+    if (!hash) return null
+
+    const ts = Number.parseInt(hash.failed_at || '0', 10) || 0
+    return {
+      id: hash.id || id,
+      connection: hash.connection || '',
+      queue: hash.queue || '',
+      payload: hash.payload || '{}',
+      exception: hash.exception || '',
+      failed_at: new Date(ts),
+    }
+  }
+
+  async forget(id: string): Promise<boolean> {
+    const removedIdx = Number(await this.client.send('ZREM', [this.indexKey(), id]))
+    const removedHash = Number(await this.client.send('DEL', [this.itemKey(id)]))
+    return removedIdx > 0 || removedHash > 0
+  }
+
+  async flush(hours?: number): Promise<void> {
+    if (hours !== undefined) {
+      await this.prune(hours)
+      return
     }
 
-    // In a real implementation, store in Redis
-    // eslint-disable-next-line no-console
-    console.log(`[FailedJobProvider] Logged failed job ${id} from queue ${_queue}`)
-
-    return id
-  }
-
-  async all(): Promise<FailedJob[]> {
-    // In a real implementation, fetch from Redis
-    // eslint-disable-next-line no-console
-    console.log(`[FailedJobProvider] Fetching all failed jobs`)
-    return []
-  }
-
-  async find(id: string): Promise<FailedJob | null> {
-    // In a real implementation, fetch specific job from Redis
-    // eslint-disable-next-line no-console
-    console.log(`[FailedJobProvider] Finding failed job ${id}`)
-    return null
-  }
-
-  async forget(id: string): Promise<boolean> {
-    // In a real implementation, remove from Redis
-    // eslint-disable-next-line no-console
-    console.log(`[FailedJobProvider] Forgetting failed job ${id}`)
-    return true
-  }
-
-  async flush(hours?: number): Promise<void> {
-    // In a real implementation, remove all or old failed jobs from Redis
-    const timeframe = hours ? `older than ${hours} hours` : 'all'
-    // eslint-disable-next-line no-console
-    console.log(`[FailedJobProvider] Flushing ${timeframe} failed jobs`)
+    const ids = await this.client.send('ZRANGE', [this.indexKey(), '0', '-1']) as string[]
+    if (ids && ids.length > 0) {
+      await this.client.send('DEL', ids.map(id => this.itemKey(id)))
+    }
+    await this.client.send('DEL', [this.indexKey()])
   }
 
   async prune(hours: number): Promise<number> {
-    // In a real implementation, remove failed jobs older than X hours
-    // eslint-disable-next-line no-console
-    console.log(`[FailedJobProvider] Pruning failed jobs older than ${hours} hours`)
-    return 0
+    const cutoff = Date.now() - Math.max(0, hours) * 60 * 60 * 1000
+    const expiredIds = await this.client.send('ZRANGEBYSCORE', [
+      this.indexKey(),
+      '-inf',
+      String(cutoff),
+    ]) as string[]
+
+    if (!expiredIds || expiredIds.length === 0) return 0
+
+    await this.client.send('ZREM', [this.indexKey(), ...expiredIds])
+    await this.client.send('DEL', expiredIds.map(id => this.itemKey(id)))
+    return expiredIds.length
+  }
+
+  async count(): Promise<number> {
+    return Number(await this.client.send('ZCARD', [this.indexKey()])) || 0
   }
 }
 
+/**
+ * Real SQLite-backed FailedJobProvider using `bun:sqlite` with 100% parameterized queries.
+ */
 export class DatabaseFailedJobProvider implements FailedJobProvider {
-  private table: string
+  private readonly table: string
+  private readonly db: Database
+  private readonly ownsDb: boolean
+  private readonly logger = createLogger('failed-jobs')
 
-  constructor(table: string = 'failed_jobs') {
-    this.table = table
+  constructor(table = 'failed_jobs', options: { path?: string, db?: Database } = {}) {
+    this.table = sanitizeTableName(table)
+    if (options.db) {
+      this.db = options.db
+      this.ownsDb = false
+    }
+    else {
+      this.db = new Database(options.path || ':memory:')
+      this.ownsDb = true
+    }
+
+    this.db.run(`
+      CREATE TABLE IF NOT EXISTS ${this.table} (
+        id TEXT PRIMARY KEY,
+        connection TEXT NOT NULL,
+        queue TEXT NOT NULL,
+        payload TEXT NOT NULL,
+        exception TEXT NOT NULL,
+        failed_at INTEGER NOT NULL
+      )
+    `)
+    this.db.run(`CREATE INDEX IF NOT EXISTS idx_${this.table}_failed_at ON ${this.table}(failed_at)`)
   }
 
-  async log(_connection: string, _queue: string, _payload: string, _exception: Error): Promise<string> {
-    const id = `failed_${Date.now()}_${Math.random().toString(36).substring(2)}`
+  close(): void {
+    if (this.ownsDb) {
+      this.db.close()
+    }
+  }
 
-    // In a real implementation, insert into database
-    // eslint-disable-next-line no-console
-    console.log(`[DatabaseFailedJobProvider] Logged failed job ${id} to ${this.table} table`)
+  async log(connection: string, queue: string, payload: string, exception: Error): Promise<string> {
+    const id = `failed_${generateId()}`
+    const failedAtMs = Date.now()
+    const exceptionText = exception.stack || exception.message || String(exception)
 
+    this.db.query(
+      `INSERT INTO ${this.table} (id, connection, queue, payload, exception, failed_at) VALUES (?, ?, ?, ?, ?, ?)`,
+    ).run(id, connection, queue, payload, exceptionText, failedAtMs)
+
+    this.logger.debug(`Logged failed job ${id} to SQLite table ${this.table}`)
     return id
   }
 
   async all(): Promise<FailedJob[]> {
-    // In a real implementation, SELECT from database
-    // eslint-disable-next-line no-console
-    console.log(`[DatabaseFailedJobProvider] Fetching all failed jobs from ${this.table}`)
-    return []
+    const rows = this.db.query(
+      `SELECT id, connection, queue, payload, exception, failed_at FROM ${this.table} ORDER BY failed_at ASC`,
+    ).all() as Array<{ id: string, connection: string, queue: string, payload: string, exception: string, failed_at: number }>
+
+    return rows.map(row => ({
+      id: row.id,
+      connection: row.connection,
+      queue: row.queue,
+      payload: row.payload,
+      exception: row.exception,
+      failed_at: new Date(row.failed_at),
+    }))
   }
 
   async find(id: string): Promise<FailedJob | null> {
-    // In a real implementation, SELECT WHERE id = ?
-    // eslint-disable-next-line no-console
-    console.log(`[DatabaseFailedJobProvider] Finding failed job ${id} in ${this.table}`)
-    return null
+    const row = this.db.query(
+      `SELECT id, connection, queue, payload, exception, failed_at FROM ${this.table} WHERE id = ?`,
+    ).get(id) as { id: string, connection: string, queue: string, payload: string, exception: string, failed_at: number } | null
+
+    if (!row) return null
+    return {
+      id: row.id,
+      connection: row.connection,
+      queue: row.queue,
+      payload: row.payload,
+      exception: row.exception,
+      failed_at: new Date(row.failed_at),
+    }
   }
 
   async forget(id: string): Promise<boolean> {
-    // In a real implementation, DELETE WHERE id = ?
-    // eslint-disable-next-line no-console
-    console.log(`[DatabaseFailedJobProvider] Deleting failed job ${id} from ${this.table}`)
-    return true
+    const result = this.db.query(`DELETE FROM ${this.table} WHERE id = ?`).run(id)
+    return result.changes > 0
   }
 
   async flush(hours?: number): Promise<void> {
-    // In a real implementation, DELETE with optional WHERE condition
-    const condition = hours ? `WHERE failed_at < NOW() - INTERVAL ${hours} HOUR` : ''
-    // eslint-disable-next-line no-console
-    console.log(`[DatabaseFailedJobProvider] DELETE FROM ${this.table} ${condition}`)
+    if (hours !== undefined) {
+      await this.prune(hours)
+      return
+    }
+    this.db.query(`DELETE FROM ${this.table}`).run()
   }
 
   async prune(hours: number): Promise<number> {
-    // In a real implementation, DELETE and return affected rows
-    // eslint-disable-next-line no-console
-    console.log(`[DatabaseFailedJobProvider] Pruning failed jobs older than ${hours} hours from ${this.table}`)
-    return 0
+    const cutoff = Date.now() - Math.max(0, hours) * 60 * 60 * 1000
+    const result = this.db.query(`DELETE FROM ${this.table} WHERE failed_at <= ?`).run(cutoff)
+    return result.changes
+  }
+
+  async count(): Promise<number> {
+    const row = this.db.query(`SELECT COUNT(*) as total FROM ${this.table}`).get() as { total: number } | null
+    return row?.total ?? 0
   }
 }

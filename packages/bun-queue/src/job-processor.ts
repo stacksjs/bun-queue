@@ -1,14 +1,18 @@
 import type { Job } from './job'
 import type { JobContract } from './job-base'
+import type { LogLevel } from './types'
+import { getRegisteredHandler, getRegisteredJob } from './job-registry'
 import { createLogger } from './logger'
 import { JobMiddlewareStack } from './middleware'
+import { toError } from './utils'
+import { JobTimeoutError } from './worker'
 
 export interface JobProcessorOptions {
-  logLevel?: 'debug' | 'info' | 'warn' | 'error' | 'silent'
+  logLevel?: LogLevel
 }
 
 export class JobProcessor {
-  private logger = createLogger()
+  private readonly logger = createLogger('processor')
 
   constructor(options: JobProcessorOptions = {}) {
     if (options.logLevel) {
@@ -16,140 +20,178 @@ export class JobProcessor {
     }
   }
 
+  /**
+   * Process a job, rehydrating registered `JobBase` classes or named handlers
+   * cleanly from Redis JSON payloads.
+   */
   async process(job: Job<any>): Promise<any> {
     const jobData = job.data
 
-    // Check if this is a job class (has job class structure)
-    if (this.isJobClass(jobData)) {
+    if (this.isJobClassPayload(jobData)) {
       return this.processJobClass(job, jobData)
     }
 
-    // Handle regular data jobs (existing functionality)
-    return this.processDataJob(job, jobData)
+    if (this.isNamedHandlerPayload(jobData)) {
+      return this.processNamedHandler(job, jobData)
+    }
+
+    return jobData
   }
 
-  private isJobClass(data: any): boolean {
-    return (
+  private isJobClassPayload(data: any): boolean {
+    return Boolean(
       data
       && typeof data === 'object'
-      && data.class
-      && data.method
-      && data.job
-      && typeof data.job.handle === 'function'
+      && typeof data.class === 'string'
+      && typeof data.method === 'string'
+      && (data.payload !== undefined || data.job !== undefined),
     )
   }
 
-  private async processJobClass(job: Job<any>, jobData: any): Promise<any> {
-    const { job: jobInstance, args = [] } = jobData as {
-      job: JobContract
-      args: any[]
+  private isNamedHandlerPayload(data: any): boolean {
+    return Boolean(
+      data
+      && typeof data === 'object'
+      && data.type === 'handler'
+      && typeof data.handlerName === 'string',
+    )
+  }
+
+  /**
+   * Rehydrate a `JobBase` class instance from the registry and copy serialized payload properties.
+   */
+  private rehydrateJobInstance(jobData: any): JobContract {
+    // Support in-memory pre-instantiated object if it already has a live handle() method
+    if (jobData.job && typeof jobData.job.handle === 'function') {
+      return jobData.job as JobContract
     }
 
-    // Set the underlying job reference for InteractsWithQueue methods
-    jobInstance.job = job
+    const JobClass = getRegisteredJob(jobData.class)
+    if (!JobClass) {
+      throw new Error(
+        `Job class "${jobData.class}" is not registered. Call registerJob(${jobData.class}) before processing.`,
+      )
+    }
 
-    this.logger.debug(`Processing job class: ${jobInstance.constructor.name}`)
+    // Create instance without invoking constructor side-effects/required args, preserving prototype & default fields
+    const instance = Object.create(JobClass.prototype) as JobContract
+    const sourcePayload = jobData.payload ?? jobData.job ?? {}
+    if (sourcePayload && typeof sourcePayload === 'object') {
+      Object.assign(instance, sourcePayload)
+    }
+
+    // If middleware wasn't serialized (it contains class instances), pick up default middleware from a fresh instance if constructible
+    if (!instance.middleware) {
+      try {
+        const defaults = new JobClass()
+        if (defaults.middleware?.length) {
+          instance.middleware = defaults.middleware
+        }
+      }
+      catch {
+        instance.middleware = []
+      }
+    }
+
+    return instance
+  }
+
+  private async processJobClass(queueJob: Job<any>, jobData: any): Promise<any> {
+    const jobInstance = this.rehydrateJobInstance(jobData)
+    const args: any[] = Array.isArray(jobData.args) ? jobData.args : []
+    const methodName: string = jobData.method || 'handle'
+
+    jobInstance.job = queueJob
+
+    this.logger.debug(`Processing job class ${jobData.class}.${methodName} (job ${queueJob.id})`)
 
     try {
-      // Process middleware stack if present
-      if (jobInstance.middleware && jobInstance.middleware.length > 0) {
-        return this.processWithMiddleware(jobInstance, args)
+      const middlewares = jobInstance.middleware || []
+      if (middlewares.length > 0) {
+        const stack = new JobMiddlewareStack(jobInstance, middlewares)
+        return await stack.execute(async (j) => {
+          const fn = (j as Record<string, any>)[methodName]
+          if (typeof fn !== 'function') {
+            throw new Error(`Method "${methodName}" not found on job class "${jobData.class}"`)
+          }
+          return fn.apply(j, args)
+        })
       }
 
-      // Process job directly
-      return this.executeJob(jobInstance, args)
+      const fn = (jobInstance as Record<string, any>)[methodName]
+      if (typeof fn !== 'function') {
+        throw new Error(`Method "${methodName}" not found on job class "${jobData.class}"`)
+      }
+      return await fn.apply(jobInstance, args)
     }
-    catch (error) {
-      this.logger.error(`Job class failed: ${(error as Error).message}`)
+    catch (rawError) {
+      const error = toError(rawError)
+      this.logger.error(`Job class ${jobData.class} failed: ${error.message}`)
+      if (typeof jobInstance.failed === 'function') {
+        try {
+          await jobInstance.failed(error)
+        }
+        catch (hookErr) {
+          this.logger.error(`Error in ${jobData.class}.failed() hook: ${toError(hookErr).message}`)
+        }
+      }
       throw error
     }
   }
 
-  private async processWithMiddleware(jobInstance: JobContract, args: any[]): Promise<any> {
-    const middleware = jobInstance.middleware || []
-    const stack = new JobMiddlewareStack(jobInstance, middleware)
-
-    let result: any
-
-    await stack.then(async () => {
-      result = await this.executeJob(jobInstance, args)
-    })
-
-    return result
-  }
-
-  private async executeJob(jobInstance: JobContract, args: any[]): Promise<any> {
-    const startTime = Date.now()
-
-    try {
-      // Check if job should be skipped due to unique constraints, etc.
-      if (this.shouldSkipJob(jobInstance)) {
-        this.logger.info(`Skipping job ${jobInstance.constructor.name} due to constraints`)
-        return { skipped: true, reason: 'constraints' }
-      }
-
-      // Execute the job
-      const result = await jobInstance.handle(...args)
-
-      const duration = Date.now() - startTime
-      this.logger.debug(`Job ${jobInstance.constructor.name} completed in ${duration}ms`)
-
-      return result
+  private async processNamedHandler(queueJob: Job<any>, jobData: any): Promise<any> {
+    const handler = getRegisteredHandler(jobData.handlerName)
+    if (!handler) {
+      throw new Error(`Named handler "${jobData.handlerName}" is not registered`)
     }
-    catch (error) {
-      const duration = Date.now() - startTime
-      this.logger.error(`Job ${jobInstance.constructor.name} failed after ${duration}ms: ${(error as Error).message}`)
-      throw error
-    }
+    const args: any[] = Array.isArray(jobData.args) ? jobData.args : []
+    this.logger.debug(`Processing named handler "${jobData.handlerName}" (job ${queueJob.id})`)
+    return await handler(...args)
   }
 
-  private shouldSkipJob(_jobInstance: JobContract): boolean {
-    // This would be where you'd implement unique job logic, rate limiting checks, etc.
-    // For now, we'll just return false to process all jobs
-    return false
-  }
-
-  private async processDataJob(job: Job<any>, data: any): Promise<any> {
-    // This handles regular data-based jobs (existing functionality)
-    this.logger.debug(`Processing data job: ${job.id}`)
-
-    // You could extend this to support custom processors or handlers
-    // For now, just return the data (existing behavior)
-    return data
-  }
-
+  /**
+   * Process a job with a properly cleaned-up timeout (never leaks timers).
+   */
   async processWithTimeout(job: Job<any>, timeout?: number): Promise<any> {
-    const jobData = job.data
-    const actualTimeout = timeout
-      || (this.isJobClass(jobData) ? jobData.job?.timeout : undefined)
-      || 30000 // Default 30 seconds
+    const actualTimeout = timeout ?? job.opts.timeout ?? 30000
+    if (!Number.isFinite(actualTimeout) || actualTimeout <= 0) {
+      return this.process(job)
+    }
 
-    return Promise.race([
-      this.process(job),
-      new Promise((_, reject) => {
-        setTimeout(() => {
-          reject(new Error(`Job timed out after ${actualTimeout}ms`))
+    let timeoutHandle: ReturnType<typeof setTimeout> | null = null
+    try {
+      const timeoutPromise = new Promise<never>((_, reject) => {
+        timeoutHandle = setTimeout(() => {
+          reject(new JobTimeoutError(actualTimeout))
         }, actualTimeout)
-      }),
-    ])
+        if (typeof timeoutHandle.unref === 'function') {
+          timeoutHandle.unref()
+        }
+      })
+
+      return await Promise.race([this.process(job), timeoutPromise])
+    }
+    finally {
+      if (timeoutHandle) {
+        clearTimeout(timeoutHandle)
+      }
+    }
   }
 }
 
-// Utility function to create a processor for job classes
-export function createJobProcessor(options: JobProcessorOptions = {}): JobProcessor {
+export function createJobProcessor(options?: JobProcessorOptions): JobProcessor {
   return new JobProcessor(options)
 }
 
-// Global processor instance for convenience
-let globalProcessor: JobProcessor | null = null
+let globalJobProcessor: JobProcessor | null = null
 
-export function getGlobalJobProcessor(options: JobProcessorOptions = {}): JobProcessor {
-  if (!globalProcessor) {
-    globalProcessor = new JobProcessor(options)
+export function getGlobalJobProcessor(options?: JobProcessorOptions): JobProcessor {
+  if (!globalJobProcessor || options) {
+    globalJobProcessor = new JobProcessor(options)
   }
-  return globalProcessor
+  return globalJobProcessor
 }
 
 export function setGlobalJobProcessor(processor: JobProcessor): void {
-  globalProcessor = processor
+  globalJobProcessor = processor
 }

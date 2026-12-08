@@ -1,23 +1,45 @@
+import type { RedisClient } from 'bun'
+import type { Database } from 'bun:sqlite'
+import type { QueueConfig, QueueDriverName } from '../types'
 import type { FailedJob, FailedJobProvider } from './failed-job-provider'
 import { createLogger } from '../logger'
+import { getQueueManager } from '../queue-manager'
+import { toError } from '../utils'
 import { DatabaseFailedJobProvider, RedisFailedJobProvider } from './failed-job-provider'
 
-export class FailedJobManager {
-  private provider: FailedJobProvider
-  private logger = createLogger('failed-jobs')
+export interface FailedJobManagerOptions {
+  prefix?: string
+  table?: string
+  path?: string
+  db?: Database
+  client?: RedisClient
+  queueConfig?: QueueConfig
+}
 
-  constructor(driver: 'redis' | 'dragonfly' | 'valkey' | 'database' = 'redis', options: any = {}) {
+export class FailedJobManager {
+  private readonly provider: FailedJobProvider
+  private readonly logger = createLogger('failed')
+
+  constructor(driver: QueueDriverName = 'redis', options: FailedJobManagerOptions = {}) {
     switch (driver) {
       case 'redis':
       case 'dragonfly':
       case 'valkey':
-        this.provider = new RedisFailedJobProvider(options.prefix)
+      case 'memory': {
+        const cfg: QueueConfig | RedisClient | undefined = options.client
+          ?? options.queueConfig
+          ?? { driver }
+        this.provider = new RedisFailedJobProvider(options.prefix || 'failed_jobs', cfg)
         break
+      }
       case 'database':
-        this.provider = new DatabaseFailedJobProvider(options.table)
+        this.provider = new DatabaseFailedJobProvider(options.table || 'failed_jobs', {
+          path: options.path,
+          db: options.db,
+        })
         break
       default:
-        throw new Error(`Unsupported failed job driver: ${driver}`)
+        throw new Error(`Unsupported failed job driver: ${String(driver)}`)
     }
   }
 
@@ -33,28 +55,45 @@ export class FailedJobManager {
     return this.provider.find(id)
   }
 
+  /**
+   * Re-enqueue a failed job onto its original connection/queue BEFORE removing
+   * its failed-job record (prevents silent data loss on enqueue failure).
+   */
   async retry(id: string): Promise<boolean> {
-    const failedJob = await this.provider.find(id)
+    const failedJob = await this.find(id)
     if (!failedJob) {
       return false
     }
 
     try {
-      // Parse the payload and re-queue the job
-      const _payload = JSON.parse(failedJob.payload)
+      const payload = JSON.parse(failedJob.payload)
+      const manager = getQueueManager()
+      const targetConnection = failedJob.connection || manager.getDefaultConnection()
+      const targetQueue = manager.connection(targetConnection).queue(failedJob.queue || 'default')
 
-      // In a real implementation, you'd get the queue manager and re-dispatch
-      this.logger.info(`[FailedJobManager] Retrying failed job ${id} on queue ${failedJob.queue}`)
-
-      // Remove from failed jobs after successful retry
+      this.logger.info(`Retrying failed job ${id} on ${targetConnection}:${failedJob.queue}`)
+      await targetQueue.add(payload)
       await this.provider.forget(id)
       return true
     }
     catch (error) {
-      // eslint-disable-next-line no-console
-      console.error(`[FailedJobManager] Failed to retry job ${id}:`, error)
+      this.logger.error(`Failed to retry job ${id}: ${toError(error).message}`)
       return false
     }
+  }
+
+  async retryAll(): Promise<{ retried: number, failed: number }> {
+    const failedJobs = await this.all()
+    let retried = 0
+    let failed = 0
+
+    for (const job of failedJobs) {
+      const success = await this.retry(job.id)
+      if (success) retried += 1
+      else failed += 1
+    }
+
+    return { retried, failed }
   }
 
   async forget(id: string): Promise<boolean> {
@@ -65,37 +104,21 @@ export class FailedJobManager {
     return this.provider.flush(hours)
   }
 
-  async prune(hours: number = 168): Promise<number> { // Default 7 days
+  async prune(hours: number): Promise<number> {
     return this.provider.prune(hours)
   }
 
   async count(): Promise<number> {
-    const failedJobs = await this.provider.all()
-    return failedJobs.length
-  }
-
-  // Queue command helpers
-  async retryAll(): Promise<number> {
-    const failedJobs = await this.provider.all()
-    let retried = 0
-
-    for (const failedJob of failedJobs) {
-      const success = await this.retry(failedJob.id)
-      if (success) {
-        retried++
-      }
-    }
-
-    return retried
+    return this.provider.count()
   }
 
   async getFailedJobsByQueue(queue: string): Promise<FailedJob[]> {
-    const allFailed = await this.provider.all()
-    return allFailed.filter(job => job.queue === queue)
+    const allJobs = await this.all()
+    return allJobs.filter(job => job.queue === queue)
   }
 
   async getFailedJobsByConnection(connection: string): Promise<FailedJob[]> {
-    const allFailed = await this.provider.all()
-    return allFailed.filter(job => job.connection === connection)
+    const allJobs = await this.all()
+    return allJobs.filter(job => job.connection === connection)
   }
 }

@@ -1,4 +1,4 @@
-export { FailedJobManager } from './failed-job-manager'
+export { FailedJobManager, type FailedJobManagerOptions } from './failed-job-manager'
 
 export {
   DatabaseFailedJobProvider,

@@ -1,20 +1,27 @@
-// Job dispatch helper functions
-export { dispatch, dispatchAfter, dispatchIf, dispatchSync, dispatchUnless } from '../dispatch'
+export {
+  type BatchableJob,
+  type BatchResult,
+  Bus,
+  type BusBatch,
+  type BusBatchOptions,
+  JobBatch,
+  type PendingBatch,
+} from './bus'
 
 export {
   type Dispatchable,
   type InteractsWithQueue,
-  JobBase as Job,
+  JobBase,
+  JobBase as BaseJob,
   type JobContract,
   type JobMiddleware,
-  type Queueable,
-  type ShouldBatch,
-  type ShouldBeUnique,
   type ShouldQueue,
 } from '../job-base'
 
-// Batch helpers
-export { Bus } from './bus'
-
-// Job middleware
-export * from './middleware'
+export {
+  Middleware,
+  RateLimited,
+  SkipIfBatchCancelled,
+  ThrottlesExceptions,
+  WithoutOverlapping,
+} from '../middleware'

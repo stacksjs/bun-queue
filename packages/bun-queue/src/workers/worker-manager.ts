@@ -1,157 +1,153 @@
+import type { QueueManager } from '../queue-manager'
 import type { QueueManagerConfig } from '../types'
-import type { WorkerOptions } from './queue-worker'
+import type { WorkerOptions, WorkerStats } from './queue-worker'
 import { createLogger } from '../logger'
+import { toError } from '../utils'
 import { QueueWorker } from './queue-worker'
 
+let workerCounter = 0
+
 export class WorkerManager {
-  private workers: Map<string, QueueWorker> = new Map()
-  private logger = createLogger()
+  private readonly workers = new Map<string, { worker: QueueWorker, options: WorkerOptions }>()
+  private readonly monitorTimers = new Set<ReturnType<typeof setInterval>>()
+  private readonly configOrManager?: QueueManagerConfig | QueueManager
+  private readonly logger = createLogger('worker-manager')
 
-  constructor(private config: QueueManagerConfig) {}
+  constructor(configOrManager?: QueueManagerConfig | QueueManager) {
+    this.configOrManager = configOrManager
+  }
 
+  /**
+   * Start a named worker in the background and automatically remove it from
+   * the active registry whenever its `work()` loop exits.
+   */
   async startWorker(name: string, options: WorkerOptions = {}): Promise<QueueWorker> {
     if (this.workers.has(name)) {
       throw new Error(`Worker "${name}" is already running`)
     }
 
-    const worker = new QueueWorker(this.config, { ...options, name })
+    const worker = new QueueWorker(this.configOrManager, { ...options, name })
+    this.workers.set(name, { worker, options })
 
-    // Set up event handlers
-    worker
-      .on('jobProcessing', (job) => {
-        this.logger.debug(`[${name}] Processing job ${job.id}`)
-      })
-      .on('jobProcessed', (job, _result) => {
-        this.logger.debug(`[${name}] Job ${job.id} completed`)
-      })
-      .on('jobFailed', (job, error) => {
-        this.logger.error(`[${name}] Job ${job.id} failed: ${error.message}`)
-      })
-      .on('jobRetry', (job) => {
-        this.logger.info(`[${name}] Job ${job.id} will be retried`)
-      })
-      .on('jobTimeout', (job) => {
-        this.logger.warn(`[${name}] Job ${job.id} timed out`)
-      })
-      .on('workerStopping', (status) => {
-        this.logger.info(`[${name}] Worker stopping with status ${status}`)
-        this.workers.delete(name)
-      })
-
-    this.workers.set(name, worker)
-
-    // Start the worker in the background
     worker.work().catch((error) => {
-      this.logger.error(`Worker "${name}" crashed:`, error)
-      this.workers.delete(name)
+      this.logger.error(`Worker "${name}" encountered error: ${toError(error).message}`)
+    }).finally(() => {
+      const entry = this.workers.get(name)
+      if (entry?.worker === worker) {
+        this.workers.delete(name)
+      }
     })
 
-    this.logger.info(`Started worker "${name}"`)
     return worker
   }
 
   async stopWorker(name: string, options: { wait?: boolean } = {}): Promise<boolean> {
-    const worker = this.workers.get(name)
-    if (!worker) {
-      return false
-    }
+    const entry = this.workers.get(name)
+    if (!entry) return false
 
-    await worker.stop(0, options)
+    await entry.worker.stop(0, options)
     this.workers.delete(name)
-    this.logger.info(`Stopped worker "${name}"`)
-    return true
-  }
-
-  async restartWorker(name: string): Promise<boolean> {
-    const worker = this.workers.get(name)
-    if (!worker) {
-      return false
-    }
-
-    await worker.restart()
-    this.logger.info(`Restarted worker "${name}"`)
     return true
   }
 
   async stopAllWorkers(options: { wait?: boolean } = {}): Promise<void> {
-    const stopPromises = Array.from(this.workers.entries()).map(([name, worker]) =>
-      worker.stop(0, options).then(() => {
-        this.logger.info(`Stopped worker "${name}"`)
-      }),
-    )
+    for (const timer of this.monitorTimers) {
+      clearInterval(timer)
+    }
+    this.monitorTimers.clear()
 
-    await Promise.all(stopPromises)
+    const entries = Array.from(this.workers.values())
     this.workers.clear()
-    this.logger.info('All workers stopped')
+    await Promise.allSettled(entries.map(e => e.worker.stop(0, options)))
+  }
+
+  async restartWorker(name: string): Promise<QueueWorker | null> {
+    const entry = this.workers.get(name)
+    if (!entry) return null
+
+    const savedOptions = { ...entry.options }
+    await entry.worker.stop(0, { wait: true })
+    this.workers.delete(name)
+
+    return this.startWorker(name, savedOptions)
+  }
+
+  async restartAllWorkers(): Promise<void> {
+    const names = Array.from(this.workers.keys())
+    await Promise.all(names.map(name => this.restartWorker(name)))
   }
 
   getWorker(name: string): QueueWorker | undefined {
-    return this.workers.get(name)
+    return this.workers.get(name)?.worker
   }
 
   getWorkerNames(): string[] {
     return Array.from(this.workers.keys())
   }
 
-  getWorkerStats(): Record<string, any> {
-    const stats: Record<string, any> = {}
-
-    for (const [name, worker] of this.workers) {
-      stats[name] = worker.getStats()
+  getWorkerStats(): Record<string, WorkerStats> {
+    const stats: Record<string, WorkerStats> = {}
+    for (const [name, entry] of this.workers) {
+      stats[name] = entry.worker.getStats()
     }
-
     return stats
   }
 
   isWorkerRunning(name: string): boolean {
-    return this.workers.has(name)
+    const entry = this.workers.get(name)
+    return entry ? entry.worker.getStats().isRunning : false
   }
 
-  getWorkerCount(): number {
-    return this.workers.size
+  getRunningWorkersCount(): number {
+    let count = 0
+    for (const entry of this.workers.values()) {
+      if (entry.worker.getStats().isRunning) count += 1
+    }
+    return count
   }
 
-  // Queue management commands
   async work(options: WorkerOptions & { name?: string } = {}): Promise<QueueWorker> {
-    const name = options.name || `worker_${Date.now()}`
+    const name = options.name || `worker_${Date.now()}_${++workerCounter}`
     return this.startWorker(name, options)
   }
 
-  async restart(name?: string): Promise<void> {
-    if (name) {
-      await this.restartWorker(name)
-    }
-    else {
-      // Restart all workers
-      const workerNames = this.getWorkerNames()
-      for (const workerName of workerNames) {
-        await this.restartWorker(workerName)
-      }
-    }
+  async restart(): Promise<void> {
+    this.logger.info('Restarting all queue workers...')
+    await this.restartAllWorkers()
   }
 
-  async terminate(name?: string, options: { wait?: boolean } = {}): Promise<void> {
-    if (name) {
-      await this.stopWorker(name, options)
-    }
-    else {
-      await this.stopAllWorkers(options)
-    }
+  async terminate(): Promise<void> {
+    this.logger.info('Terminating all queue workers...')
+    await this.stopAllWorkers({ wait: true })
   }
 
-  // Monitor all workers
-  monitor(intervalMs: number = 30000): NodeJS.Timeout {
-    return setInterval(() => {
+  /**
+   * Periodically report worker stats. Returns a stop function and is also
+   * cleaned up automatically on `stopAllWorkers()` / `terminate()`.
+   */
+  monitor(intervalMs = 30000, onReport?: (stats: Record<string, WorkerStats>) => void): () => void {
+    const timer = setInterval(() => {
       const stats = this.getWorkerStats()
-
-      this.logger.info('Worker Status:')
-      for (const [name, workerStats] of Object.entries(stats)) {
-        this.logger.info(`  ${name}: ${workerStats.jobsProcessed} jobs, ${Math.round(workerStats.runtime / 1000)}s runtime`)
+      if (onReport) {
+        onReport(stats)
       }
-
-      if (Object.keys(stats).length === 0) {
-        this.logger.info('  No workers running')
+      else {
+        for (const [name, s] of Object.entries(stats)) {
+          this.logger.info(
+            `Worker ${name}: ${s.jobsProcessed} processed, ${s.jobsFailed} failed, ${s.memoryUsage}MB, uptime ${s.uptime}s`,
+          )
+        }
       }
-    }, intervalMs)
+    }, Math.max(100, intervalMs))
+
+    if (typeof timer.unref === 'function') {
+      timer.unref()
+    }
+    this.monitorTimers.add(timer)
+
+    return () => {
+      clearInterval(timer)
+      this.monitorTimers.delete(timer)
+    }
   }
 }
