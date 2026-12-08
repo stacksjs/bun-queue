@@ -245,7 +245,7 @@
       <button type='button' @click='cleanCompleted()' class='px-3 py-1.5 font-medium text-xs text-zinc-200 bg-[#1e1e26] border border-zinc-700 rounded-md hover:border-indigo-500 cursor-pointer'>
         Clean Completed
       </button>
-      <button :if='!confirmingEmpty()' type='button' @click='confirmingEmpty.set(true)' class='px-3 py-1.5 font-medium text-xs text-red-400 bg-red-500/10 border border-red-500/30 rounded-md hover:bg-red-500/20 cursor-pointer'>
+      <button :if='!confirmingEmpty()' type='button' @click='confirmingEmpty.set(true)' class='px-3 py-1.5 font-medium text-red-400 text-xs bg-red-500/10 hover:bg-red-500/20 border border-red-500/30 rounded-md cursor-pointer'>
         Empty Queue
       </button>
       <div :if='confirmingEmpty()' class='inline-flex gap-2 items-center px-3 py-1 text-red-300 text-xs bg-red-500/10 border border-red-500/30 rounded-md'>

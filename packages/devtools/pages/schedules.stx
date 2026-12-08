@@ -114,7 +114,7 @@
             <tr class='hover:bg-[#1e1e26]'>
               <td class='px-4 py-2.5 font-mono text-xs text-zinc-200 border-b border-zinc-800'>{{ s.id }}</td>
               <td class='px-4 py-2.5 text-sm text-zinc-300 border-b border-zinc-800'>{{ s.queue }}</td>
-              <td class='px-4 py-2.5 font-mono text-xs text-indigo-300 border-b border-zinc-800'>{{ s.cronExpression }}</td>
+              <td class='px-4 py-2.5 font-mono text-indigo-300 text-xs border-b border-zinc-800'>{{ s.cronExpression }}</td>
               <td class='px-4 py-2.5 text-xs text-zinc-400 border-b border-zinc-800'>{{ s.timezone || 'UTC' }}</td>
               <td class='px-4 py-2.5 border-b border-zinc-800'>
                 <span class='inline-flex items-center px-2 py-0.5 font-medium text-[0.6875rem] rounded-full' :class='s.paused ? badgeClass("paused") : badgeClass("active")'>

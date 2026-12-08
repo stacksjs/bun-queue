@@ -14,7 +14,7 @@
     </StxLink>
     <button
       type='button'
-      class='flex items-center justify-center shrink-0 p-1 text-zinc-400 hover:text-zinc-50 bg-transparent border-none rounded duration-150 transition-colors cursor-pointer sidebar-toggle-btn max-md:hidden'
+      class='flex max-md:hidden items-center justify-center shrink-0 p-1 text-zinc-400 hover:text-zinc-50 bg-transparent border-none rounded duration-150 transition-colors cursor-pointer sidebar-toggle-btn'
       @click='toggle()'
       ref='sidebar-toggle'
       title='Toggle sidebar'

@@ -255,7 +255,7 @@
       <button type='button' class='px-3 py-1.5 font-medium text-sm text-zinc-400 hover:text-zinc-50 hover:bg-[#1e1e26] border-none rounded duration-150 transition-all cursor-pointer filter-btn' :class='{ active: activeFilter() === "delayed" }' :aria-pressed='String(activeFilter() === "delayed")' @click='activeFilter.set("delayed")'>Delayed</button>
       <button type='button' class='px-3 py-1.5 font-medium text-sm text-zinc-400 hover:text-zinc-50 hover:bg-[#1e1e26] border-none rounded duration-150 transition-all cursor-pointer filter-btn' :class='{ active: activeFilter() === "paused" }' :aria-pressed='String(activeFilter() === "paused")' @click='activeFilter.set("paused")'>Paused</button>
     </div>
-    <div class='relative flex-1 min-w-[200px] max-w-[280px]'>
+    <div class='relative flex-1 max-w-[280px] min-w-[200px]'>
       <svg class='absolute left-3 top-1/2 text-zinc-400 pointer-events-none -translate-y-1/2' aria-hidden='true' width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><circle cx='11' cy='11' r='8'/><line x1='21' y1='21' x2='16.65' y2='16.65'/></svg>
       <input type='text' aria-label='Search jobs' class='pl-9 pr-3 py-2 w-full text-sm text-zinc-50 bg-[#141419] border border-zinc-800 outline-none rounded-md focus:border-indigo-500 duration-150 transition-colors search-input' @model='searchQuery' placeholder='Search jobs...'>
     </div>
@@ -263,8 +263,8 @@
     <!-- Bulk actions -->
     <div :if='selectedKeys().length > 0' class='flex gap-2 items-center ml-auto'>
       <span class='text-xs text-zinc-400'>{{ selectedKeys().length }} selected</span>
-      <button type='button' @click='bulkRetry()' class='px-3 py-1.5 font-medium text-xs text-amber-300 bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/30 rounded-md cursor-pointer'>Bulk Retry</button>
-      <button type='button' @click='bulkDelete()' class='px-3 py-1.5 font-medium text-xs text-red-300 bg-red-500/15 hover:bg-red-500/25 border border-red-500/30 rounded-md cursor-pointer'>Bulk Delete</button>
+      <button type='button' @click='bulkRetry()' class='px-3 py-1.5 font-medium text-amber-300 text-xs bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/30 rounded-md cursor-pointer'>Bulk Retry</button>
+      <button type='button' @click='bulkDelete()' class='px-3 py-1.5 font-medium text-red-300 text-xs bg-red-500/15 hover:bg-red-500/25 border border-red-500/30 rounded-md cursor-pointer'>Bulk Delete</button>
     </div>
   </div>
 

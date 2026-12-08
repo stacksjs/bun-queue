@@ -113,7 +113,7 @@
     <div class='flex flex-wrap gap-2 items-center'>
       <select
         aria-label='Filter dead letter jobs by queue'
-        class='px-3 py-2 text-sm text-zinc-100 bg-[#141419] border border-zinc-800 rounded-md outline-none focus:border-indigo-500'
+        class='px-3 py-2 text-sm text-zinc-100 bg-[#141419] border border-zinc-800 outline-none rounded-md focus:border-indigo-500'
         @change='onQueueChange($event.target.value)'
       >
         <option value=''>All Queues</option>
@@ -124,7 +124,7 @@
       <button type='button' @click='loadDlq()' class='px-3 py-2 text-sm text-zinc-300 hover:text-zinc-50 bg-[#1e1e26] border border-zinc-800 rounded-md hover:border-indigo-500 cursor-pointer'>
         Refresh
       </button>
-      <button :if='selectedQueue() && !confirmingClear()' type='button' @click='confirmingClear.set(true)' class='px-3 py-2 text-sm text-red-400 bg-red-500/10 border border-red-500/30 rounded-md hover:bg-red-500/20 cursor-pointer'>
+      <button :if='selectedQueue() && !confirmingClear()' type='button' @click='confirmingClear.set(true)' class='px-3 py-2 text-red-400 text-sm bg-red-500/10 hover:bg-red-500/20 border border-red-500/30 rounded-md cursor-pointer'>
         Clear DLQ
       </button>
       <div :if='confirmingClear()' class='inline-flex gap-2 items-center px-3 py-1.5 text-red-300 text-xs bg-red-500/10 border border-red-500/30 rounded-md'>
@@ -160,7 +160,7 @@
             <tr class='hover:bg-[#1e1e26]'>
               <td class='px-4 py-2.5 font-mono text-xs text-zinc-200 border-b border-zinc-800'>{{ job.id }}</td>
               <td class='px-4 py-2.5 text-sm text-zinc-300 border-b border-zinc-800'>{{ job.queue }}</td>
-              <td class='px-4 py-2.5 text-xs text-red-300 max-w-[320px] truncate border-b border-zinc-800'>{{ job.failedReason || 'Unknown failure' }}</td>
+              <td class='px-4 py-2.5 max-w-[320px] text-red-300 text-xs truncate border-b border-zinc-800'>{{ job.failedReason || 'Unknown failure' }}</td>
               <td class='px-4 py-2.5 tabular-nums text-right text-xs text-zinc-400 border-b border-zinc-800'>{{ job.attemptsMade }}</td>
               <td class='px-4 py-2.5 text-xs text-zinc-400 border-b border-zinc-800'>{{ formatTime(job.movedAt) }}</td>
               <td class='px-4 py-2.5 text-right whitespace-nowrap border-b border-zinc-800'>

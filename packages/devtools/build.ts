@@ -30,5 +30,8 @@ if (!result.success) {
   throw new Error('Failed to build @stacksjs/bun-queue-dashboard')
 }
 
+// Keep config/ clean if dtsx emits declarations for imported ../config/stx
+rmSync('./config/stx.d.ts', { force: true })
+
 // eslint-disable-next-line no-console
 console.log('Build complete!')
