@@ -13,7 +13,9 @@ export interface CronSchedule {
 }
 
 export interface CronJobOptions<T = any> extends Omit<JobOptions, 'repeat'> {
-  cronExpression: string
+  cronExpression?: string
+  /** Fixed repeat interval in milliseconds (alternative to `cronExpression`). */
+  every?: number
   timezone?: string
   data: T
   startDate?: Date | number
@@ -21,11 +23,14 @@ export interface CronJobOptions<T = any> extends Omit<JobOptions, 'repeat'> {
   limit?: number
   /** Stop recurring if a run fails permanently (default: false — keeps schedule alive). */
   stopOnFailure?: boolean
+  /** Allow overlapping runs if the previous occurrence is still pending/active (default: true). */
+  allowOverlap?: boolean
 }
 
 export interface CronScheduleInfo {
   id: string
   cronExpression: string
+  every?: number
   timezone?: string
   active: boolean
   paused: boolean
@@ -34,6 +39,7 @@ export interface CronScheduleInfo {
   endDate?: number
   lastJobId?: string
   nextRunAt?: number
+  allowOverlap?: boolean
 }
 
 interface WallClockParts {
@@ -144,34 +150,54 @@ function getWallClockInTimezone(epochMs: number, timezone?: string): WallClockPa
   return { year, month, day, hour, minute, dayOfWeek }
 }
 
+function tzOffsetMsAt(utcMs: number, timezone: string): number {
+  const w = getWallClockInTimezone(utcMs, timezone)
+  return Date.UTC(w.year, w.month - 1, w.day, w.hour, w.minute, 0, 0) - utcMs
+}
+
 /**
- * Convert a wall-clock time in `timezone` into a real UTC epoch timestamp (ms),
- * refining the timezone offset across DST boundaries and detecting spring-forward gaps.
+ * Convert a wall-clock time in `timezone` into ALL valid UTC epoch timestamps (ms),
+ * returning:
+ * - 0 timestamps for DST spring-forward nonexistent gaps
+ * - 1 timestamp for normal wall-clock times
+ * - 2 sorted timestamps for DST fall-back ambiguous repeated hours (both UTC- and UTC+ zones)
  */
-function wallClockToUtcMs(
+function wallClockToUtcCandidates(
   wall: Omit<WallClockParts, 'dayOfWeek'>,
   timezone?: string,
-): { utcMs: number, valid: boolean } {
+): number[] {
   const naiveUtc = Date.UTC(wall.year, wall.month - 1, wall.day, wall.hour, wall.minute, 0, 0)
-  if (!timezone) return { utcMs: naiveUtc, valid: true }
+  if (!timezone) return [naiveUtc]
 
-  let guess = naiveUtc
-  for (let i = 0; i < 3; i++) {
-    const actual = getWallClockInTimezone(guess, timezone)
-    const actualAsUtc = Date.UTC(actual.year, actual.month - 1, actual.day, actual.hour, actual.minute, 0, 0)
-    const diff = naiveUtc - actualAsUtc
-    if (diff === 0) return { utcMs: guess, valid: true }
-    guess += diff
+  // Probe surrounding offsets to discover both pre- and post-DST offsets across any transition
+  const probeTimes = [
+    naiveUtc - 18 * 3600_000,
+    naiveUtc - 3 * 3600_000,
+    naiveUtc,
+    naiveUtc + 3 * 3600_000,
+    naiveUtc + 18 * 3600_000,
+  ]
+  const offsets = new Set<number>()
+  for (const t of probeTimes) {
+    offsets.add(tzOffsetMsAt(t, timezone))
   }
 
-  // Verify final wall-clock matches (returns valid=false for spring-forward nonexistent times)
-  const check = getWallClockInTimezone(guess, timezone)
-  const valid = check.year === wall.year
-    && check.month === wall.month
-    && check.day === wall.day
-    && check.hour === wall.hour
-    && check.minute === wall.minute
-  return { utcMs: guess, valid }
+  const validCandidates = new Set<number>()
+  for (const offset of offsets) {
+    const candidate = naiveUtc - offset
+    const check = getWallClockInTimezone(candidate, timezone)
+    if (
+      check.year === wall.year
+      && check.month === wall.month
+      && check.day === wall.day
+      && check.hour === wall.hour
+      && check.minute === wall.minute
+    ) {
+      validCandidates.add(candidate)
+    }
+  }
+
+  return Array.from(validCandidates).sort((a, b) => a - b)
 }
 
 function validateTimezone(timezone?: string): string | undefined {
@@ -208,51 +234,84 @@ export class CronScheduler {
   }
 
   /**
-   * Schedule a recurring cron job.
+   * Schedule a recurring cron or fixed-interval (`every`) job.
    */
   async schedule<T = any>(options: CronJobOptions<T>): Promise<string> {
     const scheduleId = options.jobId || generateId()
-    const cronExpression = options.cronExpression
+    const cronExpression = options.cronExpression?.trim() || ''
+    const every = options.every
     const limit = options.limit
     const startMs = toEpochMs(options.startDate)
     const endMs = toEpochMs(options.endDate)
+    const allowOverlap = options.allowOverlap !== false
 
+    if (!cronExpression && !(typeof every === 'number' && Number.isFinite(every) && every > 0)) {
+      throw new Error('Cron schedule requires either a valid cronExpression or a positive every interval (ms)')
+    }
     if (limit !== undefined && limit <= 0) {
       throw new Error('Cron job limit must be greater than 0')
     }
 
-    const schedule = this.parseCronExpression(cronExpression)
+    const schedule = cronExpression ? this.parseCronExpression(cronExpression) : null
     const validTz = options.timezone ? validateTimezone(options.timezone) : undefined
     if (options.timezone && !validTz) {
       this.logger.warn(`Invalid timezone "${options.timezone}", falling back to UTC`)
     }
 
     const nowMs = Date.now()
-    // Ensure we never schedule earlier than `startMs` (even when startMs has non-zero seconds)
-    const minRunMs = startMs !== undefined && startMs > nowMs ? startMs : nowMs
-    const searchFromMs = startMs !== undefined && startMs > nowMs ? startMs - 1 : nowMs
-    const nextRun = this.getNextExecutionTime(schedule, new Date(searchFromMs), validTz, minRunMs)
+    let nextRunMs: number
 
-    if (!nextRun) {
-      throw new Error(`Could not compute next execution time for cron expression: ${cronExpression}`)
+    if (schedule) {
+      const minRunMs = startMs !== undefined && startMs > nowMs ? startMs : nowMs
+      const searchFromMs = startMs !== undefined && startMs > nowMs ? startMs - 1 : nowMs
+      const nextRun = this.getNextExecutionTime(schedule, new Date(searchFromMs), validTz, minRunMs)
+      if (!nextRun) {
+        throw new Error(`Could not compute next execution time for cron expression: ${cronExpression}`)
+      }
+      nextRunMs = nextRun.getTime()
+    }
+    else {
+      nextRunMs = startMs !== undefined && startMs > nowMs ? startMs : nowMs + every!
     }
 
-    if (endMs !== undefined && nextRun.getTime() > endMs) {
-      throw new Error(`Next execution time (${nextRun.toISOString()}) exceeds endDate`)
+    if (endMs !== undefined && nextRunMs > endMs) {
+      throw new Error(`Next execution time (${new Date(nextRunMs).toISOString()}) exceeds endDate`)
     }
 
-    // If re-scheduling an existing jobId, remove stale pending job first so new schedule takes effect
-    if (options.jobId && await this.queue.redisClient.exists(this.queue.getJobKey(scheduleId))) {
-      await this.queue.removeJob(scheduleId)
+    // If re-scheduling an existing scheduleId, clean up BOTH the root job AND previous `:run:N`
+    const scheduleKey = this.getScheduleKey(scheduleId)
+    if (options.jobId) {
+      const prevLastJobId = await this.queue.redisClient.send('HGET', [scheduleKey, 'lastJobId']) as string | null
+      if (await this.queue.redisClient.exists(this.queue.getJobKey(scheduleId))) {
+        await this.queue.removeJob(scheduleId)
+      }
+      if (prevLastJobId && prevLastJobId !== scheduleId) {
+        await this.queue.removeJob(prevLastJobId)
+      }
     }
 
-    // Store schedule metadata & persistent index in Redis
+    const persistedJobOptions: Omit<JobOptions, 'jobId' | 'delay' | 'repeat'> = {
+      attempts: options.attempts,
+      backoff: options.backoff,
+      removeOnComplete: options.removeOnComplete,
+      removeOnFail: options.removeOnFail,
+      priority: options.priority,
+      lifo: options.lifo,
+      timeout: options.timeout,
+      keepJobs: options.keepJobs,
+      deadLetter: options.deadLetter,
+      lease: options.lease,
+    }
+
+    // Store full schedule metadata & persistent index in Redis
     await this.queue.redisClient.send('HSET', [
-      this.getScheduleKey(scheduleId),
+      scheduleKey,
       'id',
       scheduleId,
       'cronExpression',
       cronExpression,
+      'every',
+      every !== undefined ? String(every) : '',
       'timezone',
       validTz || '',
       'active',
@@ -266,62 +325,61 @@ export class CronScheduler {
       'endDate',
       endMs !== undefined ? String(endMs) : '',
       'nextRunAt',
-      String(nextRun.getTime()),
+      String(nextRunMs),
+      'lastJobId',
+      scheduleId,
       'data',
       JSON.stringify(options.data ?? null),
+      'jobOptions',
+      JSON.stringify(persistedJobOptions),
       'stopOnFailure',
       options.stopOnFailure ? '1' : '0',
+      'allowOverlap',
+      allowOverlap ? '1' : '0',
     ])
     await this.queue.redisClient.send('SADD', [this.getSchedulesSetKey(), scheduleId])
     this.activeSchedules.add(scheduleId)
 
-    // Pick only JobOptions fields (avoid duplicating data/cronExpression inside job.opts)
     const jobOptions: JobOptions = {
-      attempts: options.attempts,
-      backoff: options.backoff,
-      removeOnComplete: options.removeOnComplete,
-      removeOnFail: options.removeOnFail,
-      priority: options.priority,
-      lifo: options.lifo,
-      timeout: options.timeout,
-      keepJobs: options.keepJobs,
-      deadLetter: options.deadLetter,
-      lease: options.lease,
+      ...persistedJobOptions,
       jobId: scheduleId,
-      delay: Math.max(0, nextRun.getTime() - nowMs),
+      delay: Math.max(0, nextRunMs - nowMs),
       repeat: {
-        cron: cronExpression,
+        cron: cronExpression || undefined,
+        every: every || undefined,
         tz: validTz,
         startDate: startMs,
         endDate: endMs,
         limit,
         count: 1,
+        key: scheduleId,
       },
     }
 
     await this.queue.add(options.data, jobOptions)
-    this.queue.events?.emitCronScheduled(scheduleId, nextRun.getTime())
-    this.logger.info(`Scheduled cron job ${scheduleId} ("${cronExpression}"), next run at ${nextRun.toISOString()}`)
+    this.queue.events?.emitCronScheduled(scheduleId, nextRunMs)
+    this.logger.info(`Scheduled cron job ${scheduleId} ("${cronExpression || `every ${every}ms`}"), next run at ${new Date(nextRunMs).toISOString()}`)
     return scheduleId
   }
 
   /**
    * Called by Queue after a repeatable job finishes to schedule its next occurrence.
-   * Requires `active === '1'` (never resurrects an unscheduled or paused cron).
+   * Supports both registered CronScheduler schedules (honoring pause/unschedule/stopOnFailure)
+   * AND ad-hoc `queue.add(data, { repeat: { cron | every } })` jobs.
    */
   async scheduleNextOccurrence(job: Job<any>): Promise<string | null> {
     const repeat = job.opts.repeat
     if (!repeat) return null
 
-    const scheduleId = this.extractScheduleId(job.id)
+    const scheduleId = repeat.key || this.extractScheduleId(job.id)
     const scheduleKey = this.getScheduleKey(scheduleId)
 
     const rawMeta = await this.queue.redisClient.send('HGETALL', [scheduleKey])
     const meta = normalizeHash(rawMeta)
 
-    // For cron schedules registered via schedule(), require active === '1' & not paused.
-    // For ad-hoc `queue.add(..., { repeat: { every } })` without a cron hash, still allow recurrence.
-    if (repeat.cron) {
+    // Registered schedules (tagged with `repeat.key`) MUST be active and not paused.
+    // Ad-hoc `queue.add(data, { repeat: { cron | every } })` without `repeat.key` recurs automatically.
+    if (repeat.key) {
       if (!meta || meta.active !== '1' || meta.paused === '1') {
         return null
       }
@@ -336,9 +394,11 @@ export class CronScheduler {
 
     const currentCount = repeat.count ?? 1
     if (repeat.limit !== undefined && currentCount >= repeat.limit) {
-      await this.queue.redisClient.send('DEL', [scheduleKey])
-      await this.queue.redisClient.send('SREM', [this.getSchedulesSetKey(), scheduleId])
-      this.activeSchedules.delete(scheduleId)
+      if (meta) {
+        await this.queue.redisClient.send('DEL', [scheduleKey])
+        await this.queue.redisClient.send('SREM', [this.getSchedulesSetKey(), scheduleId])
+        this.activeSchedules.delete(scheduleId)
+      }
       return null
     }
 
@@ -358,16 +418,34 @@ export class CronScheduler {
 
     const endMs = toEpochMs(repeat.endDate)
     if (endMs !== undefined && nextRunMs > endMs) {
-      await this.queue.redisClient.send('DEL', [scheduleKey])
-      await this.queue.redisClient.send('SREM', [this.getSchedulesSetKey(), scheduleId])
-      this.activeSchedules.delete(scheduleId)
+      if (meta) {
+        await this.queue.redisClient.send('DEL', [scheduleKey])
+        await this.queue.redisClient.send('SREM', [this.getSchedulesSetKey(), scheduleId])
+        this.activeSchedules.delete(scheduleId)
+      }
       return null
+    }
+
+    // Re-check active/paused right before enqueuing to prevent TOCTOU zombie resurrection on concurrent unschedule
+    if (repeat.key) {
+      const [stillActive, stillPaused] = await this.queue.redisClient.send('HMGET', [scheduleKey, 'active', 'paused']) as Array<string | null>
+      if (stillActive !== '1' || stillPaused === '1') {
+        return null
+      }
     }
 
     const nextCount = currentCount + 1
     const nextJobId = `${scheduleId}:run:${nextCount}`
 
     if (meta) {
+      // If allowOverlap is false and previous lastJobId is a different job still active/waiting, skip duplicate
+      if (meta.allowOverlap === '0' && meta.lastJobId && meta.lastJobId !== job.id) {
+        const existingLast = await this.queue.getJob(meta.lastJobId)
+        if (existingLast && !existingLast.finishedOn) {
+          return null
+        }
+      }
+
       await this.queue.redisClient.send('HSET', [
         scheduleKey,
         'count',
@@ -390,6 +468,16 @@ export class CronScheduler {
     }
 
     const nextJob = await this.queue.add(job.data, nextOpts)
+
+    // Post-enqueue fence: if schedule was unscheduled/paused mid-flight, clean up the newly added occurrence
+    if (repeat.key) {
+      const [stillActive, stillPaused] = await this.queue.redisClient.send('HMGET', [scheduleKey, 'active', 'paused']) as Array<string | null>
+      if (stillActive !== '1' || stillPaused === '1') {
+        await this.queue.removeJob(nextJob.id).catch(() => {})
+        return null
+      }
+    }
+
     this.queue.events?.emitCronScheduled(scheduleId, nextRunMs)
     return nextJob.id
   }
@@ -416,6 +504,7 @@ export class CronScheduler {
     return {
       id,
       cronExpression: meta.cronExpression || '',
+      every: meta.every ? Number.parseInt(meta.every, 10) : undefined,
       timezone: meta.timezone || undefined,
       active: meta.active === '1',
       paused: meta.paused === '1',
@@ -424,6 +513,7 @@ export class CronScheduler {
       endDate: meta.endDate ? Number.parseInt(meta.endDate, 10) : undefined,
       lastJobId: meta.lastJobId || undefined,
       nextRunAt: meta.nextRunAt ? Number.parseInt(meta.nextRunAt, 10) : undefined,
+      allowOverlap: meta.allowOverlap !== '0',
     }
   }
 
@@ -444,28 +534,55 @@ export class CronScheduler {
   }
 
   /**
-   * Resume a paused schedule and enqueue its next execution.
+   * Resume a paused schedule and enqueue its next execution (restoring persisted jobOptions,
+   * limit, endDate, and every/cron settings). No-ops and returns false if not currently paused.
    */
   async resumeSchedule(scheduleId: string): Promise<boolean> {
     const id = this.extractScheduleId(scheduleId)
     const key = this.getScheduleKey(id)
     const raw = await this.queue.redisClient.send('HGETALL', [key])
     const meta = normalizeHash(raw)
-    if (!meta || meta.active !== '1') return false
+    if (!meta || meta.active !== '1' || meta.paused !== '1') return false
 
-    const parsed = this.parseCronExpression(meta.cronExpression)
     const nowMs = Date.now()
-    const nextRun = this.getNextExecutionTime(parsed, new Date(nowMs), meta.timezone || undefined)
-    if (!nextRun) return false
+    const every = meta.every ? Number.parseInt(meta.every, 10) : undefined
+    let nextRunMs: number | null = null
 
+    if (meta.cronExpression) {
+      const parsed = this.parseCronExpression(meta.cronExpression)
+      const nextRun = this.getNextExecutionTime(parsed, new Date(nowMs), meta.timezone || undefined)
+      nextRunMs = nextRun ? nextRun.getTime() : null
+    }
+    else if (every && every > 0) {
+      nextRunMs = nowMs + every
+    }
+    if (nextRunMs === null) return false
+
+    const endDate = meta.endDate ? Number.parseInt(meta.endDate, 10) : undefined
+    if (endDate !== undefined && nextRunMs > endDate) {
+      return false
+    }
+
+    const limit = meta.limit ? Number.parseInt(meta.limit, 10) : undefined
     const nextCount = (Number.parseInt(meta.count || '0', 10) || 0) + 1
+    if (limit !== undefined && nextCount > limit) {
+      return false
+    }
+
     const nextJobId = `${id}:run:${nextCount}`
     let data: any = {}
+    let persistedOpts: Partial<JobOptions> = {}
     try {
       data = meta.data ? JSON.parse(meta.data) : {}
     }
     catch {
       data = {}
+    }
+    try {
+      persistedOpts = meta.jobOptions ? JSON.parse(meta.jobOptions) : {}
+    }
+    catch {
+      persistedOpts = {}
     }
 
     await this.queue.redisClient.send('HSET', [
@@ -475,18 +592,21 @@ export class CronScheduler {
       'lastJobId',
       nextJobId,
       'nextRunAt',
-      String(nextRun.getTime()),
+      String(nextRunMs),
     ])
 
     await this.queue.add(data, {
+      ...persistedOpts,
       jobId: nextJobId,
-      delay: Math.max(0, nextRun.getTime() - nowMs),
+      delay: Math.max(0, nextRunMs - nowMs),
       repeat: {
-        cron: meta.cronExpression,
+        cron: meta.cronExpression || undefined,
+        every,
         tz: meta.timezone || undefined,
-        limit: meta.limit ? Number.parseInt(meta.limit, 10) : undefined,
-        endDate: meta.endDate ? Number.parseInt(meta.endDate, 10) : undefined,
+        limit,
+        endDate,
         count: nextCount,
+        key: id,
       },
     })
     return true
@@ -502,13 +622,20 @@ export class CronScheduler {
     if (!meta) return null
 
     let data: any = {}
+    let persistedOpts: Partial<JobOptions> = {}
     try {
       data = meta.data ? JSON.parse(meta.data) : {}
     }
     catch {
       data = {}
     }
-    const job = await this.queue.add(data)
+    try {
+      persistedOpts = meta.jobOptions ? JSON.parse(meta.jobOptions) : {}
+    }
+    catch {
+      persistedOpts = {}
+    }
+    const job = await this.queue.add(data, persistedOpts)
     return job.id
   }
 
@@ -526,7 +653,7 @@ export class CronScheduler {
 
     const dayOfMonth = this.parseField(parts[2], 1, 31)
     const month = this.parseField(replaceNamedTokens(parts[3], MONTH_NAMES), 1, 12)
-    const rawDow = this.parseField(replaceNamedTokens(parts[4], DOW_NAMES), 0, 7)
+    const rawDow = this.parseField(replaceNamedTokens(parts[4], DOW_NAMES), 0, 7, true)
 
     // Normalize Sunday (7 -> 0)
     const dayOfWeek = rawDow === null
@@ -551,7 +678,7 @@ export class CronScheduler {
     }
   }
 
-  private parseField(field: string, min: number, max: number): number[] | null {
+  private parseField(field: string, min: number, max: number, allowDowWrap = false): number[] | null {
     if (field === '*') {
       return null
     }
@@ -596,7 +723,18 @@ export class CronScheduler {
         }
         rangeStart = Number.parseInt(dashParts[0], 10)
         rangeEnd = Number.parseInt(dashParts[1], 10)
-        if (rangeStart < min || rangeEnd > max || rangeStart > rangeEnd) {
+        if (rangeStart < min || rangeEnd > max) {
+          throw new Error(`Range out of bounds in cron expression: "${rawPart}"`)
+        }
+        if (rangeStart > rangeEnd) {
+          if (allowDowWrap) {
+            // Support wrap-around weekday ranges like MON-SUN (1-0), FRI-SUN (5-0), SAT-MON (6-1)
+            const endWrapped = rangeEnd === 0 ? 7 : rangeEnd + 7
+            for (let i = rangeStart; i <= endWrapped; i += step) {
+              values.add(i % 7)
+            }
+            continue
+          }
           throw new Error(`Range out of bounds in cron expression: "${rawPart}"`)
         }
       }
@@ -622,13 +760,27 @@ export class CronScheduler {
 
   /**
    * Compute the next UTC execution `Date` strictly after `now` (and >= `minUtcMs` if specified)
-   * in the target timezone, using POSIX DOM-OR-DOW semantics and DST gap verification.
+   * in the target timezone, using POSIX DOM-OR-DOW semantics and complete DST spring-forward
+   * and fall-back handling.
    */
   getNextExecutionTime(schedule: CronSchedule, now: Date, timezone?: string, minUtcMs?: number): Date | null {
     const floorMs = minUtcMs !== undefined ? Math.max(now.getTime(), minUtcMs) : now.getTime()
     const startUtc = new Date(now.getTime())
     startUtc.setUTCSeconds(0, 0)
-    const startWall = getWallClockInTimezone(startUtc.getTime() + 60000, timezone)
+    let startProbeMs = startUtc.getTime() + 60000
+
+    // On DST fall-back nights (offset decreases within the next 4 hours), rewind the wall-clock
+    // scan start by the DST shift so repeated local times (e.g. 01:30 EST after 01:30 EDT) are never skipped.
+    if (timezone) {
+      const offNow = tzOffsetMsAt(startProbeMs, timezone)
+      const offLater = tzOffsetMsAt(startProbeMs + 4 * 3600_000, timezone)
+      if (offLater < offNow) {
+        const shift = offNow - offLater
+        startProbeMs -= shift
+      }
+    }
+
+    const startWall = getWallClockInTimezone(startProbeMs, timezone)
 
     let year = startWall.year
     let month = startWall.month
@@ -726,8 +878,11 @@ export class CronScheduler {
         continue
       }
 
-      const resolved = wallClockToUtcMs({ year, month, day, hour, minute }, timezone)
-      if (!resolved.valid || resolved.utcMs < floorMs || (minUtcMs === undefined && resolved.utcMs <= now.getTime())) {
+      const candidates = wallClockToUtcCandidates({ year, month, day, hour, minute }, timezone)
+      const matchedUtc = candidates.find(utcMs =>
+        utcMs >= floorMs && (minUtcMs !== undefined || utcMs > now.getTime()),
+      )
+      if (matchedUtc === undefined) {
         minute += 1
         if (minute > 59) {
           minute = 0
@@ -740,7 +895,7 @@ export class CronScheduler {
         continue
       }
 
-      return new Date(resolved.utcMs)
+      return new Date(matchedUtc)
     }
 
     return null

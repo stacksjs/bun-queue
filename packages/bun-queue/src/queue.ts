@@ -192,6 +192,7 @@ export class Queue<T = any> {
 
   private handleBecomeLeader(): void {
     this.logger.info(`Instance ${this.instanceId} became the leader for queue ${this.name}`)
+    this.events.emitLeaderElected(this.instanceId, this.leaderElection?.getCurrentTerm() ?? 0)
     if (!this.cleanupService && !this.closed && this.cleanupConfig?.enabled !== false) {
       this.cleanupService = new CleanupService(this, this.cleanupConfig)
       this.cleanupService.start()
@@ -200,6 +201,7 @@ export class Queue<T = any> {
 
   private handleLeadershipLost(): void {
     this.logger.info(`Instance ${this.instanceId} lost leadership for queue ${this.name}`)
+    this.events.emitLeadershipLost(this.instanceId)
     if (this.horizontalScalingEnabled && this.cleanupService) {
       void this.cleanupService.stop()
       this.cleanupService = null

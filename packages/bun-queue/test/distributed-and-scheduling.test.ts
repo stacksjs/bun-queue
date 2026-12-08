@@ -98,6 +98,54 @@ describe('CronScheduler', () => {
     expect(await scheduler.unschedule(id2)).toBe(true)
     expect(await scheduler.unschedule('nonexistent-id')).toBe(false)
   })
+
+  it('handles DST fall-back repeated hours without skipping (UTC- and UTC+), wrap-around weekday names, every intervals, and idempotent resumeSchedule', async () => {
+    const q = makeQueue('cron-dst')
+    const scheduler = new CronScheduler(q)
+
+    // 1. America/New_York DST fall-back: 2025-11-02 01:30 occurs TWICE: 05:30Z (EDT) and 06:30Z (EST)
+    const sched = scheduler.parseCronExpression('30 1 * * *')
+    const first = scheduler.getNextExecutionTime(sched, new Date('2025-11-02T05:00:00Z'), 'America/New_York')
+    expect(first?.toISOString()).toBe('2025-11-02T05:30:00.000Z')
+    const second = scheduler.getNextExecutionTime(sched, new Date('2025-11-02T05:30:00Z'), 'America/New_York')
+    expect(second?.toISOString()).toBe('2025-11-02T06:30:00.000Z')
+
+    // 2. Europe/Berlin DST fall-back: 2025-10-26 02:30 occurs TWICE: 00:30Z (CEST) and 01:30Z (CET)
+    const berlinSched = scheduler.parseCronExpression('30 2 * * *')
+    const b1 = scheduler.getNextExecutionTime(berlinSched, new Date('2025-10-26T00:00:00Z'), 'Europe/Berlin')
+    expect(b1?.toISOString()).toBe('2025-10-26T00:30:00.000Z')
+    const b2 = scheduler.getNextExecutionTime(berlinSched, new Date('2025-10-26T00:30:00Z'), 'Europe/Berlin')
+    expect(b2?.toISOString()).toBe('2025-10-26T01:30:00.000Z')
+
+    // 3. Wrap-around weekday ranges: MON-SUN, FRI-SUN, SAT-MON
+    expect(scheduler.parseCronExpression('0 9 * * MON-SUN').dayOfWeek).toEqual([0, 1, 2, 3, 4, 5, 6])
+    expect(scheduler.parseCronExpression('0 9 * * FRI-SUN').dayOfWeek).toEqual([0, 5, 6])
+    expect(scheduler.parseCronExpression('0 9 * * SAT-MON').dayOfWeek).toEqual([0, 1, 6])
+
+    // 4. `every` interval schedule + persisted jobOptions across pause/resume + idempotent resumeSchedule
+    const everyId = await scheduler.schedule({
+      every: 60_000,
+      data: { kind: 'interval' },
+      attempts: 4,
+      priority: 7,
+      limit: 5,
+    })
+    // Resuming a non-paused schedule MUST be a no-op (returns false)
+    expect(await scheduler.resumeSchedule(everyId)).toBe(false)
+    expect(await scheduler.pauseSchedule(everyId)).toBe(true)
+    expect(await scheduler.resumeSchedule(everyId)).toBe(true)
+    const info = await scheduler.getSchedule(everyId)
+    expect(info?.every).toBe(60_000)
+    expect(info?.paused).toBe(false)
+    const resumedJob = await q.getJob(info!.lastJobId!)
+    expect(resumedJob?.opts.attempts).toBe(4)
+    expect(resumedJob?.opts.priority).toBe(7)
+
+    // 5. Ad-hoc `queue.add(data, { repeat: { cron } })` recurs without needing schedule()
+    const adhoc = await q.add({ kind: 'adhoc' }, { repeat: { cron: '* * * * *', limit: 2, count: 1 } })
+    const nextAdhocId = await scheduler.scheduleNextOccurrence(adhoc)
+    expect(nextAdhocId).toBe(`${adhoc.id}:run:2`)
+  })
 })
 
 describe('LeaderElection & WorkCoordinator', () => {
@@ -131,6 +179,47 @@ describe('LeaderElection & WorkCoordinator', () => {
     await leader1.stop()
     await leader10.stop()
     expect(await leader10.getCurrentLeader()).toBeNull()
+  })
+
+  it('exposes monotonic getFencingToken(), fences term CAS, and forwards leaderElected/leadershipLost via Queue', async () => {
+    const store = new MemoryStore()
+    const electedEvents: Array<{ id: string, term: number }> = []
+    const lostEvents: string[] = []
+    const q = makeQueue('hs-leader', store, {
+      horizontalScaling: {
+        enabled: true,
+        instanceId: 'node-alpha',
+        leaderElection: { heartbeatInterval: 100, leaderTimeout: 400 },
+      },
+    })
+    q.events.on('leaderElected', (id, term) => electedEvents.push({ id, term }))
+    q.events.on('leadershipLost', id => lostEvents.push(id))
+
+    q.process(1, async () => 'ok')
+    const deadline = Date.now() + 1500
+    while (electedEvents.length === 0 && Date.now() < deadline) {
+      await Bun.sleep(15)
+    }
+    expect(electedEvents.length).toBeGreaterThanOrEqual(1)
+    expect(electedEvents[0].id).toBe('node-alpha')
+    expect(electedEvents[0].term).toBeGreaterThanOrEqual(1)
+
+    await q.close()
+    expect(lostEvents).toContain('node-alpha')
+
+    // Standalone LeaderElection fencing token check
+    const client = new MemoryRedisClient(new MemoryStore()) as any
+    const le = new LeaderElection(client, {
+      keyPrefix: 'test:fence-leader',
+      instanceId: 'node-1',
+      heartbeatInterval: 100,
+      leaderTimeout: 500,
+    })
+    expect(le.getFencingToken()).toBe(0)
+    await le.start()
+    expect(le.getFencingToken()).toBe(1)
+    await le.stop()
+    expect(le.getFencingToken()).toBe(0)
   })
 
   it('assigns >= 1 workers from backlog and prunes expired instances from Redis Set', async () => {

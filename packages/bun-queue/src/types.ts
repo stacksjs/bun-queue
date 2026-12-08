@@ -147,6 +147,8 @@ export interface JobOptions {
     tz?: string
     startDate?: Date | number
     endDate?: Date | number
+    /** Internal schedule registry key linking repeatable runs to a registered CronScheduler schedule. */
+    key?: string
   }
   dependsOn?: string | string[]
   /**

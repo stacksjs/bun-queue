@@ -105,11 +105,24 @@ export class LeaderElection {
   }
 
   isCurrentLeader(): boolean {
-    return this.isLeader
+    if (!this.isLeader) return false
+    // Guard against local lease expiry during GC pauses or network partitions
+    if (this.lastSuccessfulHeartbeatAt > 0 && Date.now() - this.lastSuccessfulHeartbeatAt >= this.leaderTimeout) {
+      return false
+    }
+    return true
   }
 
   getCurrentTerm(): number {
     return this.currentTerm
+  }
+
+  /**
+   * Return the monotonic fencing token (term) while this instance actively holds
+   * a fresh leadership lease, or `0` when not leader.
+   */
+  getFencingToken(): number {
+    return this.isCurrentLeader() ? this.currentTerm : 0
   }
 
   async start(): Promise<void> {
@@ -210,7 +223,8 @@ export class LeaderElection {
       }
 
       const term = Number(await this.redisClient.send('INCR', [this.getTermKey()]))
-      const value = this.formatLeaderValue(term)
+      const beforeAcquire = Date.now()
+      const value = this.formatLeaderValue(term, beforeAcquire)
 
       const acquired = await this.redisClient.send('SET', [
         leaderKey,
@@ -222,6 +236,7 @@ export class LeaderElection {
 
       if (!this.running) {
         if (acquired === 'OK') {
+          this.currentTerm = term
           await this.releaseKeyAtomic()
         }
         return false
@@ -229,7 +244,7 @@ export class LeaderElection {
 
       if (acquired === 'OK') {
         this.currentTerm = term
-        this.becomeLeader()
+        this.becomeLeader(beforeAcquire)
         return true
       }
 
@@ -253,12 +268,12 @@ export class LeaderElection {
     }
   }
 
-  private becomeLeader(): void {
+  private becomeLeader(leaseStartMs: number = Date.now()): void {
     if (!this.running || this.isLeader) return
 
     this.isLeader = true
     this.currentLeaderId = this.instanceId
-    this.lastSuccessfulHeartbeatAt = Date.now()
+    this.lastSuccessfulHeartbeatAt = leaseStartMs
     this.logger.info(`Instance ${this.instanceId} became the leader (term ${this.currentTerm})`)
 
     this.startHeartbeat()
@@ -305,13 +320,15 @@ export class LeaderElection {
 
   private async sendHeartbeat(): Promise<void> {
     try {
+      const beforeSend = Date.now()
+      // Include currentTerm in CAS prefix so a stale term can never renew a newer term
       const renewed = await scriptLoader.execCommand(
         this.redisClient,
         'leaderHeartbeat',
         [this.getLeaderKey()],
         [
-          `${this.instanceId}|`,
-          this.formatLeaderValue(this.currentTerm),
+          `${this.instanceId}|${this.currentTerm}|`,
+          this.formatLeaderValue(this.currentTerm, beforeSend),
           this.leaderTimeout.toString(),
         ],
       )
@@ -322,7 +339,7 @@ export class LeaderElection {
         return
       }
 
-      this.lastSuccessfulHeartbeatAt = Date.now()
+      this.lastSuccessfulHeartbeatAt = beforeSend
     }
     catch (err) {
       this.logger.error(`Error sending leader heartbeat: ${toError(err).message}`)
@@ -340,6 +357,7 @@ export class LeaderElection {
       this.watchdogTimer = null
     }
 
+    const watchdogInterval = Math.max(50, Math.min(this.heartbeatInterval, Math.floor(this.leaderTimeout / 3)))
     this.watchdogTimer = setInterval(() => {
       if (!this.running || this.watchdogInFlight) return
       const run = this.checkLeadership().finally(() => {
@@ -348,7 +366,7 @@ export class LeaderElection {
         }
       })
       this.watchdogInFlight = run
-    }, this.heartbeatInterval)
+    }, watchdogInterval)
 
     if (typeof this.watchdogTimer.unref === 'function') {
       this.watchdogTimer.unref()
@@ -392,7 +410,7 @@ export class LeaderElection {
       this.redisClient,
       'leaderStepDown',
       [this.getLeaderKey()],
-      [`${this.instanceId}|`],
+      [`${this.instanceId}|${this.currentTerm}|`],
     )
   }
 
@@ -411,8 +429,8 @@ export class LeaderElection {
     }
   }
 
-  private formatLeaderValue(term: number): string {
-    return `${this.instanceId}|${term}|${Date.now()}`
+  private formatLeaderValue(term: number, timestampMs: number = Date.now()): string {
+    return `${this.instanceId}|${term}|${timestampMs}`
   }
 
   private getLeaderKey(): string {
