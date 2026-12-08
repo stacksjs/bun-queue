@@ -384,6 +384,9 @@ export class Queue<T = any> {
 
       // Register as dependent BEFORE checking completion to eliminate lost-wakeup races
       let hasPendingDependency = false
+      let failedDep: { id: string, reason: string } | null = null
+      const onDepFail = opts.onDependencyFail ?? 'wait'
+
       if (hasDeps && dependencies) {
         await this.redisClient.send('SADD', [this.getKey('dependency-wait'), jobId])
 
@@ -397,14 +400,27 @@ export class Queue<T = any> {
           if (!depJob) {
             this.logger.warn(`Dependency job ${depId} does not exist for job ${jobId}`)
           }
-          else if (!depJob.finishedOn || depJob.failedReason) {
+          else if (depJob.finishedOn && depJob.failedReason) {
+            if (onDepFail === 'ignore') {
+              // Treat failed dependency as resolved when policy is 'ignore'
+              continue
+            }
+            if (onDepFail === 'fail') {
+              failedDep = { id: depId, reason: depJob.failedReason }
+              hasPendingDependency = true
+              break
+            }
+            hasPendingDependency = true
+            break
+          }
+          else if (!depJob.finishedOn) {
             hasPendingDependency = true
             break
           }
         }
 
         if (!hasPendingDependency) {
-          // All dependencies already succeeded — unblock atomically
+          // All dependencies already resolved — unblock atomically
           const processAt = delayMs > 0 ? timestamp + delayMs : 0
           await scriptLoader.execCommand(
             this.redisClient,
@@ -428,11 +444,21 @@ export class Queue<T = any> {
       if (this.metrics) {
         this.metrics.trackJobAdded()
       }
-      if (enqueue && delayMs > 0 && !hasPendingDependency) {
-        this.events.emitJobDelayed(jobId, delayMs)
+
+      // Immediately cascade-fail if a dependency had already failed and onDependencyFail === 'fail'
+      if (failedDep) {
+        const removed = Number(await this.redisClient.send('SREM', [this.getKey('dependency-wait'), jobId]))
+        if (removed > 0) {
+          await job.moveToFailed(new Error(`Dependency ${failedDep.id} failed: ${failedDep.reason}`))
+        }
       }
-      if (shouldWake && enqueue && delayMs === 0 && !hasPendingDependency) {
-        this.wakeWorker()
+      else {
+        if (enqueue && delayMs > 0 && !hasPendingDependency) {
+          this.events.emitJobDelayed(jobId, delayMs)
+        }
+        if (shouldWake && enqueue && delayMs === 0 && !hasPendingDependency) {
+          this.wakeWorker()
+        }
       }
 
       return job

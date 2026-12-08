@@ -26,6 +26,8 @@ export class Worker<T = any> {
   processing: Map<string, Promise<any>>
   running: boolean
   timer: ReturnType<typeof setTimeout> | null
+  private microtaskQueued = false
+  private microtaskBurst = 0
   private readonly activeControllers = new Map<string, AbortController>()
   private inFlightPoll: Promise<void> | null = null
   private idleDelayMs = 10
@@ -85,6 +87,8 @@ export class Worker<T = any> {
   async stop(timeout = 10000): Promise<void> {
     this.running = false
     this.wakePending = false
+    this.microtaskQueued = false
+    this.microtaskBurst = 0
 
     if (this.timer) {
       clearTimeout(this.timer)
@@ -128,7 +132,21 @@ export class Worker<T = any> {
     if (!this.running) return
     if (this.timer) {
       clearTimeout(this.timer)
+      this.timer = null
     }
+    if (delayMs <= 0 && this.microtaskBurst < 64) {
+      if (this.microtaskQueued) return
+      this.microtaskQueued = true
+      this.microtaskBurst++
+      queueMicrotask(() => {
+        this.microtaskQueued = false
+        if (this.running) {
+          void this.runTick()
+        }
+      })
+      return
+    }
+    this.microtaskBurst = 0
     this.timer = setTimeout(() => {
       this.timer = null
       void this.runTick()

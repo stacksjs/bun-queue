@@ -1,155 +1,45 @@
-import { BatchProcessor, Queue, QueueGroup, QueueObservable } from '../packages/bun-queue/src'
+/* eslint-disable no-console */
+import process from 'node:process'
+import { BatchProcessor, MemoryStore, Queue, QueueGroup } from '../packages/bun-queue/src'
 
-async function main() {
-  // eslint-disable-next-line no-console
-  console.log('🚀 Advanced Features Example - Groups, Observables, and Batches')
+const driver = process.env.REDIS_URL ? 'redis' : 'memory'
 
-  // Create a few queues
-  const emailQueue = new Queue<{ to: string, subject: string, body: string }>('email', {
-    driver: 'redis',
-    redis: { url: 'redis://localhost:6379' },
+async function main(): Promise<void> {
+  console.log(`Running advanced features (batches + groups) example (driver=${driver})`)
+
+  const store = new MemoryStore()
+  const queue = new Queue<{ item: string }>('reports', {
+    driver,
+    memory: driver === 'memory' ? { store } : undefined,
+    redis: process.env.REDIS_URL ? { url: process.env.REDIS_URL } : undefined,
+    logLevel: 'silent',
+    stalledJobCheckInterval: 0,
+    metrics: { enabled: false },
   })
 
-  const notificationQueue = new Queue<{ userId: string, message: string }>('notification', {
-    driver: 'redis',
-    redis: { url: 'redis://localhost:6379' },
-  })
+  try {
+    // 1. Atomic BatchProcessor
+    const batchProcessor = new BatchProcessor(queue)
+    const batch = await batchProcessor.createBatch([
+      { item: 'invoice-1' },
+      { item: 'invoice-2' },
+      { item: 'invoice-3' },
+    ], { batchSize: 10 })
 
-  const imageProcessingQueue = new Queue<{ imageUrl: string, filters: string[] }>('image-processing', {
-    driver: 'redis',
-    redis: { url: 'redis://localhost:6379' },
-  })
-
-  // eslint-disable-next-line no-console
-  console.log('✅ Queues created')
-
-  // ========================
-  // Example 1: Batch Processing
-  // ========================
-  // eslint-disable-next-line no-console
-  console.log('\n📦 Example 1: Batch Processing')
-
-  // Create a batch processor for the email queue
-  const batchProcessor = new BatchProcessor(emailQueue)
-
-  // Create a batch of email jobs
-  const emailJobs = [
-    { to: 'user1@example.com', subject: 'Welcome!', body: 'Welcome to our platform!' },
-    { to: 'user2@example.com', subject: 'Welcome!', body: 'Welcome to our platform!' },
-    { to: 'user3@example.com', subject: 'Welcome!', body: 'Welcome to our platform!' },
-  ]
-
-  const batch = await batchProcessor.createBatch(emailJobs, {
-    attempts: 3,
-    backoff: {
-      type: 'exponential',
-      delay: 1000,
-    },
-  })
-
-  // eslint-disable-next-line no-console
-  console.log(`📨 Created batch ${batch.id} with ${batch.jobs.length} email jobs`)
-
-  // Process the batch
-  await batchProcessor.processBatch(batch.id, async (jobs) => {
-    // eslint-disable-next-line no-console
-    console.log(`🔄 Processing batch of ${jobs.length} emails together`)
-
-    // Update progress
-    await batchProcessor.setBatchProgress(batch.id, 50)
-
-    // Simulate batch processing (in a real scenario, you might use a bulk email API)
-    return jobs.map((job) => {
-      // eslint-disable-next-line no-console
-      console.log(`📧 Would send email to ${job.data.to} with subject "${job.data.subject}"`)
-      return { sent: true, to: job.data.to }
+    const processed = await batchProcessor.processBatch(batch.id, async (jobs) => {
+      return jobs.map(j => `processed:${j.data.item}`)
     })
-  })
+    console.log('Batch results:', processed)
 
-  // eslint-disable-next-line no-console
-  console.log('✅ Batch processing complete')
-
-  // ========================
-  // Example 2: Queue Groups
-  // ========================
-  // eslint-disable-next-line no-console
-  console.log('\n👥 Example 2: Queue Groups')
-
-  // Create a queue group
-  const queueGroup = new QueueGroup('app', emailQueue.redisClient)
-
-  // Add queues to the group
-  await queueGroup.addQueue(emailQueue, { name: 'notifications', maxConcurrency: 5 })
-  await queueGroup.addQueue(notificationQueue, { name: 'notifications', maxConcurrency: 5 })
-
-  // Add job to all queues in the group
-  const groupJobs = await queueGroup.addJobToGroup('notifications', {
-    to: 'all-users@example.com',
-    subject: 'System Maintenance',
-    body: 'Our system will be down for maintenance tonight.',
-  } as any)
-
-  // eslint-disable-next-line no-console
-  console.log(`📝 Added job to all queues in the 'notifications' group, created ${groupJobs.length} jobs`)
-
-  // Process jobs in the group (using imported Job type from src)
-  await queueGroup.processGroup<any>('notifications', async (job) => {
-    if (job.name === 'email') {
-      // eslint-disable-next-line no-console
-      console.log(`📧 Processing email job: ${job.data.subject} to ${job.data.to}`)
-      return { sent: true }
-    }
-    else if (job.name === 'notification') {
-      // eslint-disable-next-line no-console
-      console.log(`🔔 Processing notification job: ${job.data.message} to ${job.data.userId}`)
-      return { delivered: true }
-    }
-    return null
-  })
-
-  // ========================
-  // Example 3: Observables
-  // ========================
-  // eslint-disable-next-line no-console
-  console.log('\n👁️ Example 3: Observables')
-
-  // Create an observable for all queues
-  const observable = new QueueObservable('app', emailQueue.redisClient)
-
-  // Create an observable that monitors all queues
-  const queueObservable = await observable.createObservable(
-    [emailQueue, notificationQueue, imageProcessingQueue],
-    { interval: 2000, autoStart: true },
-  )
-
-  // eslint-disable-next-line no-console
-  console.log(`👀 Created observable ${queueObservable.id} monitoring ${queueObservable.queues.length} queues`)
-
-  // Wait a moment for the first stats to be collected
-  await new Promise(resolve => setTimeout(resolve, 3000))
-
-  // Get stats
-  const stats = await observable.getObservableStats(queueObservable.id)
-  // eslint-disable-next-line no-console
-  console.log('📊 Queue stats:', stats)
-
-  // Stop the observable
-  await observable.stopObservable(queueObservable.id)
-  // eslint-disable-next-line no-console
-  console.log(`⏹️ Stopped observable ${queueObservable.id}`)
-
-  // Close everything
-  // eslint-disable-next-line no-console
-  console.log('\n🧹 Cleaning up...')
-  await emailQueue.close()
-  await notificationQueue.close()
-  await imageProcessingQueue.close()
-  await queueGroup.closeAll()
-  await observable.closeAll()
-
-  // eslint-disable-next-line no-console
-  console.log('✅ Done!')
+    // 2. QueueGroup coordination
+    const group = new QueueGroup('queue', queue.redisClient)
+    await group.addQueue(queue, { name: 'billing', maxConcurrency: 2 })
+    console.log('Registered group "billing":', await group.getGroup('billing'))
+    await group.closeGroup('billing')
+  }
+  finally {
+    await queue.close()
+  }
 }
 
-// eslint-disable-next-line no-console
-main().catch(console.error)
+await main()
