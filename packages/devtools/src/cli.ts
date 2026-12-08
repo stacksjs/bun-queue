@@ -1,12 +1,12 @@
 #!/usr/bin/env bun
 import process from 'node:process'
-import { Queue, scanKeys } from '@stacksjs/bun-queue'
+import { Queue } from '@stacksjs/bun-queue'
 import { serveDashboard } from './index'
 
 export interface DashboardCliOptions {
   port: number
   host: string
-  broadcastPort: number
+  broadcastPort?: number | false
   redisUrl?: string
   redisHost: string
   redisPort: number
@@ -14,8 +14,13 @@ export interface DashboardCliOptions {
   redisDb: number
   prefix: string
   queues: string[]
+  authUser?: string
+  authPass?: string
+  cliPasswordWarning: boolean
   help: boolean
 }
+
+const KNOWN_QUEUE_SUFFIXES = new Set(['waiting', 'active', 'completed', 'failed', 'delayed', 'paused', 'prioritized'])
 
 function parsePort(raw: string, flag: string): number {
   const value = Number.parseInt(raw, 10)
@@ -55,11 +60,30 @@ export function buildRedisUrl(opts: Pick<DashboardCliOptions, 'redisUrl' | 'redi
   return `redis://${encodedPassword}${opts.redisHost}:${opts.redisPort}/${opts.redisDb}`
 }
 
+export function extractQueueNameFromKey(key: string, prefix: string): string | null {
+  const prefixPart = `${prefix}:`
+  if (!key.startsWith(prefixPart)) return null
+  const rest = key.slice(prefixPart.length)
+  const lastColon = rest.lastIndexOf(':')
+  if (lastColon === -1) return null
+  const suffix = rest.slice(lastColon + 1)
+  if (!KNOWN_QUEUE_SUFFIXES.has(suffix)) return null
+
+  let queueName = rest.slice(0, lastColon)
+  if (!queueName || queueName.includes(':job:') || queueName.includes(':batch:')) return null
+
+  // Unwrap Redis Cluster hash tags `{queueName}` when clusterHashTags is enabled
+  if (queueName.startsWith('{') && queueName.endsWith('}') && queueName.length > 2) {
+    queueName = queueName.slice(1, -1)
+  }
+  return queueName
+}
+
 export function parseArgs(argv: string[] = process.argv.slice(2)): DashboardCliOptions {
   const opts: DashboardCliOptions = {
     port: 4400,
     host: '127.0.0.1',
-    broadcastPort: 6001,
+    broadcastPort: undefined,
     redisUrl: process.env.REDIS_URL,
     redisHost: '127.0.0.1',
     redisPort: 6379,
@@ -67,6 +91,9 @@ export function parseArgs(argv: string[] = process.argv.slice(2)): DashboardCliO
     redisDb: 0,
     prefix: 'queue',
     queues: [],
+    authUser: process.env.DASHBOARD_AUTH_USER,
+    authPass: process.env.DASHBOARD_AUTH_PASS,
+    cliPasswordWarning: false,
     help: false,
   }
 
@@ -87,8 +114,11 @@ export function parseArgs(argv: string[] = process.argv.slice(2)): DashboardCliO
       i++
     }
     else if (arg === '--broadcast-port' && next) {
-      opts.broadcastPort = parsePort(next, arg)
+      opts.broadcastPort = next === 'false' ? false : parsePort(next, arg)
       i++
+    }
+    else if (arg === '--no-ws') {
+      opts.broadcastPort = false
     }
     else if (arg === '--redis' && next) {
       const parsed = parseRedisHostPort(next)
@@ -104,6 +134,7 @@ export function parseArgs(argv: string[] = process.argv.slice(2)): DashboardCliO
     }
     else if (arg === '--redis-password' && next) {
       opts.redisPassword = next
+      opts.cliPasswordWarning = true
       i++
     }
     else if (arg === '--redis-db' && next) {
@@ -122,32 +153,45 @@ export function parseArgs(argv: string[] = process.argv.slice(2)): DashboardCliO
       opts.queues = next.split(',').map(s => s.trim()).filter(Boolean)
       i++
     }
+    else if (arg === '--auth-user' && next) {
+      opts.authUser = next
+      i++
+    }
+    else if (arg === '--auth-pass' && next) {
+      opts.authPass = next
+      opts.cliPasswordWarning = true
+      i++
+    }
   }
 
   return opts
 }
 
+/**
+ * Stream-discover queue names via SCAN without buffering all job keys in memory.
+ */
 async function discoverQueues(redisUrl: string, prefix: string): Promise<string[]> {
   const { RedisClient } = await import('bun')
   const client = new RedisClient(redisUrl)
 
   try {
     const names = new Set<string>()
-    const knownSuffixes = new Set(['waiting', 'active', 'completed', 'failed', 'delayed', 'paused'])
-    const keys = await scanKeys(client, `${prefix}:*`, 500)
-    const prefixPart = `${prefix}:`
+    let cursor = '0'
+    let iterations = 0
+    const maxIterations = 2000
 
-    for (const key of keys) {
-      if (!key.startsWith(prefixPart)) continue
-      const rest = key.slice(prefixPart.length)
-      const lastColon = rest.lastIndexOf(':')
-      if (lastColon === -1) continue
-      const suffix = rest.slice(lastColon + 1)
-      const queueName = rest.slice(0, lastColon)
-      if (knownSuffixes.has(suffix) && queueName && !queueName.includes(':job:')) {
-        names.add(queueName)
+    do {
+      const result = (await client.send('SCAN', [cursor, 'MATCH', `${prefix}:*`, 'COUNT', '500'])) as [string, string[]]
+      if (!Array.isArray(result) || result.length < 2) break
+      cursor = String(result[0] ?? '0')
+      const batch = Array.isArray(result[1]) ? result[1] : []
+
+      for (const key of batch) {
+        const name = extractQueueNameFromKey(String(key), prefix)
+        if (name) names.add(name)
       }
-    }
+      iterations++
+    } while (cursor !== '0' && iterations < maxIterations)
 
     return Array.from(names).sort()
   }
@@ -170,14 +214,17 @@ Usage:
   bunx @stacksjs/bun-queue-dashboard [options]
 
 Options:
-  --port <number>           Dashboard port (default: 4400)
+  --port <number>           Dashboard HTTP + WebSocket port (default: 4400)
   --host <host>             Bind host (default: 127.0.0.1)
-  --broadcast-port <number> WebSocket port (default: 6001)
+  --broadcast-port <number> Optional separate WebSocket port (default: same port at /ws)
+  --no-ws                   Disable WebSocket broadcasting
   --redis <host:port|url>   Redis connection (default: 127.0.0.1:6379 or REDIS_URL)
-  --redis-password <pass>   Redis password (or set REDIS_PASSWORD env var)
+  --redis-password <pass>   Redis password (prefer REDIS_PASSWORD env var)
   --redis-db <number>       Redis database (default: 0)
   --prefix <string>         Queue key prefix (default: queue)
   --queues <names>          Comma-separated queue names (auto-discovers if omitted)
+  --auth-user <user>        Enable Basic Auth username (or DASHBOARD_AUTH_USER env var)
+  --auth-pass <pass>        Enable Basic Auth password (prefer DASHBOARD_AUTH_PASS env var)
   -h, --help                Show this help
 `)
 }
@@ -187,6 +234,11 @@ async function main(): Promise<void> {
   if (opts.help) {
     printHelp()
     process.exit(0)
+  }
+
+  if (opts.cliPasswordWarning) {
+    // eslint-disable-next-line no-console
+    console.warn('Warning: Passing passwords via CLI flags exposes them in process listings. Prefer REDIS_PASSWORD / DASHBOARD_AUTH_PASS environment variables.')
   }
 
   const redisUrl = buildRedisUrl(opts)
@@ -221,14 +273,63 @@ async function main(): Promise<void> {
     metrics: { enabled: true },
   }))
 
+  const authEnabled = Boolean(opts.authUser || opts.authPass)
   const handle = await serveDashboard({
     port: opts.port,
     host: opts.host,
     broadcastPort: opts.broadcastPort,
     queues,
+    auth: authEnabled
+      ? {
+          enabled: true,
+          username: opts.authUser || 'admin',
+          password: opts.authPass || '',
+        }
+      : undefined,
   })
 
-  const shutdown = async () => {
+  // Cross-process live update bridge: diff Redis counts every 2s so external workers
+  // trigger dashboard WS updates even when running in separate processes.
+  const prevCounts = new Map<string, Record<string, number>>()
+  let diffTimer: ReturnType<typeof setInterval> | null = null
+  if (handle.broadcast && queues.length > 0) {
+    const broadcast = handle.broadcast
+    diffTimer = setInterval(async () => {
+      try {
+        for (const q of queues) {
+          const counts = (await q.getJobCounts()) as unknown as Record<string, number>
+          const prev = prevCounts.get(q.name)
+          prevCounts.set(q.name, counts)
+          if (!prev) continue
+
+          if ((counts.completed || 0) > (prev.completed || 0)) {
+            broadcast.broadcast('dashboard', 'job.completed', { queue: q.name, count: counts.completed, timestamp: Date.now() })
+          }
+          if ((counts.failed || 0) > (prev.failed || 0)) {
+            broadcast.broadcast('dashboard', 'job.failed', { queue: q.name, count: counts.failed, timestamp: Date.now() })
+          }
+          if ((counts.waiting || 0) > (prev.waiting || 0)) {
+            broadcast.broadcast('dashboard', 'job.added', { queue: q.name, count: counts.waiting, timestamp: Date.now() })
+          }
+          if ((counts.active || 0) !== (prev.active || 0)) {
+            broadcast.broadcast('dashboard', 'job.active', { queue: q.name, count: counts.active, timestamp: Date.now() })
+          }
+        }
+      }
+      catch {
+        // ignore transient Redis polling error
+      }
+    }, 2000)
+    if (typeof (diffTimer as any).unref === 'function') {
+      ;(diffTimer as any).unref()
+    }
+  }
+
+  // eslint-disable-next-line no-console
+  console.log(`Dashboard listening at http://${handle.host}:${handle.port}${handle.wsUrl ? ` (WS: ${handle.wsUrl})` : ''}`)
+
+  const shutdown = async (): Promise<void> => {
+    if (diffTimer) clearInterval(diffTimer)
     await handle.close()
     await Promise.allSettled(queues.map(q => q.close()))
     process.exit(0)

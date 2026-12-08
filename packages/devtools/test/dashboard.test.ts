@@ -30,7 +30,7 @@ describe('bun-queue-dashboard', () => {
     it('should use default values when no config provided', () => {
       const config = resolveConfig({})
       expect(config.port).toBe(4400)
-      expect(config.host).toBe('localhost')
+      expect(config.host).toBe('127.0.0.1')
       expect(config.refreshInterval).toBe(5000)
     })
 

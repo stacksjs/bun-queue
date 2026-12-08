@@ -1,9 +1,13 @@
 // Re-export all types from the types folder for backwards compatibility
 export type {
-  DashboardConfig,
-  RedisConfig,
   AuthConfig,
+  CronScheduleData,
+  DashboardConfig,
+  DashboardRateLimitConfig,
   DashboardStats,
+  DlqJobData,
+  RedisConfig,
+  WorkerClusterInfo,
 } from './types/dashboard'
 
 export type {

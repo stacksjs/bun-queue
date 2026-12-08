@@ -1,15 +1,26 @@
+export interface DashboardRateLimitConfig {
+  windowMs?: number
+  maxAuthFailures?: number
+  maxMutations?: number
+}
+
 export interface DashboardConfig {
   port?: number
   host?: string
   redis?: RedisConfig
   auth?: AuthConfig
   refreshInterval?: number
-  /** Port for the WebSocket broadcast server (default: 6001); `false` runs none. */
+  /**
+   * Port for a standalone WebSocket server, or `false` to disable WebSockets.
+   * When omitted (`undefined`), WebSockets are served on the same HTTP port at `/ws`.
+   */
   broadcastPort?: number | false
   /** Pass an existing QueueManager instance to read real queue data */
   queueManager?: any
   /** Pass Queue instances directly (alternative to queueManager) */
   queues?: any[]
+  /** Optional sliding-window rate limiting for auth failures and mutating endpoints */
+  rateLimit?: DashboardRateLimitConfig
 }
 
 export interface RedisConfig {
@@ -35,4 +46,42 @@ export interface DashboardStats {
   throughputPerMinute: number
   avgLatency: number
   uptime: number
+}
+
+export interface DlqJobData {
+  id: string
+  queue: string
+  name: string
+  data: Record<string, any>
+  failedReason?: string
+  attemptsMade: number
+  movedAt: string
+  originalTimestamp?: string
+}
+
+export interface CronScheduleData {
+  id: string
+  queue: string
+  cronExpression: string
+  timezone?: string
+  paused?: boolean
+  nextRun?: string
+  lastRun?: string
+  runCount?: number
+  limit?: number
+}
+
+export interface WorkerClusterInfo {
+  queue: string
+  enabled: boolean
+  instanceId?: string
+  isLeader?: boolean
+  leaderId?: string | null
+  instanceCount?: number
+  instances?: Array<{
+    id: string
+    status?: string
+    jobsProcessed?: number
+    lastHeartbeat?: number
+  }>
 }
