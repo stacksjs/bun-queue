@@ -14,16 +14,32 @@ export class UniqueJobConflictError extends Error {
 }
 
 export class OverlappingJobError extends Error {
-  constructor(key: string, readonly releaseAfterSeconds: number) {
+  readonly releaseAfterSeconds?: number
+
+  constructor(key: string, releaseAfterSeconds?: number) {
     super(`Job is already running with overlapping key: ${key}`)
     this.name = 'OverlappingJobError'
+    this.releaseAfterSeconds = releaseAfterSeconds
   }
 }
 
 export class RateLimitExceededError extends Error {
-  constructor(key: string, maxAttempts: number, decaySeconds: number) {
+  readonly releaseAfterSeconds?: number
+
+  constructor(key: string, maxAttempts: number, decaySeconds: number, releaseAfterSeconds?: number) {
     super(`Rate limit exceeded for key "${key}" (${maxAttempts} per ${decaySeconds}s)`)
     this.name = 'RateLimitExceededError'
+    this.releaseAfterSeconds = releaseAfterSeconds
+  }
+}
+
+export class CircuitOpenError extends Error {
+  readonly releaseAfterSeconds?: number
+
+  constructor(key: string, releaseAfterSeconds?: number) {
+    super(`Circuit breaker is open for key "${key}"`)
+    this.name = 'CircuitOpenError'
+    this.releaseAfterSeconds = releaseAfterSeconds
   }
 }
 
@@ -90,6 +106,7 @@ export class RateLimitMiddleware implements JobMiddleware {
   private readonly key: string
   private readonly maxAttempts: number
   private readonly decaySeconds: number
+  private releaseSeconds?: number
 
   constructor(keyOrMax: string | number, maxOrDecay: number, decaySeconds: number = 60) {
     if (typeof keyOrMax === 'string') {
@@ -102,6 +119,16 @@ export class RateLimitMiddleware implements JobMiddleware {
       this.maxAttempts = keyOrMax
       this.decaySeconds = maxOrDecay
     }
+  }
+
+  releaseAfter(seconds: number): this {
+    this.releaseSeconds = Math.max(0, seconds)
+    return this
+  }
+
+  dontRelease(): this {
+    this.releaseSeconds = undefined
+    return this
   }
 
   async handle(job: JobContract, next: () => Promise<any>): Promise<any> {
@@ -122,7 +149,7 @@ export class RateLimitMiddleware implements JobMiddleware {
     ) as [number, number]
 
     if (Number(allowed) !== 1) {
-      throw new RateLimitExceededError(this.key, this.maxAttempts, ttl)
+      throw new RateLimitExceededError(this.key, this.maxAttempts, ttl, this.releaseSeconds)
     }
 
     return next()
@@ -159,9 +186,11 @@ export class UniqueJobMiddleware implements JobMiddleware {
       return next()
     }
 
+    const uniqueFor = (job as { uniqueFor?: number }).uniqueFor
+    const effectiveTtlSeconds = uniqueFor && uniqueFor > 0 ? uniqueFor : this.ttlSeconds
     const key = `${ctx.prefix}:mw:${this.keyPrefix}:${getJobClassName(job)}:${uniqueId}`
     const token = generateId()
-    const ttlMs = Math.max(1000, Math.floor(this.ttlSeconds * 1000))
+    const ttlMs = Math.max(1000, Math.floor(effectiveTtlSeconds * 1000))
 
     const acquired = await ctx.client.send('SET', [key, token, 'NX', 'PX', ttlMs.toString()])
     if (acquired !== 'OK') {
@@ -182,35 +211,9 @@ export class UniqueJobMiddleware implements JobMiddleware {
 /**
  * Atomic Redis-backed throttle middleware (limits job runs to `max` per `everySeconds`).
  */
-export class ThrottleMiddleware implements JobMiddleware {
-  constructor(
-    private max: number,
-    private everySeconds: number = 60,
-    private keyPrefix: string = 'throttle',
-  ) {}
-
-  async handle(job: JobContract, next: () => Promise<any>): Promise<any> {
-    const ctx = getJobRedisContext(job)
-    if (!ctx) {
-      mwLogger.warn(`ThrottleMiddleware: no Redis client attached to job ${getJobClassName(job)}; bypassing`)
-      return next()
-    }
-
-    const ttl = Math.max(1, Math.floor(this.everySeconds))
-    const key = `${ctx.prefix}:mw:${this.keyPrefix}:${getJobClassName(job)}`
-
-    const [allowed] = await scriptLoader.execCommand(
-      ctx.client,
-      'middlewareRateLimit',
-      [key],
-      [Math.max(1, Math.floor(this.max)).toString(), ttl.toString()],
-    ) as [number, number]
-
-    if (Number(allowed) !== 1) {
-      throw new RateLimitExceededError(key, this.max, ttl)
-    }
-
-    return next()
+export class ThrottleMiddleware extends RateLimitMiddleware {
+  constructor(max: number, everySeconds: number = 60, keyPrefix: string = 'throttle') {
+    super(keyPrefix, max, everySeconds)
   }
 }
 
@@ -221,23 +224,28 @@ export class ThrottleMiddleware implements JobMiddleware {
  */
 export class WithoutOverlappingMiddleware implements JobMiddleware {
   private keyName?: string
-  private releaseAfterSeconds = 0
+  private releaseAfterSeconds?: number
   private expireAfterSeconds = 3600
 
-  constructor(keyOrReleaseAfter?: string | number, expireAfterSeconds?: number) {
-    if (typeof keyOrReleaseAfter === 'string') {
-      this.keyName = keyOrReleaseAfter
+  constructor(keyOrExpireAfter?: string | number, expireAfterSeconds?: number) {
+    if (typeof keyOrExpireAfter === 'string') {
+      this.keyName = keyOrExpireAfter
       if (expireAfterSeconds !== undefined) {
         this.expireAfterSeconds = expireAfterSeconds
       }
     }
-    else if (typeof keyOrReleaseAfter === 'number') {
-      this.expireAfterSeconds = keyOrReleaseAfter
+    else if (typeof keyOrExpireAfter === 'number') {
+      this.expireAfterSeconds = keyOrExpireAfter
     }
   }
 
   releaseAfter(seconds: number): this {
     this.releaseAfterSeconds = Math.max(0, seconds)
+    return this
+  }
+
+  dontRelease(): this {
+    this.releaseAfterSeconds = undefined
     return this
   }
 
@@ -275,15 +283,21 @@ export class WithoutOverlappingMiddleware implements JobMiddleware {
 }
 
 /**
- * Skip job execution if the job belongs to a cancelled batch.
+ * Skip job execution if the job belongs to a cancelled batch (works for both `Bus.batch` and `BatchProcessor`).
  */
 export class SkipIfBatchCancelledMiddleware implements JobMiddleware {
   async handle(job: JobContract, next: () => Promise<any>): Promise<any> {
     const ctx = getJobRedisContext(job)
-    const batchId = (job.job?.data as any)?.batchId
+    const batchId = (job as { batchId?: string }).batchId
+      || (job.job?.data as any)?.batchId
+      || (job.job?.data as any)?.payload?.batchId
+
     if (ctx && batchId && job.job?.queue) {
-      const status = await ctx.client.send('HGET', [`${job.job.queue.keyPrefix}:batch:${batchId}`, 'status'])
-      if (status === 'cancelled') {
+      const [busStatus, chunkStatus] = await Promise.all([
+        ctx.client.send('HGET', [`${job.job.queue.keyPrefix}:bus-batch:${batchId}`, 'status']),
+        ctx.client.send('HGET', [`${job.job.queue.keyPrefix}:batch:${batchId}`, 'status']),
+      ])
+      if (busStatus === 'cancelled' || chunkStatus === 'cancelled') {
         mwLogger.debug(`Skipping job in cancelled batch ${batchId}`)
         return undefined
       }
@@ -296,10 +310,17 @@ export class SkipIfBatchCancelledMiddleware implements JobMiddleware {
  * Throttle repeated exceptions for a job class within a sliding decay window.
  */
 export class ThrottlesExceptionsMiddleware implements JobMiddleware {
+  private releaseSeconds?: number
+
   constructor(
     private maxAttempts: number = 10,
     private decaySeconds: number = 60,
   ) {}
+
+  backoff(seconds: number): this {
+    this.releaseSeconds = Math.max(0, seconds)
+    return this
+  }
 
   async handle(job: JobContract, next: () => Promise<any>): Promise<any> {
     const ctx = getJobRedisContext(job)
@@ -311,7 +332,7 @@ export class ThrottlesExceptionsMiddleware implements JobMiddleware {
     const key = `${ctx.prefix}:mw:exceptions:${getJobClassName(job)}`
     const current = Number(await ctx.client.get(key) ?? 0)
     if (current >= this.maxAttempts) {
-      throw new RateLimitExceededError(key, this.maxAttempts, ttl)
+      throw new RateLimitExceededError(key, this.maxAttempts, ttl, this.releaseSeconds)
     }
 
     try {
@@ -324,6 +345,89 @@ export class ThrottlesExceptionsMiddleware implements JobMiddleware {
         [key],
         [String(this.maxAttempts + 1), ttl.toString()],
       ).catch(() => {})
+      throw err
+    }
+  }
+}
+
+/**
+ * Redis-backed circuit breaker middleware: opens after `failureThreshold` failures
+ * within `windowSeconds`, cooling down for `cooldownSeconds` before probing again.
+ */
+export class CircuitBreakerMiddleware implements JobMiddleware {
+  private releaseSeconds?: number
+
+  constructor(
+    private readonly keyName: string,
+    private readonly failureThreshold = 5,
+    private readonly cooldownSeconds = 30,
+    private readonly windowSeconds = 60,
+  ) {}
+
+  releaseAfter(seconds: number): this {
+    this.releaseSeconds = Math.max(0, seconds)
+    return this
+  }
+
+  async handle(job: JobContract, next: () => Promise<any>): Promise<any> {
+    const ctx = getJobRedisContext(job)
+    if (!ctx) return next()
+
+    const baseKey = `${ctx.prefix}:mw:cb:${this.keyName}`
+    const openKey = `${baseKey}:open`
+    const failKey = `${baseKey}:failures`
+
+    if (await ctx.client.exists(openKey)) {
+      throw new CircuitOpenError(this.keyName, this.releaseSeconds ?? this.cooldownSeconds)
+    }
+
+    try {
+      const result = await next()
+      await ctx.client.del(failKey).catch(() => {})
+      return result
+    }
+    catch (err) {
+      const [, failures] = await scriptLoader.execCommand(
+        ctx.client,
+        'middlewareRateLimit',
+        [failKey],
+        [String(this.failureThreshold + 1), String(Math.max(1, Math.floor(this.windowSeconds)))],
+      ) as [number, number]
+
+      if (Number(failures) >= this.failureThreshold) {
+        const cooldownMs = Math.max(1000, Math.floor(this.cooldownSeconds * 1000))
+        await ctx.client.send('SET', [openKey, '1', 'PX', cooldownMs.toString()]).catch(() => {})
+      }
+      throw err
+    }
+  }
+}
+
+/**
+ * Structured logging middleware recording job start, completion duration, and errors.
+ */
+export class LoggingMiddleware implements JobMiddleware {
+  constructor(private readonly onLog?: (entry: { job: string, jobId?: string, status: 'start' | 'completed' | 'failed', durationMs?: number, error?: string }) => void) {}
+
+  async handle(job: JobContract, next: () => Promise<any>): Promise<any> {
+    const name = getJobClassName(job)
+    const jobId = job.job?.id
+    const start = Date.now()
+    this.onLog?.({ job: name, jobId, status: 'start' })
+    mwLogger.debug(`Starting job ${name}${jobId ? ` (${jobId})` : ''}`)
+
+    try {
+      const result = await next()
+      const durationMs = Date.now() - start
+      this.onLog?.({ job: name, jobId, status: 'completed', durationMs })
+      mwLogger.debug(`Completed job ${name}${jobId ? ` (${jobId})` : ''} in ${durationMs}ms`)
+      return result
+    }
+    catch (err) {
+      const durationMs = Date.now() - start
+      const message = toError(err).message
+      this.onLog?.({ job: name, jobId, status: 'failed', durationMs, error: message })
+      mwLogger.warn(`Failed job ${name}${jobId ? ` (${jobId})` : ''} after ${durationMs}ms: ${message}`)
       throw err
     }
   }
@@ -361,14 +465,14 @@ export class FailureMiddleware implements JobMiddleware {
   }
 }
 
-// Aliases unifying the legacy `src/jobs/middleware.ts` names onto the real implementations
 export const RateLimited: typeof RateLimitMiddleware = RateLimitMiddleware
 export const WithoutOverlapping: typeof WithoutOverlappingMiddleware = WithoutOverlappingMiddleware
 export const SkipIfBatchCancelled: typeof SkipIfBatchCancelledMiddleware = SkipIfBatchCancelledMiddleware
 export const ThrottlesExceptions: typeof ThrottlesExceptionsMiddleware = ThrottlesExceptionsMiddleware
+export const CircuitBreaker: typeof CircuitBreakerMiddleware = CircuitBreakerMiddleware
 
 /**
- * Canonical middleware factory (replaces both legacy `middleware` and `Middleware` factories).
+ * Canonical middleware factory.
  */
 export const middleware: {
   rateLimit: (keyOrMax: string | number, maxOrDecay: number, decaySeconds?: number) => RateLimitMiddleware
@@ -378,6 +482,8 @@ export const middleware: {
   withoutOverlapping: (keyOrExpire?: string | number, expireAfterSeconds?: number) => WithoutOverlappingMiddleware
   skipIfBatchCancelled: () => SkipIfBatchCancelledMiddleware
   throttlesExceptions: (maxAttempts?: number, decaySeconds?: number) => ThrottlesExceptionsMiddleware
+  circuitBreaker: (keyName: string, failureThreshold?: number, cooldownSeconds?: number, windowSeconds?: number) => CircuitBreakerMiddleware
+  logging: (onLog?: (entry: { job: string, jobId?: string, status: 'start' | 'completed' | 'failed', durationMs?: number, error?: string }) => void) => LoggingMiddleware
   skipIf: (condition: (job: JobContract) => boolean | Promise<boolean>) => SkipIfMiddleware
   onFailure: (onFailure: (job: JobContract, error: Error) => void | Promise<void>) => FailureMiddleware
 } = {
@@ -395,6 +501,10 @@ export const middleware: {
     new SkipIfBatchCancelledMiddleware(),
   throttlesExceptions: (maxAttempts = 10, decaySeconds = 60) =>
     new ThrottlesExceptionsMiddleware(maxAttempts, decaySeconds),
+  circuitBreaker: (keyName: string, failureThreshold = 5, cooldownSeconds = 30, windowSeconds = 60) =>
+    new CircuitBreakerMiddleware(keyName, failureThreshold, cooldownSeconds, windowSeconds),
+  logging: onLog =>
+    new LoggingMiddleware(onLog),
   skipIf: (condition: (job: JobContract) => boolean | Promise<boolean>) =>
     new SkipIfMiddleware(condition),
   onFailure: (onFailure: (job: JobContract, error: Error) => void | Promise<void>) =>

@@ -1,7 +1,7 @@
 import type { Job } from './job'
 import type { JobContract } from './job-base'
 import type { LogLevel } from './types'
-import { getRegisteredHandler, getRegisteredJob } from './job-registry'
+import { getRegisteredHandler, getRegisteredJob, unregisterHandler } from './job-registry'
 import { createLogger } from './logger'
 import { JobMiddlewareStack } from './middleware'
 import { toError } from './utils'
@@ -61,7 +61,6 @@ export class JobProcessor {
    * Rehydrate a `JobBase` class instance from the registry and copy serialized payload properties.
    */
   private rehydrateJobInstance(jobData: any): JobContract {
-    // Support in-memory pre-instantiated object if it already has a live handle() method
     if (jobData.job && typeof jobData.job.handle === 'function') {
       return jobData.job as JobContract
     }
@@ -73,23 +72,33 @@ export class JobProcessor {
       )
     }
 
-    // Create instance without invoking constructor side-effects/required args, preserving prototype & default fields
     const instance = Object.create(JobClass.prototype) as JobContract
     const sourcePayload = jobData.payload ?? jobData.job ?? {}
     if (sourcePayload && typeof sourcePayload === 'object') {
       Object.assign(instance, sourcePayload)
     }
 
-    // If middleware wasn't serialized (it contains class instances), pick up default middleware from a fresh instance if constructible
+    // Prefer static `JobClass.middleware()` if provided, avoiding 0-arg constructor side-effects
     if (!instance.middleware) {
-      try {
-        const defaults = new JobClass()
-        if (defaults.middleware?.length) {
-          instance.middleware = defaults.middleware
+      const staticMw = (JobClass as unknown as { middleware?: () => any[] }).middleware
+      if (typeof staticMw === 'function') {
+        try {
+          instance.middleware = staticMw()
+        }
+        catch {
+          instance.middleware = []
         }
       }
-      catch {
-        instance.middleware = []
+      else {
+        try {
+          const defaults = new JobClass()
+          if (defaults.middleware?.length) {
+            instance.middleware = defaults.middleware
+          }
+        }
+        catch {
+          instance.middleware = []
+        }
       }
     }
 
@@ -127,7 +136,13 @@ export class JobProcessor {
     catch (rawError) {
       const error = toError(rawError)
       this.logger.error(`Job class ${jobData.class} failed: ${error.message}`)
-      if (typeof jobInstance.failed === 'function') {
+
+      // Only invoke `failed()` hook on the final exhausted attempt (not on retryable attempts)
+      const maxAttempts = queueJob.opts.attempts ?? jobInstance.tries ?? 1
+      const isFinalAttempt = (queueJob.attemptsMade + 1) >= maxAttempts
+      const isReleaseError = typeof (error as any)?.releaseAfterSeconds === 'number'
+
+      if (isFinalAttempt && !isReleaseError && typeof jobInstance.failed === 'function') {
         try {
           await jobInstance.failed(error)
         }
@@ -145,16 +160,31 @@ export class JobProcessor {
       throw new Error(`Named handler "${jobData.handlerName}" is not registered`)
     }
     const args: any[] = Array.isArray(jobData.args) ? jobData.args : []
+    const isEphemeral = Boolean(jobData.ephemeral)
     this.logger.debug(`Processing named handler "${jobData.handlerName}" (job ${queueJob.id})`)
-    return await handler(...args)
+
+    try {
+      const result = await handler(...args)
+      if (isEphemeral) {
+        unregisterHandler(jobData.handlerName)
+      }
+      return result
+    }
+    catch (err) {
+      const maxAttempts = queueJob.opts.attempts ?? 1
+      if (isEphemeral && (queueJob.attemptsMade + 1) >= maxAttempts) {
+        unregisterHandler(jobData.handlerName)
+      }
+      throw err
+    }
   }
 
   /**
-   * Process a job with a properly cleaned-up timeout (never leaks timers).
+   * Process a job with an optional properly cleaned-up timeout (no hidden 30s default cutoff).
    */
   async processWithTimeout(job: Job<any>, timeout?: number): Promise<any> {
-    const actualTimeout = timeout ?? job.opts.timeout ?? 30000
-    if (!Number.isFinite(actualTimeout) || actualTimeout <= 0) {
+    const actualTimeout = timeout ?? job.opts.timeout
+    if (actualTimeout === undefined || !Number.isFinite(actualTimeout) || actualTimeout <= 0) {
       return this.process(job)
     }
 

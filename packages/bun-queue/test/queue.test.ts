@@ -89,14 +89,19 @@ describe('JobBase', () => {
     expect(result2).toBeNull()
   })
 
-  test('should configure delay with dispatchAfter', async () => {
+  test('should configure delay with dispatchAfter without mutating original job', async () => {
     const job = new TestJob()
+    let dispatchedDelay: number | undefined
 
     // Mock the dispatch method to avoid queue initialization
-    job.dispatch = async () => ({ id: 'test-job', data: {} }) as any
+    job.dispatch = async function (this: TestJob) {
+      dispatchedDelay = this.delay
+      return { id: 'test-job', data: {} } as any
+    }
 
     await job.dispatchAfter(1000, 'test')
-    expect(job.delay).toBe(1000)
+    expect(dispatchedDelay).toBe(1000)
+    expect(job.delay).toBeUndefined()
   })
 
   test('should support unique jobs', () => {
@@ -105,16 +110,13 @@ describe('JobBase', () => {
   })
 })
 
-// Queue Integration tests removed temporarily due to Redis dependency issues
-// These tests can be re-enabled when a proper mock is implemented
-
 describe('Queue Manager', () => {
   test('should create queue manager with config', () => {
     const config = {
       default: 'memory',
       connections: {
         memory: {
-          driver: 'memory' as any,
+          driver: 'memory' as const,
           maxConcurrency: 5,
         },
       },
@@ -122,7 +124,4 @@ describe('Queue Manager', () => {
     const manager = new QueueManager(config)
     expect(manager).toBeDefined()
   })
-
-  // Other Queue Manager tests temporarily disabled due to Redis initialization issues
-  // These can be re-enabled when proper mocking is implemented
 })

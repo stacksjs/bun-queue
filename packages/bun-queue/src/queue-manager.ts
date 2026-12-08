@@ -1,4 +1,5 @@
 import type { QueueConnectionConfig, QueueManagerConfig } from './types'
+import { Database } from 'bun:sqlite'
 import { config as globalConfig } from './config'
 import { MemoryStore } from './drivers/memory-client'
 import { createLogger } from './logger'
@@ -74,6 +75,10 @@ export class QueueManager {
     }
   }
 
+  getConfig(): QueueManagerConfig {
+    return this.config
+  }
+
   /**
    * Get or create a named queue connection.
    */
@@ -96,10 +101,30 @@ export class QueueManager {
 
   private createConnection(name: string, rawConfig: QueueConnectionConfig): QueueConnection {
     const queues = new Map<string, Queue<any>>()
-    // Share one MemoryStore per memory connection so queues on the same connection see shared state
-    const connectionConfig: QueueConnectionConfig = rawConfig.driver === 'memory' && !rawConfig.memory?.store
-      ? { ...rawConfig, memory: { store: new MemoryStore() } }
-      : { ...rawConfig }
+    let sharedDb: Database | null = null
+
+    let connectionConfig: QueueConnectionConfig = { ...rawConfig }
+    if (rawConfig.driver === 'memory' && !rawConfig.memory?.store) {
+      connectionConfig = { ...rawConfig, memory: { store: new MemoryStore() } }
+    }
+    else if (rawConfig.driver === 'database' && !rawConfig.database?.db) {
+      const dbPath = rawConfig.database?.path || ':memory:'
+      sharedDb = new Database(dbPath)
+      if (dbPath !== ':memory:') {
+        sharedDb.run('PRAGMA journal_mode = WAL;')
+        sharedDb.run('PRAGMA synchronous = NORMAL;')
+      }
+      sharedDb.run('PRAGMA busy_timeout = 5000;')
+      connectionConfig = {
+        ...rawConfig,
+        database: {
+          ...rawConfig.database,
+          path: dbPath,
+          table: rawConfig.database?.table || rawConfig.table,
+          db: sharedDb,
+        },
+      }
+    }
 
     return {
       name,
@@ -116,6 +141,15 @@ export class QueueManager {
         const list = Array.from(queues.values())
         queues.clear()
         await Promise.allSettled(list.map(q => q.close()))
+        if (sharedDb) {
+          try {
+            sharedDb.close()
+          }
+          catch {
+            // Ignore already-closed SQLite handle
+          }
+          sharedDb = null
+        }
       },
     }
   }
@@ -200,8 +234,10 @@ export function getQueueManager(config?: QueueManagerConfig): QueueManager {
     globalQueueManager = new QueueManager(config)
   }
   else if (config) {
-    // Re-create if caller explicitly passes a fresh configuration
+    // Gracefully close previous global manager before replacing to avoid leaking connections/timers
+    const prev = globalQueueManager
     globalQueueManager = new QueueManager(config)
+    void prev.close().catch(() => {})
   }
   return globalQueueManager
 }

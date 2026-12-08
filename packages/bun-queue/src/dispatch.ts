@@ -2,6 +2,7 @@ import type { Job } from './job'
 import type { JobContract } from './job-base'
 import type { BackoffOptions } from './types'
 import { registerHandler } from './job-registry'
+import { serializeJobContract } from './queue'
 import { getQueueManager } from './queue-manager'
 import { generateId } from './utils'
 
@@ -9,6 +10,7 @@ export interface QueuedClosure {
   type: 'handler'
   handlerName: string
   args: any[]
+  ephemeral?: boolean
 }
 
 export interface DispatchChain {
@@ -212,19 +214,8 @@ export async function dispatchChain(jobs: JobContract[]): Promise<Job<any>[]> {
     const conn = job.connection || manager.getDefaultConnection()
     const queue = manager.connection(conn).queue(job.queue || 'default')
 
-    const payload: Record<string, any> = {}
-    for (const [k, v] of Object.entries(job)) {
-      if (k === 'job' || k === 'middleware' || typeof v === 'function') continue
-      payload[k] = v
-    }
-
     const queued = await queue.add(
-      {
-        class: job.constructor.name,
-        method: 'handle',
-        args: [],
-        payload,
-      },
+      serializeJobContract(job, []),
       {
         delay: job.delay,
         attempts: job.tries,
@@ -277,7 +268,21 @@ export async function dispatchFunction(
 ): Promise<Job<QueuedClosure>> {
   const handlerName = `fn:${fn.name || 'anonymous'}:${generateId()}`
   registerHandler(handlerName, fn)
-  return dispatchHandler(handlerName, args, options)
+  const manager = getQueueManager()
+  const queue = manager.connection(options.connection).queue<QueuedClosure>(options.queue || 'default')
+  return queue.add(
+    {
+      type: 'handler',
+      handlerName,
+      args,
+      ephemeral: true,
+    },
+    {
+      delay: options.delay,
+      attempts: options.attempts,
+      timeout: options.timeout,
+    },
+  )
 }
 
 // Re-export the unified Batch builder from `./jobs/bus` so there is only ONE batch API

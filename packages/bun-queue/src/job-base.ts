@@ -33,14 +33,14 @@ export interface ShouldQueue {
   uniqueId?: () => string
 }
 
-export interface JobContract extends ShouldQueue {
-  handle: (...args: any[]) => Promise<any> | any
+export interface JobContract<TArgs extends any[] = any[], TResult = any> extends ShouldQueue {
+  handle: (...args: TArgs) => Promise<TResult> | TResult
   failed?: (error: Error) => Promise<void> | void
-  dispatch?: (...args: any[]) => Promise<Job<any>>
-  dispatchSync?: (...args: any[]) => Promise<any>
-  dispatchIf?: (condition: boolean, ...args: any[]) => Promise<Job<any> | null>
-  dispatchUnless?: (condition: boolean, ...args: any[]) => Promise<Job<any> | null>
-  dispatchAfter?: (delay: number, ...args: any[]) => Promise<Job<any>>
+  dispatch?: (...args: TArgs) => Promise<Job<any>>
+  dispatchSync?: (...args: TArgs) => Promise<TResult>
+  dispatchIf?: (condition: boolean, ...args: TArgs) => Promise<Job<any> | null>
+  dispatchUnless?: (condition: boolean, ...args: TArgs) => Promise<Job<any> | null>
+  dispatchAfter?: (delay: number, ...args: TArgs) => Promise<Job<any>>
   onQueue?: (queue: string) => this
   onConnection?: (connection: string) => this
   withDelay?: (delay: number) => this
@@ -60,12 +60,16 @@ export interface InteractsWithQueue {
   release: (delay?: number) => Promise<void>
 }
 
-export interface Dispatchable {
-  dispatch: (...args: any[]) => Promise<Job<any>>
-  dispatchSync: (...args: any[]) => Promise<any>
-  dispatchIf: (condition: boolean, ...args: any[]) => Promise<Job<any> | null>
-  dispatchUnless: (condition: boolean, ...args: any[]) => Promise<Job<any> | null>
-  dispatchAfter: (delay: number, ...args: any[]) => Promise<Job<any>>
+export interface Dispatchable<TArgs extends any[] = any[], TResult = any> {
+  dispatch: (...args: TArgs) => Promise<Job<any>>
+  dispatchSync: (...args: TArgs) => Promise<TResult>
+  dispatchIf: (condition: boolean, ...args: TArgs) => Promise<Job<any> | null>
+  dispatchUnless: (condition: boolean, ...args: TArgs) => Promise<Job<any> | null>
+  dispatchAfter: (delay: number, ...args: TArgs) => Promise<Job<any>>
+}
+
+function cloneJobPreservingPrototype<T extends object>(instance: T): T {
+  return Object.assign(Object.create(Object.getPrototypeOf(instance)), instance)
 }
 
 /**
@@ -73,7 +77,8 @@ export interface Dispatchable {
  * Automatically registers subclasses in `JobRegistry` so workers can rehydrate
  * instances cleanly after a Redis round-trip.
  */
-export abstract class JobBase implements JobContract, InteractsWithQueue, Dispatchable {
+export abstract class JobBase<TArgs extends any[] = any[], TResult = any>
+implements JobContract<TArgs, TResult>, InteractsWithQueue, Dispatchable<TArgs, TResult> {
   queue?: string
   connection?: string
   delay?: number
@@ -94,7 +99,7 @@ export abstract class JobBase implements JobContract, InteractsWithQueue, Dispat
     }
   }
 
-  abstract handle(...args: any[]): Promise<any> | any
+  abstract handle(...args: TArgs): Promise<TResult> | TResult
 
   uniqueId?(): string
 
@@ -103,7 +108,7 @@ export abstract class JobBase implements JobContract, InteractsWithQueue, Dispat
   /**
    * Dispatch this job onto the configured queue, serializing only plain payload fields.
    */
-  async dispatch(...args: any[]): Promise<Job<any>> {
+  async dispatch(...args: TArgs): Promise<Job<any>> {
     const manager = getQueueManager()
     const connection = this.connection || manager.getDefaultConnection()
     const queueName = this.queue || 'default'
@@ -115,8 +120,8 @@ export abstract class JobBase implements JobContract, InteractsWithQueue, Dispat
   /**
    * Execute this job synchronously right now (running its middleware stack and timeout).
    */
-  async dispatchSync(...args: any[]): Promise<any> {
-    const execute = async (): Promise<any> => {
+  async dispatchSync(...args: TArgs): Promise<TResult> {
+    const execute = async (): Promise<TResult> => {
       if (this.middleware && this.middleware.length > 0) {
         const stack = new JobMiddlewareStack(this, this.middleware)
         return stack.execute(async () => this.handle(...args))
@@ -141,23 +146,27 @@ export abstract class JobBase implements JobContract, InteractsWithQueue, Dispat
     return execute()
   }
 
-  async dispatchIf(condition: boolean, ...args: any[]): Promise<Job<any> | null> {
+  async dispatchIf(condition: boolean, ...args: TArgs): Promise<Job<any> | null> {
     if (condition) {
       return this.dispatch(...args)
     }
     return null
   }
 
-  async dispatchUnless(condition: boolean, ...args: any[]): Promise<Job<any> | null> {
+  async dispatchUnless(condition: boolean, ...args: TArgs): Promise<Job<any> | null> {
     if (!condition) {
       return this.dispatch(...args)
     }
     return null
   }
 
-  async dispatchAfter(delay: number, ...args: any[]): Promise<Job<any>> {
-    this.delay = delay
-    return this.dispatch(...args)
+  /**
+   * Dispatch this job with a delay without mutating `this.delay`.
+   */
+  async dispatchAfter(delay: number, ...args: TArgs): Promise<Job<any>> {
+    const cloned = cloneJobPreservingPrototype(this)
+    cloned.delay = delay
+    return cloned.dispatch(...args)
   }
 
   onQueue(queue: string): this {

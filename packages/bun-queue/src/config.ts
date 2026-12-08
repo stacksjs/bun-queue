@@ -33,10 +33,35 @@ export const config: QueueConfig = {
 }
 
 let _configPromise: Promise<QueueConfig> | null = null
+let _explicitOverrides: Partial<QueueConfig> = {}
+
+function applyConfigMerge(target: QueueConfig, overrides: Partial<QueueConfig>): void {
+  if (overrides.defaultJobOptions) {
+    target.defaultJobOptions = {
+      ...target.defaultJobOptions,
+      ...overrides.defaultJobOptions,
+    }
+  }
+  if (overrides.metrics) {
+    target.metrics = {
+      ...(target.metrics || { enabled: false }),
+      ...overrides.metrics,
+    }
+  }
+  if (overrides.cleanup) {
+    target.cleanup = {
+      ...target.cleanup,
+      ...overrides.cleanup,
+    }
+  }
+  const { defaultJobOptions: _djo, metrics: _m, cleanup: _c, ...rest } = overrides
+  Object.assign(target, rest)
+}
 
 /**
  * Load unified configuration using `bunfig` (deduplicated across concurrent callers)
- * and synchronize the loaded values into the exported `config` object.
+ * and synchronize the loaded values into the exported `config` object while
+ * preserving any programmatic `setConfig()` overrides.
  */
 export async function getConfig(): Promise<QueueConfig> {
   if (!_configPromise) {
@@ -44,7 +69,11 @@ export async function getConfig(): Promise<QueueConfig> {
       name: 'queue',
       defaultConfig,
     }).then((loaded) => {
-      setConfig(loaded)
+      applyConfigMerge(config, loaded)
+      // Re-apply programmatic overrides so getConfig() never clobbers setConfig()
+      if (Object.keys(_explicitOverrides).length > 0) {
+        applyConfigMerge(config, _explicitOverrides)
+      }
       return config
     }).catch((err) => {
       _configPromise = null
@@ -58,19 +87,24 @@ export async function getConfig(): Promise<QueueConfig> {
  * Programmatically merge overrides into the active queue configuration.
  */
 export function setConfig(overrides: Partial<QueueConfig>): QueueConfig {
-  if (overrides.defaultJobOptions) {
-    config.defaultJobOptions = {
-      ...config.defaultJobOptions,
-      ...overrides.defaultJobOptions,
-    }
+  applyConfigMerge(_explicitOverrides, overrides)
+  applyConfigMerge(config, overrides)
+  return config
+}
+
+/**
+ * Reset configuration and cached bunfig promise back to defaults (useful for tests).
+ */
+export function resetConfig(): QueueConfig {
+  _configPromise = null
+  _explicitOverrides = {}
+  for (const key of Object.keys(config)) {
+    delete (config as Record<string, unknown>)[key]
   }
-  if (overrides.metrics) {
-    config.metrics = {
-      ...(config.metrics || { enabled: false }),
-      ...overrides.metrics,
-    }
-  }
-  const { defaultJobOptions: _djo, metrics: _m, ...rest } = overrides
-  Object.assign(config, rest)
+  Object.assign(config, {
+    ...defaultConfig,
+    defaultJobOptions: { ...defaultConfig.defaultJobOptions },
+    metrics: defaultConfig.metrics ? { ...defaultConfig.metrics } : undefined,
+  })
   return config
 }

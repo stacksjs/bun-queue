@@ -1,6 +1,7 @@
 import type { RedisClient } from 'bun'
 import type { Database } from 'bun:sqlite'
-import type { QueueConfig, QueueDriverName } from '../types'
+import type { QueueManager } from '../queue-manager'
+import type { JobOptions, QueueConfig, QueueDriverName } from '../types'
 import type { FailedJob, FailedJobProvider } from './failed-job-provider'
 import { createLogger } from '../logger'
 import { getQueueManager } from '../queue-manager'
@@ -14,13 +15,16 @@ export interface FailedJobManagerOptions {
   db?: Database
   client?: RedisClient
   queueConfig?: QueueConfig
+  queueManager?: QueueManager
 }
 
 export class FailedJobManager {
   private readonly provider: FailedJobProvider
+  private readonly queueManager?: QueueManager
   private readonly logger = createLogger('failed')
 
   constructor(driver: QueueDriverName = 'redis', options: FailedJobManagerOptions = {}) {
+    this.queueManager = options.queueManager
     switch (driver) {
       case 'redis':
       case 'dragonfly':
@@ -34,8 +38,8 @@ export class FailedJobManager {
       }
       case 'database':
         this.provider = new DatabaseFailedJobProvider(options.table || 'failed_jobs', {
-          path: options.path,
-          db: options.db,
+          path: options.path ?? options.queueConfig?.database?.path,
+          db: options.db ?? options.queueConfig?.database?.db,
         })
         break
       default:
@@ -43,8 +47,18 @@ export class FailedJobManager {
     }
   }
 
-  async log(connection: string, queue: string, payload: string, exception: Error): Promise<string> {
-    return this.provider.log(connection, queue, payload, exception)
+  close(): void {
+    this.provider.close()
+  }
+
+  async log(
+    connection: string,
+    queue: string,
+    payload: string,
+    exception: Error,
+    options?: JobOptions,
+  ): Promise<string> {
+    return this.provider.log(connection, queue, payload, exception, options)
   }
 
   async all(): Promise<FailedJob[]> {
@@ -56,10 +70,10 @@ export class FailedJobManager {
   }
 
   /**
-   * Re-enqueue a failed job onto its original connection/queue BEFORE removing
-   * its failed-job record (prevents silent data loss on enqueue failure).
+   * Re-enqueue a failed job (preserving saved `JobOptions`) onto its original
+   * connection/queue BEFORE removing its failed-job record.
    */
-  async retry(id: string): Promise<boolean> {
+  async retry(id: string, managerOverride?: QueueManager): Promise<boolean> {
     const failedJob = await this.find(id)
     if (!failedJob) {
       return false
@@ -67,12 +81,16 @@ export class FailedJobManager {
 
     try {
       const payload = JSON.parse(failedJob.payload)
-      const manager = getQueueManager()
+      const manager = managerOverride || this.queueManager || getQueueManager()
       const targetConnection = failedJob.connection || manager.getDefaultConnection()
       const targetQueue = manager.connection(targetConnection).queue(failedJob.queue || 'default')
 
+      const retryOpts: JobOptions | undefined = failedJob.options
+        ? { ...failedJob.options, jobId: undefined, delay: undefined }
+        : undefined
+
       this.logger.info(`Retrying failed job ${id} on ${targetConnection}:${failedJob.queue}`)
-      await targetQueue.add(payload)
+      await targetQueue.add(payload, retryOpts)
       await this.provider.forget(id)
       return true
     }
@@ -82,13 +100,13 @@ export class FailedJobManager {
     }
   }
 
-  async retryAll(): Promise<{ retried: number, failed: number }> {
+  async retryAll(managerOverride?: QueueManager): Promise<{ retried: number, failed: number }> {
     const failedJobs = await this.all()
     let retried = 0
     let failed = 0
 
     for (const job of failedJobs) {
-      const success = await this.retry(job.id)
+      const success = await this.retry(job.id, managerOverride)
       if (success) retried += 1
       else failed += 1
     }

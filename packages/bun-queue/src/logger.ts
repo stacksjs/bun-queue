@@ -24,8 +24,12 @@ export class Logger {
 
   private getEffectiveLevel(): LogLevel {
     if (this.explicitLevel) return this.explicitLevel
-    if (config.verbose === false) return 'warn'
-    return config.logLevel || 'info'
+    const configured = config.logLevel || 'info'
+    if (config.verbose === false) {
+      // Never make `verbose: false` MORE verbose than `error` or `silent`
+      return LOG_LEVELS[configured] > LOG_LEVELS.warn ? configured : 'warn'
+    }
+    return configured
   }
 
   private formatMessage(message: string): string {

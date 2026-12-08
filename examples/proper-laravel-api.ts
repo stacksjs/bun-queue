@@ -231,7 +231,7 @@ async function demonstrateProperLaravelAPI() {
       // eslint-disable-next-line no-console
       console.log(`[Batch] Progress: ${percent}% (${batch.processedJobs}/${batch.totalJobs})`)
     })
-    .then((batch) => {
+    .onSuccess((batch) => {
       // eslint-disable-next-line no-console
       console.log(`[Batch] ✅ Batch ${batch.id} completed successfully!`)
     })

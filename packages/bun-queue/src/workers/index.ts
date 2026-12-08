@@ -1,4 +1,5 @@
 export {
+  type QueueSchedulingStrategy,
   QueueWorker,
   type WorkerEvents,
   type WorkerOptions,

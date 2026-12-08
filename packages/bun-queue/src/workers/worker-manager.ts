@@ -32,6 +32,7 @@ export class WorkerManager {
     worker.work().catch((error) => {
       this.logger.error(`Worker "${name}" encountered error: ${toError(error).message}`)
     }).finally(() => {
+      worker.close()
       const entry = this.workers.get(name)
       if (entry?.worker === worker) {
         this.workers.delete(name)
@@ -45,7 +46,7 @@ export class WorkerManager {
     const entry = this.workers.get(name)
     if (!entry) return false
 
-    await entry.worker.stop(0, options)
+    await entry.worker.stop(0, { ...options, close: true })
     this.workers.delete(name)
     return true
   }
@@ -58,7 +59,7 @@ export class WorkerManager {
 
     const entries = Array.from(this.workers.values())
     this.workers.clear()
-    await Promise.allSettled(entries.map(e => e.worker.stop(0, options)))
+    await Promise.allSettled(entries.map(e => e.worker.stop(0, { ...options, close: true })))
   }
 
   async restartWorker(name: string): Promise<QueueWorker | null> {
@@ -66,10 +67,24 @@ export class WorkerManager {
     if (!entry) return null
 
     const savedOptions = { ...entry.options }
-    await entry.worker.stop(0, { wait: true })
+    await entry.worker.stop(0, { wait: true, close: true })
     this.workers.delete(name)
 
     return this.startWorker(name, savedOptions)
+  }
+
+  pauseWorker(name: string): boolean {
+    const entry = this.workers.get(name)
+    if (!entry) return false
+    entry.worker.pause()
+    return true
+  }
+
+  resumeWorker(name: string): boolean {
+    const entry = this.workers.get(name)
+    if (!entry) return false
+    entry.worker.resume()
+    return true
   }
 
   async restartAllWorkers(): Promise<void> {

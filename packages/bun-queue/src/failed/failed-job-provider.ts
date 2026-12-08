@@ -1,5 +1,5 @@
 import type { RedisClient } from 'bun'
-import type { QueueConfig } from '../types'
+import type { JobOptions, QueueConfig } from '../types'
 import { Database } from 'bun:sqlite'
 import { createLogger } from '../logger'
 import { generateId, getRedisClient, normalizeHash } from '../utils'
@@ -11,16 +11,18 @@ export interface FailedJob {
   payload: string
   exception: string
   failed_at: Date
+  options?: JobOptions
 }
 
 export interface FailedJobProvider {
-  log: (connection: string, queue: string, payload: string, exception: Error) => Promise<string>
+  log: (connection: string, queue: string, payload: string, exception: Error, options?: JobOptions) => Promise<string>
   all: () => Promise<FailedJob[]>
   find: (id: string) => Promise<FailedJob | null>
   forget: (id: string) => Promise<boolean>
   flush: (hours?: number) => Promise<void>
   prune: (hours: number) => Promise<number>
   count: () => Promise<number>
+  close: () => void
 }
 
 function sanitizeTableName(name: string): string {
@@ -30,9 +32,20 @@ function sanitizeTableName(name: string): string {
   return name
 }
 
+function parseOptionalJobOptions(raw?: string | null): JobOptions | undefined {
+  if (!raw) return undefined
+  try {
+    const parsed = JSON.parse(raw)
+    return parsed && typeof parsed === 'object' ? (parsed as JobOptions) : undefined
+  }
+  catch {
+    return undefined
+  }
+}
+
 /**
  * Real Redis/Valkey/Dragonfly/Memory-backed FailedJobProvider using a sorted set
- * indexed by failure timestamp plus per-job hashes.
+ * indexed by failure timestamp plus per-job hashes, with chunked batch deletions.
  */
 export class RedisFailedJobProvider implements FailedJobProvider {
   private readonly prefix: string
@@ -54,7 +67,12 @@ export class RedisFailedJobProvider implements FailedJobProvider {
 
   close(): void {
     if (this.ownsClient) {
-      this.client.close()
+      try {
+        this.client.close()
+      }
+      catch {
+        // Ignore already-closed client
+      }
     }
   }
 
@@ -66,13 +84,18 @@ export class RedisFailedJobProvider implements FailedJobProvider {
     return `${this.prefix}:item:${id}`
   }
 
-  async log(connection: string, queue: string, payload: string, exception: Error): Promise<string> {
+  async log(
+    connection: string,
+    queue: string,
+    payload: string,
+    exception: Error,
+    options?: JobOptions,
+  ): Promise<string> {
     const id = `failed_${generateId()}`
     const failedAtMs = Date.now()
     const exceptionText = exception.stack || exception.message || String(exception)
 
-    await this.client.send('HSET', [
-      this.itemKey(id),
+    const fields: string[] = [
       'id',
       id,
       'connection',
@@ -85,7 +108,12 @@ export class RedisFailedJobProvider implements FailedJobProvider {
       exceptionText,
       'failed_at',
       String(failedAtMs),
-    ])
+    ]
+    if (options) {
+      fields.push('options', JSON.stringify(options))
+    }
+
+    await this.client.send('HSET', [this.itemKey(id), ...fields])
     await this.client.send('ZADD', [this.indexKey(), String(failedAtMs), id])
 
     this.logger.debug(`Logged failed job ${id} from queue ${queue}`)
@@ -96,8 +124,15 @@ export class RedisFailedJobProvider implements FailedJobProvider {
     const ids = await this.client.send('ZRANGE', [this.indexKey(), '0', '-1']) as string[]
     if (!ids || ids.length === 0) return []
 
-    const records = await Promise.all(ids.map(id => this.find(id)))
-    return records.filter((r): r is FailedJob => r !== null)
+    const out: FailedJob[] = []
+    const chunkSize = 50
+    for (let i = 0; i < ids.length; i += chunkSize) {
+      const records = await Promise.all(ids.slice(i, i + chunkSize).map(id => this.find(id)))
+      for (const r of records) {
+        if (r) out.push(r)
+      }
+    }
+    return out
   }
 
   async find(id: string): Promise<FailedJob | null> {
@@ -113,6 +148,7 @@ export class RedisFailedJobProvider implements FailedJobProvider {
       payload: hash.payload || '{}',
       exception: hash.exception || '',
       failed_at: new Date(ts),
+      options: parseOptionalJobOptions(hash.options),
     }
   }
 
@@ -130,7 +166,10 @@ export class RedisFailedJobProvider implements FailedJobProvider {
 
     const ids = await this.client.send('ZRANGE', [this.indexKey(), '0', '-1']) as string[]
     if (ids && ids.length > 0) {
-      await this.client.send('DEL', ids.map(id => this.itemKey(id)))
+      const chunkSize = 200
+      for (let i = 0; i < ids.length; i += chunkSize) {
+        await this.client.send('DEL', ids.slice(i, i + chunkSize).map(id => this.itemKey(id)))
+      }
     }
     await this.client.send('DEL', [this.indexKey()])
   }
@@ -145,8 +184,12 @@ export class RedisFailedJobProvider implements FailedJobProvider {
 
     if (!expiredIds || expiredIds.length === 0) return 0
 
-    await this.client.send('ZREM', [this.indexKey(), ...expiredIds])
-    await this.client.send('DEL', expiredIds.map(id => this.itemKey(id)))
+    const chunkSize = 200
+    for (let i = 0; i < expiredIds.length; i += chunkSize) {
+      const slice = expiredIds.slice(i, i + chunkSize)
+      await this.client.send('ZREM', [this.indexKey(), ...slice])
+      await this.client.send('DEL', slice.map(id => this.itemKey(id)))
+    }
     return expiredIds.length
   }
 
@@ -173,8 +216,13 @@ export class DatabaseFailedJobProvider implements FailedJobProvider {
     else {
       this.db = new Database(options.path || ':memory:')
       this.ownsDb = true
+      if (options.path && options.path !== ':memory:') {
+        this.db.run('PRAGMA journal_mode = WAL;')
+        this.db.run('PRAGMA synchronous = NORMAL;')
+      }
     }
 
+    this.db.run('PRAGMA busy_timeout = 5000;')
     this.db.run(`
       CREATE TABLE IF NOT EXISTS ${this.table} (
         id TEXT PRIMARY KEY,
@@ -182,26 +230,46 @@ export class DatabaseFailedJobProvider implements FailedJobProvider {
         queue TEXT NOT NULL,
         payload TEXT NOT NULL,
         exception TEXT NOT NULL,
+        options TEXT,
         failed_at INTEGER NOT NULL
       )
     `)
+
+    // Migrate existing tables missing the optional `options` column cleanly
+    const cols = this.db.query(`PRAGMA table_info(${this.table})`).all() as Array<{ name: string }>
+    if (!cols.some(c => c.name === 'options')) {
+      this.db.run(`ALTER TABLE ${this.table} ADD COLUMN options TEXT`)
+    }
+
     this.db.run(`CREATE INDEX IF NOT EXISTS idx_${this.table}_failed_at ON ${this.table}(failed_at)`)
   }
 
   close(): void {
     if (this.ownsDb) {
-      this.db.close()
+      try {
+        this.db.close()
+      }
+      catch {
+        // Ignore already-closed DB handle
+      }
     }
   }
 
-  async log(connection: string, queue: string, payload: string, exception: Error): Promise<string> {
+  async log(
+    connection: string,
+    queue: string,
+    payload: string,
+    exception: Error,
+    options?: JobOptions,
+  ): Promise<string> {
     const id = `failed_${generateId()}`
     const failedAtMs = Date.now()
     const exceptionText = exception.stack || exception.message || String(exception)
+    const optionsJson = options ? JSON.stringify(options) : null
 
     this.db.query(
-      `INSERT INTO ${this.table} (id, connection, queue, payload, exception, failed_at) VALUES (?, ?, ?, ?, ?, ?)`,
-    ).run(id, connection, queue, payload, exceptionText, failedAtMs)
+      `INSERT INTO ${this.table} (id, connection, queue, payload, exception, options, failed_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    ).run(id, connection, queue, payload, exceptionText, optionsJson, failedAtMs)
 
     this.logger.debug(`Logged failed job ${id} to SQLite table ${this.table}`)
     return id
@@ -209,8 +277,8 @@ export class DatabaseFailedJobProvider implements FailedJobProvider {
 
   async all(): Promise<FailedJob[]> {
     const rows = this.db.query(
-      `SELECT id, connection, queue, payload, exception, failed_at FROM ${this.table} ORDER BY failed_at ASC`,
-    ).all() as Array<{ id: string, connection: string, queue: string, payload: string, exception: string, failed_at: number }>
+      `SELECT id, connection, queue, payload, exception, options, failed_at FROM ${this.table} ORDER BY failed_at ASC`,
+    ).all() as Array<{ id: string, connection: string, queue: string, payload: string, exception: string, options: string | null, failed_at: number }>
 
     return rows.map(row => ({
       id: row.id,
@@ -218,14 +286,15 @@ export class DatabaseFailedJobProvider implements FailedJobProvider {
       queue: row.queue,
       payload: row.payload,
       exception: row.exception,
+      options: parseOptionalJobOptions(row.options),
       failed_at: new Date(row.failed_at),
     }))
   }
 
   async find(id: string): Promise<FailedJob | null> {
     const row = this.db.query(
-      `SELECT id, connection, queue, payload, exception, failed_at FROM ${this.table} WHERE id = ?`,
-    ).get(id) as { id: string, connection: string, queue: string, payload: string, exception: string, failed_at: number } | null
+      `SELECT id, connection, queue, payload, exception, options, failed_at FROM ${this.table} WHERE id = ?`,
+    ).get(id) as { id: string, connection: string, queue: string, payload: string, exception: string, options: string | null, failed_at: number } | null
 
     if (!row) return null
     return {
@@ -234,6 +303,7 @@ export class DatabaseFailedJobProvider implements FailedJobProvider {
       queue: row.queue,
       payload: row.payload,
       exception: row.exception,
+      options: parseOptionalJobOptions(row.options),
       failed_at: new Date(row.failed_at),
     }
   }

@@ -1,8 +1,8 @@
 export { BatchProcessor } from './batch'
 export { type CleanupOptions, CleanupService } from './cleanup'
-export { config, getConfig, setConfig } from './config'
-export { type CronJobOptions, type CronSchedule, CronScheduler } from './cron-scheduler'
-export { DeadLetterQueue } from './dead-letter-queue'
+export { config, getConfig, resetConfig, setConfig } from './config'
+export { type CronJobOptions, type CronSchedule, type CronScheduleInfo, CronScheduler } from './cron-scheduler'
+export { DeadLetterQueue, type RepublishOptions } from './dead-letter-queue'
 export {
   batch,
   type BatchResult,
@@ -74,10 +74,14 @@ export {
 } from './jobs/bus'
 export { LeaderElection, type LeaderElectionOptions } from './leader-election'
 export { createLogger, Logger, logger } from './logger'
-export { Metrics, type MetricsData } from './metrics'
+export { type LatencyStats, Metrics, type MetricsData } from './metrics'
 export {
+  CircuitBreaker,
+  CircuitBreakerMiddleware,
+  CircuitOpenError,
   FailureMiddleware,
   JobMiddlewareStack,
+  LoggingMiddleware,
   Middleware,
   middleware,
   type MiddlewareStack,
@@ -96,9 +100,9 @@ export {
   WithoutOverlapping,
   WithoutOverlappingMiddleware,
 } from './middleware'
-export { QueueObservable } from './observable'
+export { type ObservableStats, QueueObservable } from './observable'
 export { PriorityQueue } from './priority-queue'
-export { Queue } from './queue'
+export { Queue, serializeJobContract } from './queue'
 export {
   closeQueueManager,
   getQueueManager as getManager,
@@ -119,6 +123,7 @@ export {
   type GroupOptions,
   type Job as JobRecord,
   type JobOptions,
+  type JobState,
   type JobStatus,
   type LogLevel,
   MAX_PRIORITY_LEVELS,
@@ -139,6 +144,7 @@ export { backoffDelay, generateId, getKey, getRedisClient, normalizeHash, parseJ
 export { type InstanceInfo, WorkCoordinator, type WorkCoordinatorOptions } from './work-coordinator'
 export { JobTimeoutError, LockContentionError, Worker } from './worker'
 export {
+  type QueueSchedulingStrategy,
   QueueWorker,
   type WorkerEvents,
   WorkerManager,
