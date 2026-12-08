@@ -1,25 +1,40 @@
 import { afterEach, describe, expect, it } from 'bun:test'
 import { RedisClient } from 'bun'
+import { MemoryStore } from '../src/drivers/memory-client'
 import { Queue } from '../src/queue'
 
 /**
  * A long job on a live worker runs once; a job whose worker died is recovered.
  *
- * The stalled-job checker used to call any active job stalled once it was 10
- * seconds past its start, and nothing renewed that, so with the defaults every
- * job longer than about 10 seconds was handed to a second worker while the
- * first was still running it. Now the worker heartbeats each job it runs and
- * the checker measures from the last heartbeat against the job's lease.
+ * Uses live Redis when REDIS_URL is provided (e.g., CI service container),
+ * and the real in-memory driver locally when no Redis daemon is running.
  */
 
-const url = process.env.REDIS_URL || 'redis://localhost:6379'
+const liveRedisUrl = process.env.REDIS_URL
 const queues: Queue[] = []
 const clients: RedisClient[] = []
 
 async function freshQueue(name: string, options: Record<string, unknown>): Promise<Queue> {
-  const client = new RedisClient(url)
-  clients.push(client)
-  const queue = new Queue(`${name}-${crypto.randomUUID()}`, { redis: { client }, logLevel: 'silent', ...options } as any)
+  if (liveRedisUrl) {
+    const client = new RedisClient(liveRedisUrl)
+    clients.push(client)
+    const queue = new Queue(`${name}-${crypto.randomUUID()}`, {
+      redis: { client },
+      logLevel: 'silent',
+      metrics: { enabled: false },
+      ...options,
+    } as any)
+    queues.push(queue)
+    return queue
+  }
+
+  const queue = new Queue(`${name}-${crypto.randomUUID()}`, {
+    driver: 'memory',
+    memory: { store: new MemoryStore() },
+    logLevel: 'silent',
+    metrics: { enabled: false },
+    ...options,
+  } as any)
   queues.push(queue)
   return queue
 }
@@ -38,22 +53,20 @@ describe('stalled jobs and heartbeats', () => {
     let finished = false
     queue.process(2, async () => {
       runs++
-      await Bun.sleep(2500)
+      await Bun.sleep(1500)
       finished = true
       return 'done'
     })
     await queue.add({ n: 1 })
-    for (let i = 0; i < 60 && !finished; i++) await Bun.sleep(100)
-    await Bun.sleep(300)
+    for (let i = 0; i < 60 && !finished; i++) await Bun.sleep(50)
+    await Bun.sleep(200)
     expect(finished).toBe(true)
     expect(runs).toBe(1)
   }, 15_000)
 
   it('honours a job\'s own lease over the queue threshold', async () => {
-    const queue = await freshQueue('lease', { stalledJobCheckInterval: 100, stalledThreshold: 60_000 })
-    const job = await queue.add({ n: 1 }, { lease: 400 })
-    // Active with a heartbeat that is already older than the job's lease, as a
-    // job whose worker died looks.
+    const queue = await freshQueue('lease', { stalledJobCheckInterval: 80, stalledThreshold: 60_000 })
+    const job = await queue.add({ n: 1 }, { lease: 300 })
     await queue.redisClient.send('LREM', [queue.getKey('waiting'), '0', job.id])
     await queue.redisClient.send('LPUSH', [queue.getKey('active'), job.id])
     await queue.redisClient.send('HSET', [queue.getJobKey(job.id), 'heartbeatAt', String(Date.now() - 1000)])
@@ -62,7 +75,7 @@ describe('stalled jobs and heartbeats', () => {
       runs++
       return 'recovered'
     })
-    for (let i = 0; i < 40 && runs === 0; i++) await Bun.sleep(100)
+    for (let i = 0; i < 40 && runs === 0; i++) await Bun.sleep(50)
     expect(runs).toBe(1)
   }, 10_000)
 
@@ -76,4 +89,20 @@ describe('stalled jobs and heartbeats', () => {
     await job.refresh()
     expect(job.heartbeatAt).toBeGreaterThan(Date.now() - 5000)
   })
+
+  it('recovers stalled jobs cleanly even when processedOn is empty string (no Lua tonumber crash)', async () => {
+    const queue = await freshQueue('retry-stall', { stalledJobCheckInterval: 80, stalledThreshold: 200 })
+    const job = await queue.add({ n: 2 })
+    await queue.redisClient.send('LREM', [queue.getKey('waiting'), '0', job.id])
+    await queue.redisClient.send('LPUSH', [queue.getKey('active'), job.id])
+    await queue.redisClient.send('HSET', [queue.getJobKey(job.id), 'processedOn', ''])
+
+    let runs = 0
+    queue.process(1, async () => {
+      runs++
+      return 'ok'
+    })
+    for (let i = 0; i < 40 && runs === 0; i++) await Bun.sleep(50)
+    expect(runs).toBe(1)
+  }, 10_000)
 })

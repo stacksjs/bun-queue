@@ -287,6 +287,7 @@ export function executeBundledScriptSync(
         return 0
       }
       ops.hdel(jobKey, 'finishedOn', 'failedReason', 'processedOn', 'heartbeatAt', 'leaseToken')
+      ops.lrem(waitingKey, 0, jobId)
       ops.rpush(waitingKey, jobId)
       return 1
     }

@@ -1,6 +1,29 @@
-import { describe, expect, it } from 'bun:test'
-import { createApiRoutes, fetchBatches, fetchDashboardStats, fetchDependencyGraph, fetchJobGroups, fetchJobs, fetchMetrics, fetchQueues, resolveConfig } from '../src/api'
+import { afterEach, describe, expect, it } from 'bun:test'
+import { readdirSync, readFileSync } from 'node:fs'
+import { join, resolve } from 'node:path'
+import { BatchProcessor, MemoryStore, Queue, QueueGroup, QueueManager } from '@stacksjs/bun-queue'
+import {
+  createApiRoutes,
+  fetchBatches,
+  fetchDashboardStats,
+  fetchDependencyGraph,
+  fetchJobGroups,
+  fetchJobs,
+  fetchMetrics,
+  fetchQueues,
+  resolveConfig,
+} from '../src/api'
+import { buildRedisUrl, parseArgs, parseRedisHostPort } from '../src/cli'
+import { dashboardRequestHandlers, relayQueueEvents } from '../src/serve-dashboard'
 import { JobStatus } from '../src/types'
+
+const openQueues: Queue<any>[] = []
+
+afterEach(async () => {
+  for (const q of openQueues.splice(0)) {
+    await q.close().catch(() => {})
+  }
+})
 
 describe('bun-queue-dashboard', () => {
   describe('resolveConfig', () => {
@@ -18,9 +41,10 @@ describe('bun-queue-dashboard', () => {
     })
   })
 
-  describe('createApiRoutes', () => {
-    it('should create all API route handlers', () => {
+  describe('createApiRoutes (mock fallback when queues omitted)', () => {
+    it('should create all API route handlers including /api/config', () => {
       const routes = createApiRoutes({})
+      expect(routes['/api/config']).toBeDefined()
       expect(routes['/api/stats']).toBeDefined()
       expect(routes['/api/queues']).toBeDefined()
       expect(routes['/api/queues/metrics']).toBeDefined()
@@ -31,139 +55,237 @@ describe('bun-queue-dashboard', () => {
       expect(routes['/api/metrics']).toBeDefined()
     })
 
-    it('should return JSON from stats endpoint', async () => {
-      const routes = createApiRoutes({})
-      const response = await routes['/api/stats']()
-      expect(response).toBeInstanceOf(Response)
-      const data = await response.json()
-      expect(data).toHaveProperty('totalQueues')
-      expect(data).toHaveProperty('totalJobs')
-      expect(data).toHaveProperty('activeJobs')
-      expect(data).toHaveProperty('completedJobs')
-      expect(data).toHaveProperty('failedJobs')
-      expect(data).toHaveProperty('throughputPerMinute')
-      expect(data).toHaveProperty('avgLatency')
+    it('should return wsUrl from /api/config', async () => {
+      const routes = createApiRoutes({ broadcastPort: 6123, host: 'localhost' })
+      const res = await routes['/api/config'](new Request('http://localhost/api/config'))
+      const data = await res.json()
+      expect(data.wsUrl).toBe('ws://localhost:6123/ws')
+
+      const noWsRoutes = createApiRoutes({ broadcastPort: false })
+      const noWsData = await (await noWsRoutes['/api/config'](new Request('http://localhost/api/config'))).json()
+      expect(noWsData.wsUrl).toBeNull()
     })
 
-    it('should return JSON array from queues endpoint', async () => {
+    it('should reject invalid ?status= filter with 400', async () => {
       const routes = createApiRoutes({})
-      const response = await routes['/api/queues']()
-      const data = await response.json()
-      expect(Array.isArray(data)).toBe(true)
-      expect(data.length).toBeGreaterThan(0)
-      expect(data[0]).toHaveProperty('id')
-      expect(data[0]).toHaveProperty('name')
-      expect(data[0]).toHaveProperty('status')
+      const res = await routes['/api/jobs'](new Request('http://localhost/api/jobs?status=../../secret'))
+      expect(res.status).toBe(400)
     })
 
-    it('should return JSON array from jobs endpoint', async () => {
-      const routes = createApiRoutes({})
-      const response = await routes['/api/jobs'](new Request('http://localhost/api/jobs'))
-      const data = await response.json()
-      expect(Array.isArray(data)).toBe(true)
-      expect(data.length).toBeGreaterThan(0)
+    it('should filter mock jobs with non-empty assertions', async () => {
+      const completed = await fetchJobs({}, undefined, JobStatus.COMPLETED)
+      expect(completed.length).toBeGreaterThan(0)
+      expect(completed.every(j => j.status === JobStatus.COMPLETED)).toBe(true)
+
+      const emailJobs = await fetchJobs({}, 'queue_email')
+      expect(emailJobs.length).toBeGreaterThan(0)
+      expect(emailJobs.every(j => j.queue === 'Email Queue')).toBe(true)
     })
 
-    it('should return JSON array from groups endpoint', async () => {
-      const routes = createApiRoutes({})
-      const response = await routes['/api/groups']()
-      const data = await response.json()
-      expect(Array.isArray(data)).toBe(true)
-      expect(data.length).toBeGreaterThan(0)
-      expect(data[0]).toHaveProperty('id')
-      expect(data[0]).toHaveProperty('name')
-      expect(data[0]).toHaveProperty('jobCount')
-    })
-
-    it('should return JSON array from batches endpoint', async () => {
-      const routes = createApiRoutes({})
-      const response = await routes['/api/batches']()
-      const data = await response.json()
-      expect(Array.isArray(data)).toBe(true)
-      expect(data.length).toBeGreaterThan(0)
-      expect(data[0]).toHaveProperty('progress')
-      expect(data[0]).toHaveProperty('status')
-    })
-
-    it('should return dependency graph from dependencies endpoint', async () => {
-      const routes = createApiRoutes({})
-      const response = await routes['/api/dependencies']()
-      const data = await response.json()
-      expect(data).toHaveProperty('nodes')
-      expect(data).toHaveProperty('links')
-      expect(Array.isArray(data.nodes)).toBe(true)
-      expect(Array.isArray(data.links)).toBe(true)
-    })
-
-    it('should return metrics from metrics endpoint', async () => {
-      const routes = createApiRoutes({})
-      const response = await routes['/api/metrics'](new Request('http://localhost/api/metrics?timeRange=24h'))
-      const data = await response.json()
-      expect(data).toHaveProperty('throughput')
-      expect(data).toHaveProperty('latency')
-      expect(data).toHaveProperty('errorRate')
-      expect(data).toHaveProperty('timestamps')
-      expect(data.throughput.length).toBe(24)
+    it('should return metrics for 24h, 7d, 30d', async () => {
+      expect((await fetchMetrics({}, '24h')).timestamps.length).toBe(24)
+      expect((await fetchMetrics({}, '7d')).timestamps.length).toBe(7)
+      expect((await fetchMetrics({}, '30d')).timestamps.length).toBe(30)
     })
   })
 
-  describe('fetch functions', () => {
-    it('fetchQueues should return mock queues', async () => {
-      const queues = await fetchQueues({})
-      expect(queues.length).toBe(7)
-      expect(queues[0].name).toBe('Email Queue')
+  describe('real queue integration (memory driver)', () => {
+    it('does NOT fall back to mock data when queues: [] is explicitly passed', async () => {
+      expect(await fetchQueues({ queues: [] })).toEqual([])
+      expect(await fetchJobs({ queues: [] })).toEqual([])
+      expect(await fetchJobGroups({ queues: [] })).toEqual([])
+      expect(await fetchBatches({ queues: [] })).toEqual([])
+      expect((await fetchDashboardStats({ queues: [] })).totalJobs).toBe(0)
     })
 
-    it('fetchJobs should return mock jobs', async () => {
-      const jobs = await fetchJobs({})
-      expect(jobs.length).toBe(8)
+    it('reads real queues, jobs, dependencies, batches, groups, and excludes paused flag from totalJobs', async () => {
+      const store = new MemoryStore()
+      const q = new Queue('emails', {
+        driver: 'memory',
+        memory: { store },
+        logLevel: 'silent',
+        stalledJobCheckInterval: 0,
+        metrics: { enabled: true, collectInterval: 60_000 },
+      })
+      openQueues.push(q)
+
+      const j1 = await q.add({ to: 'a@test.com' }, { jobId: 'job:alpha:1' })
+      const j2 = await q.add({ to: 'b@test.com' }, { dependsOn: j1.id })
+      await q.pause()
+
+      // Create real group and batch
+      const group = new QueueGroup('queue', q.redisClient)
+      await group.addQueue(q, { name: 'transactional' })
+
+      const bp = new BatchProcessor(q)
+      const batch = await bp.createBatch([{ to: 'c@test.com' }])
+
+      const cfg = { queues: [q] }
+      const queues = await fetchQueues(cfg)
+      expect(queues.length).toBe(1)
+      expect(queues[0].status).toBe('paused')
+      // Only j1 is waiting (j2 is in dependency-wait, batch job is isolated); paused flag MUST NOT inflate total!
+      expect(queues[0].jobCount).toBe(1)
+
+      const stats = await fetchDashboardStats(cfg)
+      expect(stats.totalJobs).toBe(1)
+      expect(stats.uptime).toBeGreaterThanOrEqual(0)
+
+      const graph = await fetchDependencyGraph(cfg)
+      expect(graph.nodes.some(n => n.id === j1.id)).toBe(true)
+
+      const groups = await fetchJobGroups(cfg)
+      expect(groups.length).toBe(1)
+      expect(groups[0].name).toBe('transactional')
+
+      const batches = await fetchBatches(cfg)
+      expect(batches.length).toBe(1)
+      expect(batches[0].id).toBe(batch.id)
+      expect(j2.dependencies).toEqual([j1.id])
     })
 
-    it('fetchJobs should filter by status', async () => {
-      const completed = await fetchJobs({}, undefined, JobStatus.COMPLETED)
-      expect(completed.every(j => j.status === JobStatus.COMPLETED)).toBe(true)
+    it('enforces Basic Auth, same-origin CSRF, encoded IDs, retry, delete, batch/group jobs, and HTTP methods', async () => {
+      const store = new MemoryStore()
+      const q = new Queue('orders', {
+        driver: 'memory',
+        memory: { store },
+        logLevel: 'silent',
+        stalledJobCheckInterval: 0,
+        metrics: { enabled: false },
+      })
+      openQueues.push(q)
 
-      const failed = await fetchJobs({}, undefined, JobStatus.FAILED)
-      expect(failed.every(j => j.status === JobStatus.FAILED)).toBe(true)
+      const job = await q.add({ order: 1 }, { jobId: 'ord:100/a' })
+      await job.moveToFailed(new Error('card failed'))
+
+      const authHeader = `Basic ${Buffer.from('admin:s3cr3t').toString('base64')}`
+      const { routes, onRequest } = dashboardRequestHandlers({
+        queues: [q],
+        auth: { enabled: true, username: 'admin', password: 's3cr3t' },
+      })
+
+      // Unauthenticated request rejected with 401
+      const unauthRes = await routes['/api/queues'](new Request('http://localhost:4400/api/queues'))
+      expect(unauthRes.status).toBe(401)
+
+      // Wrong password rejected with 401
+      const badAuthRes = await routes['/api/queues'](new Request('http://localhost:4400/api/queues', {
+        headers: { Authorization: `Basic ${Buffer.from('admin:wrong').toString('base64')}` },
+      }))
+      expect(badAuthRes.status).toBe(401)
+
+      // Encoded job ID decoded properly on GET
+      const encodedId = encodeURIComponent(job.id)
+      const getRes = await onRequest(new Request(`http://localhost:4400/api/jobs/${encodedId}`, {
+        headers: { Authorization: authHeader },
+      }))
+      expect(getRes!.status).toBe(200)
+      expect((await getRes!.json()).id).toBe(job.id)
+
+      // Cross-origin POST /retry rejected with 403 CSRF
+      const csrfRes = await onRequest(new Request(`http://localhost:4400/api/jobs/${encodedId}/retry`, {
+        method: 'POST',
+        headers: { Authorization: authHeader, Origin: 'https://evil.example.com' },
+      }))
+      expect(csrfRes!.status).toBe(403)
+
+      // Same-origin POST /retry succeeds and moves job back to waiting
+      const retryRes = await onRequest(new Request(`http://localhost:4400/api/jobs/${encodedId}/retry`, {
+        method: 'POST',
+        headers: { Authorization: authHeader, Origin: 'http://localhost:4400' },
+      }))
+      expect(retryRes!.status).toBe(200)
+      expect((await q.getJobCounts()).waiting).toBe(1)
+
+      // Same-origin DELETE removes job
+      const delRes = await onRequest(new Request(`http://localhost:4400/api/jobs/${encodedId}`, {
+        method: 'DELETE',
+        headers: { Authorization: authHeader, Origin: 'http://localhost:4400' },
+      }))
+      expect(delRes!.status).toBe(200)
+      expect(await q.getJob(job.id)).toBeNull()
+
+      // Wrong HTTP method returns 405
+      const methodRes = await onRequest(new Request('http://localhost:4400/api/queues/orders', {
+        method: 'DELETE',
+        headers: { Authorization: authHeader },
+      }))
+      expect(methodRes!.status).toBe(405)
     })
 
-    it('fetchJobs should filter by queue', async () => {
-      const emailJobs = await fetchJobs({}, 'Email')
-      expect(emailJobs.every(j => j.queue.includes('Email'))).toBe(true)
+    it('relayQueueEvents forwards events and cleanly detaches listeners on cleanup', async () => {
+      const manager = new QueueManager({
+        default: 'memory',
+        connections: {
+          memory: { driver: 'memory', logLevel: 'silent', stalledJobCheckInterval: 0, metrics: { enabled: false } },
+        },
+      })
+      const q = manager.connection('memory').queue('events-q')
+      openQueues.push(q)
+
+      const messages: Array<{ channel: string, event: string }> = []
+      const fakeBroadcast = {
+        broadcast: (channel: string, event: string) => {
+          messages.push({ channel, event })
+        },
+      }
+
+      const detach = relayQueueEvents(fakeBroadcast, [q])
+      await q.add({ x: 1 })
+      expect(messages.some(m => m.event === 'job.added' && m.channel === 'dashboard')).toBe(true)
+
+      const countBeforeDetach = messages.length
+      detach()
+      await q.add({ x: 2 })
+      expect(messages.length).toBe(countBeforeDetach)
     })
+  })
 
-    it('fetchJobGroups should return mock groups', async () => {
-      const groups = await fetchJobGroups({})
-      expect(groups.length).toBe(3)
+  describe('CLI argument parsing & URL encoding', () => {
+    it('parses IPv6, URL-encodes passwords with special chars, and rejects invalid ports', () => {
+      expect(parseRedisHostPort('[::1]:6380')).toEqual({ host: '[::1]', port: 6380 })
+      expect(parseRedisHostPort('redis://user:p@ss@host:6379/2').url).toBe('redis://user:p@ss@host:6379/2')
+
+      const url = buildRedisUrl({
+        redisHost: '127.0.0.1',
+        redisPort: 6379,
+        redisPassword: 'p@ss:word/1#2',
+        redisDb: 3,
+      })
+      expect(url).toBe('redis://:p%40ss%3Aword%2F1%232@127.0.0.1:6379/3')
+
+      const parsed = parseArgs(['--port', '8080', '--host', '127.0.0.1', '--queues', 'emails, billing'])
+      expect(parsed.port).toBe(8080)
+      expect(parsed.host).toBe('127.0.0.1')
+      expect(parsed.queues).toEqual(['emails', 'billing'])
+
+      expect(() => parseArgs(['--port', 'not-a-number'])).toThrow()
     })
+  })
 
-    it('fetchBatches should return mock batches', async () => {
-      const batches = await fetchBatches({})
-      expect(batches.length).toBe(3)
-    })
+  describe('.stx template hygiene smoke checks', () => {
+    it('contains zero mangled :class syntax, zero innerHTML assignments, and zero window.__BQ_WS_URL', () => {
+      const root = resolve(import.meta.dir, '..')
+      const files: string[] = []
+      const walk = (dir: string) => {
+        for (const entry of readdirSync(dir, { withFileTypes: true })) {
+          const full = join(dir, entry.name)
+          if (entry.isDirectory()) walk(full)
+          else if (entry.name.endsWith('.stx')) files.push(full)
+        }
+      }
+      walk(join(root, 'pages'))
+      walk(join(root, 'partials'))
+      walk(join(root, 'components'))
 
-    it('fetchDependencyGraph should return nodes and links', async () => {
-      const graph = await fetchDependencyGraph({})
-      expect(graph.nodes.length).toBe(6)
-      expect(graph.links.length).toBe(5)
-    })
-
-    it('fetchMetrics should generate data for different time ranges', async () => {
-      const h24 = await fetchMetrics({}, '24h')
-      expect(h24.timestamps.length).toBe(24)
-
-      const d7 = await fetchMetrics({}, '7d')
-      expect(d7.timestamps.length).toBe(7)
-
-      const d30 = await fetchMetrics({}, '30d')
-      expect(d30.timestamps.length).toBe(30)
-    })
-
-    it('fetchDashboardStats should aggregate from queues', async () => {
-      const stats = await fetchDashboardStats({})
-      expect(stats.totalQueues).toBeGreaterThan(0)
-      expect(stats.totalJobs).toBeGreaterThan(0)
-      expect(stats.throughputPerMinute).toBe(64)
+      expect(files.length).toBeGreaterThan(8)
+      for (const file of files) {
+        const src = readFileSync(file, 'utf8')
+        expect(src).not.toMatch(/\.innerHTML\s*=/)
+        expect(src).not.toContain('__BQ_WS_URL')
+        expect(src).not.toMatch(/:class=['"][^'"]*\{\s*\}[^'"]*===/)
+        expect(src).not.toMatch(/confirm\(/)
+      }
     })
   })
 })

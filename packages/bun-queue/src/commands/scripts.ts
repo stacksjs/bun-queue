@@ -419,6 +419,7 @@ if removed == 0 then
   return 0
 end
 redis.call('HDEL', KEYS[3], 'finishedOn', 'failedReason', 'processedOn', 'heartbeatAt', 'leaseToken')
+redis.call('LREM', KEYS[2], 0, ARGV[1])
 redis.call('RPUSH', KEYS[2], ARGV[1])
 return 1
 `.trim(),
