@@ -268,6 +268,23 @@ export interface ParsedJobHash {
   heartbeatAt?: number
   failedReason?: string
   dependencies: string[]
+  expiresAt?: number
+  traceparent?: string
+  tracestate?: string
+  dedupKey?: string
+}
+
+/**
+ * Generate a valid W3C Trace Context `traceparent` header (`00-<32hex>-<16hex>-01`).
+ */
+export function generateTraceparent(): string {
+  const bytes = new Uint8Array(24)
+  crypto.getRandomValues(bytes)
+  let traceId = ''
+  for (let i = 0; i < 16; i++) traceId += bytes[i].toString(16).padStart(2, '0')
+  let spanId = ''
+  for (let i = 16; i < 24; i++) spanId += bytes[i].toString(16).padStart(2, '0')
+  return `00-${traceId}-${spanId}-01`
 }
 
 /**
@@ -300,6 +317,10 @@ export function parseJob(hash: Record<string, string> | null | undefined): Parse
     heartbeatAt: toOptNum(hash.heartbeatAt),
     failedReason: hash.failedReason || undefined,
     dependencies: safeJsonParse<string[]>(hash.dependencies, []),
+    expiresAt: toOptNum(hash.expiresAt),
+    traceparent: hash.traceparent || undefined,
+    tracestate: hash.tracestate || undefined,
+    dedupKey: hash.dedupKey || undefined,
   }
 }
 

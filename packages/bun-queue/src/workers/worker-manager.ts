@@ -168,4 +168,8 @@ export class WorkerManager {
       this.monitorTimers.delete(timer)
     }
   }
+
+  async [Symbol.asyncDispose](): Promise<void> {
+    await this.stopAllWorkers({ wait: true })
+  }
 }

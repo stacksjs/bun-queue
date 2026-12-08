@@ -25,6 +25,7 @@ export interface SyncRedisOps {
   lrem: (key: string, count: number, value: string) => number
   ltrim: (key: string, start: number, stop: number) => 'OK'
   lpos: (key: string, value: string) => number | null
+  llen: (key: string) => number
   sadd: (key: string, ...members: string[]) => number
   srem: (key: string, ...members: string[]) => number
   smembers: (key: string) => string[]
@@ -235,6 +236,9 @@ export function executeBundledScriptSync(
       const [jobId, nowStr, expectedToken] = args
       if (ops.exists(jobKey) === 0) {
         return 0
+      }
+      if (ops.hget(jobKey, 'cancelled') === '1') {
+        return 2
       }
       const currentLease = parseLease(ops.hget(leasesKey, jobId))
       if (expectedToken !== '') {
@@ -778,6 +782,14 @@ export function executeBundledScriptSync(
           return 'LEASE_LOST'
         }
       }
+      if (ops.hget(jobKey, 'cancelled') === '1') {
+        return 'CANCELLED'
+      }
+      const expiresAt = toFiniteNumber(ops.hget(jobKey, 'expiresAt'))
+      const claimedNum = toFiniteNumber(claimedAt) ?? Date.now()
+      if (expiresAt !== null && expiresAt > 0 && claimedNum > expiresAt) {
+        return 'EXPIRED'
+      }
       ops.hset(jobKey, 'processedOn', claimedAt, 'heartbeatAt', claimedAt, 'leaseToken', leaseToken)
       return ops.hgetall(jobKey)
     }
@@ -937,6 +949,51 @@ export function executeBundledScriptSync(
         }
       }
       return []
+    }
+
+    case 'dedupAcquire': {
+      const [dedupKey] = keys
+      const [candidateId, ttlStr, extendFlag] = args
+      const ttlMs = Math.floor(Number(ttlStr) || 0)
+      const extend = extendFlag === '1'
+      const existing = ops.get(dedupKey)
+      if (existing !== null) {
+        if (extend && ttlMs > 0) {
+          ops.pexpire(dedupKey, ttlMs)
+        }
+        return [0, existing]
+      }
+      if (ttlMs > 0) {
+        ops.set(dedupKey, candidateId, { px: ttlMs })
+      }
+      else {
+        ops.set(dedupKey, candidateId)
+      }
+      return [1, candidateId]
+    }
+
+    case 'checkQueueCapacity': {
+      const [waitingKey, prioritizedKey, delayedKey] = keys
+      const [maxStr, policy] = args
+      const maxSize = Math.floor(Number(maxStr) || 0)
+      if (maxSize <= 0) return [1]
+      const total = ops.llen(waitingKey) + ops.zcard(prioritizedKey) + ops.zcard(delayedKey)
+      if (total < maxSize) return [1]
+      if (policy === 'dropOldest') {
+        const w = ops.lpop(waitingKey)
+        if (w !== null) return [2, w]
+        const p = ops.zrange(prioritizedKey, -1, -1)
+        if (p.length > 0) {
+          ops.zrem(prioritizedKey, p[0])
+          return [2, p[0]]
+        }
+        const d = ops.zrange(delayedKey, 0, 0)
+        if (d.length > 0) {
+          ops.zrem(delayedKey, d[0])
+          return [2, d[0]]
+        }
+      }
+      return [0]
     }
   }
 }

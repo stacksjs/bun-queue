@@ -467,6 +467,11 @@ export class DatabaseRedisClient implements LocalScriptExecutor {
       return idx === -1 ? null : idx
     },
 
+    llen: (key: string): number => {
+      const parsed = this.readParsed<string[]>(key, 'list', true)
+      return parsed ? parsed.value.length : 0
+    },
+
     sadd: (key: string, ...members: string[]): number => {
       const parsed = this.readParsed<string[]>(key, 'set')
       const set = new Set<string>(parsed ? parsed.value : [])

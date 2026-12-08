@@ -101,6 +101,10 @@ export class CleanupService {
     this.logger.info(`Stopped cleanup service for queue ${this.queue.name}`)
   }
 
+  async [Symbol.asyncDispose](): Promise<void> {
+    await this.stop()
+  }
+
   /**
    * Run cleanup of completed and failed jobs in paginated windows to avoid OOM.
    */

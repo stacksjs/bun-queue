@@ -55,6 +55,10 @@ export class FailedJobManager {
     this.provider.close()
   }
 
+  [Symbol.dispose](): void {
+    this.close()
+  }
+
   async log(
     connection: string,
     queue: string,

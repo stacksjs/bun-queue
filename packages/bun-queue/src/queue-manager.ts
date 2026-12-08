@@ -264,6 +264,10 @@ export class QueueManager {
   async closeAll(): Promise<void> {
     return this.close()
   }
+
+  async [Symbol.asyncDispose](): Promise<void> {
+    await this.close()
+  }
 }
 
 let globalQueueManager: QueueManager | null = null

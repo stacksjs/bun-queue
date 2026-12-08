@@ -52,6 +52,7 @@ export interface DashboardServerHandle {
   wsUrl: string | null
   broadcast: BroadcastTarget | null
   close: () => Promise<void>
+  [Symbol.asyncDispose]: () => Promise<void>
 }
 
 export interface WsSocketData {
@@ -1838,23 +1839,26 @@ export async function serveDashboard(options: DashboardConfig = {}): Promise<Das
       })
     : null
 
+  const close = async (): Promise<void> => {
+    if (queueWatcher) clearInterval(queueWatcher)
+    for (const detach of detachFns.splice(0)) {
+      detach()
+    }
+    wsHub?.closeAll()
+    if (separateWsServer) {
+      separateWsServer.stop(true)
+      separateWsServer = null
+    }
+    server.stop(true)
+  }
+
   return {
     server,
     port: actualPort,
     host: config.host,
     wsUrl,
     broadcast: wsHub,
-    close: async (): Promise<void> => {
-      if (queueWatcher) clearInterval(queueWatcher)
-      for (const detach of detachFns.splice(0)) {
-        detach()
-      }
-      wsHub?.closeAll()
-      if (separateWsServer) {
-        separateWsServer.stop(true)
-        separateWsServer = null
-      }
-      server.stop(true)
-    },
+    close,
+    [Symbol.asyncDispose]: close,
   }
 }

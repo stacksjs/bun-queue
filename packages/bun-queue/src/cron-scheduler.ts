@@ -936,6 +936,10 @@ export class CronScheduler {
     this.activeSchedules.clear()
   }
 
+  [Symbol.dispose](): void {
+    this.stopAll()
+  }
+
   private getSchedulesSetKey(): string {
     return `${this.queue.keyPrefix}:cron:schedules`
   }

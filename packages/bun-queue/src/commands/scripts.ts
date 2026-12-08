@@ -47,6 +47,8 @@ export type ScriptName =
   | 'jobLog'
   | 'jobGetState'
   | 'busBatchRecordOutcome'
+  | 'dedupAcquire'
+  | 'checkQueueCapacity'
 
 export const BUNDLED_SCRIPTS: Record<ScriptName, BundledScript> = {
   /**
@@ -323,6 +325,10 @@ return claimed
     lua: `
 if redis.call('EXISTS', KEYS[3]) == 0 then
   return 0
+end
+
+if redis.call('HGET', KEYS[3], 'cancelled') == '1' then
+  return 2
 end
 
 local expectedToken = ARGV[3]
@@ -1222,6 +1228,15 @@ if leaseVal then
   end
 end
 
+if redis.call('HGET', KEYS[1], 'cancelled') == '1' then
+  return 'CANCELLED'
+end
+
+local expiresAt = tonumber(redis.call('HGET', KEYS[1], 'expiresAt'))
+if expiresAt and expiresAt > 0 and tonumber(claimedAt) > expiresAt then
+  return 'EXPIRED'
+end
+
 redis.call('HSET', KEYS[1], 'processedOn', claimedAt, 'heartbeatAt', claimedAt, 'leaseToken', leaseToken)
 return redis.call('HGETALL', KEYS[1])
 `.trim(),
@@ -1525,6 +1540,78 @@ if cap > 0 then
   end
 end
 return {}
+`.trim(),
+  },
+
+  /**
+   * Atomically acquire or check a deduplication key with optional TTL and debounce extension.
+   * KEYS[1] = dedup key
+   * ARGV[1] = candidateJobId
+   * ARGV[2] = ttlMs (0 = no TTL)
+   * ARGV[3] = extend ('1' or '0')
+   * Returns: { 1, candidateJobId } if acquired, or { 0, existingJobId } if duplicate
+   */
+  dedupAcquire: {
+    name: 'dedupAcquire',
+    numberOfKeys: 1,
+    lua: `
+local candidateId = ARGV[1]
+local ttlMs = math.floor(tonumber(ARGV[2]) or 0)
+local extend = ARGV[3] == '1'
+local existing = redis.call('GET', KEYS[1])
+if existing then
+  if extend and ttlMs > 0 then
+    redis.call('PEXPIRE', KEYS[1], ttlMs)
+  end
+  return { 0, existing }
+end
+if ttlMs > 0 then
+  redis.call('SET', KEYS[1], candidateId, 'PX', ttlMs)
+else
+  redis.call('SET', KEYS[1], candidateId)
+end
+return { 1, candidateId }
+`.trim(),
+  },
+
+  /**
+   * Atomically enforce maxQueueSize backpressure across waiting, prioritized, and delayed collections.
+   * KEYS[1] = waiting list
+   * KEYS[2] = prioritized zset
+   * KEYS[3] = delayed zset
+   * ARGV[1] = maxQueueSize
+   * ARGV[2] = policy ('reject' | 'dropOldest')
+   * Returns: { 1 } if allowed, { 0 } if rejected, or { 2, droppedJobId } if dropOldest evicted 1 job
+   */
+  checkQueueCapacity: {
+    name: 'checkQueueCapacity',
+    numberOfKeys: 3,
+    lua: `
+local maxSize = math.floor(tonumber(ARGV[1]) or 0)
+if maxSize <= 0 then
+  return { 1 }
+end
+local total = redis.call('LLEN', KEYS[1]) + redis.call('ZCARD', KEYS[2]) + redis.call('ZCARD', KEYS[3])
+if total < maxSize then
+  return { 1 }
+end
+if ARGV[2] == 'dropOldest' then
+  local w = redis.call('LPOP', KEYS[1])
+  if w then
+    return { 2, w }
+  end
+  local p = redis.call('ZRANGE', KEYS[2], -1, -1)
+  if #p > 0 then
+    redis.call('ZREM', KEYS[2], p[1])
+    return { 2, p[1] }
+  end
+  local d = redis.call('ZRANGE', KEYS[3], 0, 0)
+  if #d > 0 then
+    redis.call('ZREM', KEYS[3], d[1])
+    return { 2, d[1] }
+  end
+end
+return { 0 }
 `.trim(),
   },
 }

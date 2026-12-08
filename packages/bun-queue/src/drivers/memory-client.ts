@@ -620,6 +620,11 @@ export class MemoryStore {
       return idx === -1 ? null : idx
     },
 
+    llen: (key: string): number => {
+      const list = this.readType<CircularDeque>(key, 'list')
+      return list ? list.length : 0
+    },
+
     sadd: (key: string, ...members: string[]): number => {
       const set = this.requireType<Set<string>>(key, 'set', () => new Set())
       let added = 0

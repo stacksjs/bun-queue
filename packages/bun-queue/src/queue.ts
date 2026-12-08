@@ -4,7 +4,7 @@ import type { JobContract } from './job-base'
 import type { JobProcessor } from './job-processor'
 import type { MetricsData } from './metrics'
 import type { RateLimitResult } from './rate-limiter'
-import type { DeadLetterQueueOptions, JobOptions, JobStatus, LogLevel, QueueConfig } from './types'
+import type { DeadLetterQueueOptions, JobOptions, JobStatus, LogLevel, QueueConfig, QueueHooks, QueueOverflowPolicy } from './types'
 import type { InstanceInfo } from './work-coordinator'
 import { CleanupService } from './cleanup'
 import { scriptLoader } from './commands'
@@ -32,7 +32,7 @@ import {
   toError,
 } from './utils'
 import { WorkCoordinator } from './work-coordinator'
-import { LockContentionError, Worker } from './worker'
+import { JobCancelledError, LockContentionError, Worker } from './worker'
 
 export function serializeJobContract(
   job: JobContract,
@@ -53,6 +53,17 @@ export function serializeJobContract(
   }
 }
 
+export class QueueFullError extends Error {
+  readonly queueName: string
+  readonly maxQueueSize: number
+  constructor(queueName: string, maxQueueSize: number) {
+    super(`Queue "${queueName}" is full (maxQueueSize=${maxQueueSize})`)
+    this.name = 'QueueFullError'
+    this.queueName = queueName
+    this.maxQueueSize = maxQueueSize
+  }
+}
+
 export class Queue<T = any> {
   name: string
   prefix: string
@@ -62,6 +73,9 @@ export class Queue<T = any> {
   private readonly ownsRedisClient: boolean
   private readonly logLevel: LogLevel
   private readonly cleanupConfig: QueueConfig['cleanup']
+  private readonly maxQueueSize: number
+  private readonly overflowPolicy: QueueOverflowPolicy
+  private readonly hooks?: QueueHooks<T>
   private worker: Worker<T> | null = null
   private metrics: Metrics | null = null
   private cleanupService: CleanupService | null = null
@@ -97,6 +111,11 @@ export class Queue<T = any> {
     this.events = new JobEvents(name, this.logLevel)
     this.defaultJobOptions = options?.defaultJobOptions
     this.cleanupConfig = options?.cleanup ?? config.cleanup
+    this.maxQueueSize = options?.maxQueueSize && Number.isFinite(options.maxQueueSize) && options.maxQueueSize > 0
+      ? Math.floor(options.maxQueueSize)
+      : 0
+    this.overflowPolicy = options?.overflowPolicy ?? 'reject'
+    this.hooks = options?.hooks
     this.instanceId = options?.horizontalScaling?.instanceId || generateId()
 
     this.logger.setLevel(this.logLevel)
@@ -156,6 +175,10 @@ export class Queue<T = any> {
 
   isClosed(): boolean {
     return this.closed
+  }
+
+  getHooks(): QueueHooks<T> | undefined {
+    return this.hooks
   }
 
   /**
@@ -303,6 +326,16 @@ export class Queue<T = any> {
 
       const opts = mergeOptions(options, this.defaultJobOptions)
 
+      // Run optional onBeforeAdd hook (may inject traceparent/tracestate or metadata)
+      if (this.hooks?.onBeforeAdd) {
+        const trace = (opts.traceparent || opts.tracestate)
+          ? { traceparent: opts.traceparent, tracestate: opts.tracestate }
+          : {}
+        await this.hooks.onBeforeAdd({ queue: this.name, data, options: opts, trace })
+        if (trace.traceparent && !opts.traceparent) opts.traceparent = trace.traceparent
+        if (trace.tracestate && !opts.tracestate) opts.tracestate = trace.tracestate
+      }
+
       // Validate delay & serialize payload BEFORE consuming rate-limit tokens
       let delayMs = 0
       if (opts.delay !== undefined) {
@@ -316,11 +349,77 @@ export class Queue<T = any> {
       const jobId = opts.jobId || generateId()
       const jobKey = this.getJobKey(jobId)
 
+      // TTL-based deduplication / throttling / debouncing (atomic Lua)
+      let acquiredDedupKey: string | undefined
+      if (opts.deduplication?.id) {
+        const dedup = opts.deduplication
+        const dedupKey = `${this.keyPrefix}:dedup:${dedup.id}`
+        const dedupTtlMs = dedup.ttl !== undefined && Number.isFinite(dedup.ttl) && dedup.ttl > 0
+          ? Math.floor(dedup.ttl)
+          : 0
+        const res = await scriptLoader.execCommand(
+          this.redisClient,
+          'dedupAcquire',
+          [dedupKey],
+          [jobId, String(dedupTtlMs), dedup.extend ? '1' : '0'],
+        ) as [number, string]
+
+        const acquired = Array.isArray(res) && Number(res[0]) === 1
+        if (!acquired) {
+          const existingId = Array.isArray(res) && res[1] ? String(res[1]) : jobId
+          const existing = await this.getJob(existingId)
+          if (existing) {
+            if (dedup.replace) {
+              await existing.updateData(data)
+              if (delayMs > 0) {
+                const nextScore = Date.now() + delayMs
+                const inDelayed = await this.redisClient.send('ZSCORE', [this.getKey('delayed'), existingId])
+                if (inDelayed !== null && inDelayed !== undefined) {
+                  await this.redisClient.send('ZADD', [this.getKey('delayed'), String(nextScore), existingId])
+                }
+              }
+            }
+            return existing
+          }
+          // Throttle window active even though original job completed/removed -> suppress duplicate
+          const suppressed = new Job<T>(this, existingId)
+          suppressed.name = this.name
+          suppressed.data = data
+          suppressed.opts = opts
+          suppressed.timestamp = Date.now()
+          return suppressed
+        }
+        if (dedupTtlMs === 0) {
+          acquiredDedupKey = dedupKey
+        }
+      }
+
       // Avoid burning rate-limit tokens when an explicit duplicate jobId already exists
       if (opts.jobId) {
         const existing = await this.getJob(jobId)
         if (existing) {
           return existing
+        }
+      }
+
+      // Enforce maxQueueSize backpressure atomically before consuming rate limits or writing job
+      if (enqueue && this.maxQueueSize > 0) {
+        const capRes = await scriptLoader.execCommand(
+          this.redisClient,
+          'checkQueueCapacity',
+          [this.getKey('waiting'), this.getKey('prioritized'), this.getKey('delayed')],
+          [String(this.maxQueueSize), this.overflowPolicy],
+        ) as [number, string?]
+
+        const outcome = Array.isArray(capRes) ? Number(capRes[0]) : 1
+        if (outcome === 0) {
+          if (acquiredDedupKey) {
+            await scriptLoader.execCommand(this.redisClient, 'lockRelease', [acquiredDedupKey], [jobId]).catch(() => {})
+          }
+          throw new QueueFullError(this.name, this.maxQueueSize)
+        }
+        if (outcome === 2 && capRes[1]) {
+          await this.removeJob(String(capRes[1])).catch(() => {})
         }
       }
 
@@ -338,6 +437,20 @@ export class Queue<T = any> {
       }
 
       const timestamp = Date.now()
+      let expiresAt: number | undefined
+      if (opts.expiresAt !== undefined) {
+        if (!Number.isFinite(opts.expiresAt) || opts.expiresAt <= 0) {
+          throw new Error('Job expiresAt must be a positive finite epoch timestamp')
+        }
+        expiresAt = Math.floor(opts.expiresAt)
+      }
+      else if (opts.ttl !== undefined) {
+        if (!Number.isFinite(opts.ttl) || opts.ttl <= 0) {
+          throw new Error('Job ttl must be a positive finite number in milliseconds')
+        }
+        expiresAt = timestamp + Math.floor(opts.ttl)
+      }
+
       const dependencies = opts.dependsOn
         ? (Array.isArray(opts.dependsOn) ? opts.dependsOn : [opts.dependsOn])
         : undefined
@@ -371,6 +484,18 @@ export class Queue<T = any> {
       }
       if (dependencies && dependencies.length > 0) {
         fields.push('dependencies', JSON.stringify(dependencies))
+      }
+      if (expiresAt !== undefined) {
+        fields.push('expiresAt', String(expiresAt))
+      }
+      if (opts.traceparent) {
+        fields.push('traceparent', opts.traceparent)
+      }
+      if (opts.tracestate) {
+        fields.push('tracestate', opts.tracestate)
+      }
+      if (acquiredDedupKey) {
+        fields.push('dedupKey', acquiredDedupKey)
       }
 
       const hasDeps = Boolean(enqueue && dependencies && dependencies.length > 0)
@@ -496,6 +621,10 @@ export class Queue<T = any> {
       job.timestamp = timestamp
       job.attemptsMade = initialAttemptsMade
       job.dependencies = dependencies ? [...dependencies] : []
+      job.expiresAt = expiresAt
+      job.traceparent = opts.traceparent
+      job.tracestate = opts.tracestate
+      job.dedupKey = acquiredDedupKey
 
       this.events.emitJobAdded(jobId, this.name)
       if (this.metrics) {
@@ -602,8 +731,18 @@ export class Queue<T = any> {
     }
   }
 
+  private async releaseDedupKeyIfPresent(job: Job<T>): Promise<void> {
+    if (!job.dedupKey) return
+    await scriptLoader.execCommand(
+      this.redisClient,
+      'lockRelease',
+      [job.dedupKey],
+      [job.id],
+    ).catch(() => {})
+  }
+
   /**
-   * Internal callback invoked by Worker when a job succeeds (for metrics, unique lock release,
+   * Internal callback invoked by Worker when a job succeeds (for metrics, unique/dedup lock release,
    * cross-process Bus.batch tracking, cross-queue chains, and recurring cron/repeat jobs).
    */
   async onJobCompleted(job: Job<T>): Promise<void> {
@@ -611,6 +750,7 @@ export class Queue<T = any> {
     const waitMs = (job.processedOn && job.timestamp) ? Math.max(0, job.processedOn - job.timestamp) : undefined
     this.metrics?.trackJobCompleted(durationMs, waitMs)
     await this.releaseUniqueLockIfPresent(job)
+    await this.releaseDedupKeyIfPresent(job)
     await this.recordBusBatchIfPresent(job, false)
     await this.dispatchChainContinuationIfPresent(job)
     if (job.opts.repeat && this.cronScheduler) {
@@ -625,6 +765,7 @@ export class Queue<T = any> {
     const durationMs = (job.finishedOn && job.processedOn) ? Math.max(0, job.finishedOn - job.processedOn) : undefined
     this.metrics?.trackJobFailed(durationMs)
     await this.releaseUniqueLockIfPresent(job)
+    await this.releaseDedupKeyIfPresent(job)
     await this.recordBusBatchIfPresent(job, true)
     // Keep recurring cron/repeat schedules alive even after a single terminal failure
     if (job.opts.repeat && this.cronScheduler) {
@@ -632,6 +773,63 @@ export class Queue<T = any> {
         this.logger.warn(`Failed to schedule next repeat occurrence after failure for job ${job.id}: ${toError(err).message}`)
       })
     }
+  }
+
+  /**
+   * Cancel a pending or actively running job.
+   * - If active locally, immediately aborts its `AbortSignal`.
+   * - If active on another process, marks `cancelled=1` in Redis so its next heartbeat aborts it.
+   * - If queued (waiting, prioritized, delayed, paused, or dependency-wait), removes it from the queue
+   *   and transitions it to failed with `JobCancelledError`.
+   */
+  async cancelJob(jobId: string, reason = 'Job cancelled'): Promise<boolean> {
+    await this.ensureReady()
+    const job = await this.getJob(jobId)
+    if (!job) return false
+
+    const state = await job.getState()
+    if (state === 'completed' || state === 'failed' || state === 'unknown') {
+      return false
+    }
+
+    const jobKey = this.getJobKey(jobId)
+    await this.redisClient.send('HSET', [jobKey, 'cancelled', '1', 'cancelReason', reason])
+
+    if (state === 'active') {
+      this.worker?.cancelLocalJob(jobId, reason)
+      return true
+    }
+
+    await Promise.all([
+      this.redisClient.send('LREM', [this.getKey('waiting'), '0', jobId]),
+      this.redisClient.send('LREM', [this.getKey('paused'), '0', jobId]),
+      this.redisClient.send('ZREM', [this.getKey('prioritized'), jobId]),
+      this.redisClient.send('ZREM', [this.getKey('delayed'), jobId]),
+      this.redisClient.send('SREM', [this.getKey('dependency-wait'), jobId]),
+      this.redisClient.send('HDEL', [this.getKey('delayed-priorities'), jobId]),
+    ])
+
+    await job.moveToFailed(new JobCancelledError(reason))
+    await this.onJobFailed(job)
+    return true
+  }
+
+  /**
+   * Hydrate multiple jobs by ID in bounded parallel chunks, preserving positional alignment
+   * (returning `null` for missing IDs).
+   */
+  async getJobsBatch(jobIds: string[]): Promise<Array<Job<T> | null>> {
+    if (jobIds.length === 0) return []
+    const out: Array<Job<T> | null> = new Array(jobIds.length).fill(null)
+    const chunkSize = 50
+    for (let i = 0; i < jobIds.length; i += chunkSize) {
+      const slice = jobIds.slice(i, i + chunkSize)
+      const hydrated = await Promise.all(slice.map(id => this.getJob(id)))
+      for (let j = 0; j < hydrated.length; j++) {
+        out[i + j] = hydrated[j]
+      }
+    }
+    return out
   }
 
   /**
@@ -1650,5 +1848,9 @@ export class Queue<T = any> {
       await this.bulkRemove(jobClassIds)
       this.logger.info(`Cleared ${jobClassIds.length} job classes from queue ${this.name}`)
     }
+  }
+
+  async [Symbol.asyncDispose](): Promise<void> {
+    await this.close()
   }
 }

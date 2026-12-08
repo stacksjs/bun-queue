@@ -660,4 +660,8 @@ export class QueueWorker {
       isRunning: this.isRunning,
     }
   }
+
+  async [Symbol.asyncDispose](): Promise<void> {
+    await this.stop(0, { wait: true, close: true })
+  }
 }

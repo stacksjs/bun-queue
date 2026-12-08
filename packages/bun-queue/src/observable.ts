@@ -320,6 +320,10 @@ export class QueueObservable {
     this.logger.info('Closed all observables')
   }
 
+  async [Symbol.asyncDispose](): Promise<void> {
+    await this.closeAll()
+  }
+
   private getObservablesSetKey(): string {
     return `${this.prefix}:observables`
   }

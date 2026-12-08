@@ -1,5 +1,6 @@
 export { BatchProcessor } from './batch'
 export { type CleanupOptions, CleanupService } from './cleanup'
+export { BUNDLED_SCRIPTS, type BundledScript, ScriptLoader, scriptLoader, type ScriptName } from './commands'
 export { config, getConfig, resetConfig, setConfig } from './config'
 export { type CronJobOptions, type CronSchedule, type CronScheduleInfo, CronScheduler } from './cron-scheduler'
 export { DeadLetterQueue, type RepublishOptions } from './dead-letter-queue'
@@ -23,7 +24,7 @@ export {
   type QueuedClosure,
 } from './dispatch'
 export { DistributedLock, type FencedLockResult, type LockOptions } from './distributed-lock'
-export { DatabaseRedisClient, getDefaultMemoryStore, MemoryRedisClient, MemoryStore } from './drivers'
+export { DatabaseRedisClient, executeBundledScriptSync, getDefaultMemoryStore, MemoryRedisClient, MemoryStore } from './drivers'
 export { JobEvents } from './events'
 export {
   DatabaseFailedJobProvider,
@@ -34,6 +35,7 @@ export {
   type FailedJobProvider,
   RedisFailedJobProvider,
 } from './failed'
+export { type FlowJobNode, type FlowJobResult, FlowProducer, type FlowProducerOptions } from './flow-producer'
 export { QueueGroup } from './group'
 export { Job } from './job'
 export {
@@ -103,7 +105,7 @@ export {
 } from './middleware'
 export { type ObservableStats, QueueObservable } from './observable'
 export { PriorityQueue } from './priority-queue'
-export { Queue, serializeJobContract } from './queue'
+export { Queue, QueueFullError, serializeJobContract } from './queue'
 export {
   closeQueueManager,
   getQueueManager as getManager,
@@ -123,6 +125,7 @@ export {
   type Group,
   type GroupOptions,
   type Job as JobRecord,
+  type JobDeduplicationOptions,
   type JobOptions,
   type JobState,
   type JobStatus,
@@ -139,14 +142,31 @@ export {
   type QueueConnectionConfig,
   type QueueDriverName,
   type QueueEvents,
+  type QueueHooks,
   type QueueManagerConfig,
+  type QueueOverflowPolicy,
   type RateLimiter as RateLimiterConfig,
   type RedisClient,
   type RedisCompatibleDriverName,
+  type TraceContext,
 } from './types'
-export { backoffDelay, generateId, getKey, getRedisClient, normalizeHash, parseJob, resolveRedisUrl, scanKeys } from './utils'
+export {
+  backoffDelay,
+  decodePriorityFromScore,
+  encodePriorityScore,
+  generateId,
+  generateTraceparent,
+  getKey,
+  getRedisClient,
+  normalizeHash,
+  parseJob,
+  priorityScoreRange,
+  resolveRedisUrl,
+  scanKeys,
+  toError,
+} from './utils'
 export { type InstanceInfo, WorkCoordinator, type WorkCoordinatorOptions } from './work-coordinator'
-export { JobTimeoutError, LockContentionError, Worker } from './worker'
+export { JobCancelledError, JobExpiredError, JobTimeoutError, LockContentionError, Worker } from './worker'
 export {
   type QueueSchedulingStrategy,
   QueueWorker,

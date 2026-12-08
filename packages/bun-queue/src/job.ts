@@ -39,9 +39,14 @@ export class Job<T = any> {
   heartbeatAt?: number
   failedReason?: string
   dependencies?: string[]
+  expiresAt?: number
+  traceparent?: string
+  tracestate?: string
+  /** Internal dedup key for job-lifetime deduplication (released on completion/failure). */
+  dedupKey?: string
   /** Internal active lease token owned by the currently executing worker attempt. */
   leaseToken?: string
-  /** AbortSignal aborted on job timeout, lease loss, or forced worker shutdown. */
+  /** AbortSignal aborted on job timeout, lease loss, cancellation, or forced worker shutdown. */
   signal?: AbortSignal
 
   constructor(queue: Queue<T>, jobId: string) {
@@ -82,6 +87,10 @@ export class Job<T = any> {
     this.heartbeatAt = parsed.heartbeatAt
     this.failedReason = parsed.failedReason
     this.dependencies = parsed.dependencies
+    this.expiresAt = parsed.expiresAt
+    this.traceparent = parsed.traceparent
+    this.tracestate = parsed.tracestate
+    this.dedupKey = parsed.dedupKey
     return true
   }
 
@@ -100,12 +109,12 @@ export class Job<T = any> {
 
   /**
    * Prove the job's worker alive so the stalled-job checker leaves it running.
-   * Returns false when the job is no longer active, its hash was removed, or its lease was taken over.
+   * Returns `'alive'`, `'lost'` (lease/hash lost), or `'cancelled'` (marked cancelled in Redis).
    */
-  async heartbeat(leaseToken?: string): Promise<boolean> {
+  async heartbeatStatus(leaseToken?: string): Promise<'alive' | 'lost' | 'cancelled'> {
     const now = Date.now()
     const token = leaseToken ?? this.leaseToken ?? ''
-    const renewed = await scriptLoader.execCommand(
+    const renewed = Number(await scriptLoader.execCommand(
       this.queue.redisClient,
       'heartbeat',
       [
@@ -114,11 +123,36 @@ export class Job<T = any> {
         this.queue.getJobKey(this.id),
       ],
       [this.id, now.toString(), token],
-    )
-    if (Number(renewed) !== 1)
-      return false
+    ))
+    if (renewed === 2) return 'cancelled'
+    if (renewed !== 1) return 'lost'
     this.heartbeatAt = now
-    return true
+    return 'alive'
+  }
+
+  /**
+   * Prove the job's worker alive so the stalled-job checker leaves it running.
+   * Returns false when the job is no longer active, its hash was removed, or its lease was taken over.
+   */
+  async heartbeat(leaseToken?: string): Promise<boolean> {
+    return (await this.heartbeatStatus(leaseToken)) === 'alive'
+  }
+
+  /**
+   * Fetch return values for all prerequisite jobs listed in `this.dependencies` (useful for FlowProducer parent jobs).
+   */
+  async getChildrenValues<R = any>(): Promise<Record<string, R>> {
+    const depIds = this.dependencies ?? []
+    if (depIds.length === 0) return {}
+    const jobs = await this.queue.getJobsBatch(depIds)
+    const out: Record<string, R> = {}
+    for (let i = 0; i < depIds.length; i++) {
+      const child = jobs[i]
+      if (child) {
+        out[depIds[i]] = child.returnvalue as R
+      }
+    }
+    return out
   }
 
   /**
@@ -413,6 +447,10 @@ export class Job<T = any> {
     this.returnvalue = returnvalue
     this.failedReason = undefined
 
+    if (this.dedupKey) {
+      await scriptLoader.execCommand(this.queue.redisClient, 'lockRelease', [this.dedupKey], [this.id]).catch(() => {})
+    }
+
     if (this.queue.events) {
       this.queue.events.emitJobCompleted(this.id, returnvalue)
     }
@@ -475,6 +513,10 @@ export class Job<T = any> {
     this.failedReason = reason
     this.stacktrace = nextStacktrace
     this.attemptsMade = newAttempts || (this.attemptsMade + 1)
+
+    if (this.dedupKey) {
+      await scriptLoader.execCommand(this.queue.redisClient, 'lockRelease', [this.dedupKey], [this.id]).catch(() => {})
+    }
 
     if (this.queue.events) {
       this.queue.events.emitJobFailed(this.id, normalizedErr)

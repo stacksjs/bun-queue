@@ -13,6 +13,22 @@ export class JobTimeoutError extends Error {
   }
 }
 
+export class JobExpiredError extends Error {
+  readonly isTerminal = true
+  constructor(jobId: string) {
+    super(`Job ${jobId} expired before execution (TTL exceeded)`)
+    this.name = 'JobExpiredError'
+  }
+}
+
+export class JobCancelledError extends Error {
+  readonly isTerminal = true
+  constructor(reason = 'Job cancelled') {
+    super(reason)
+    this.name = 'JobCancelledError'
+  }
+}
+
 export class LockContentionError extends Error {
   constructor(jobId: string) {
     super(`Failed to acquire lock for job ${jobId}`)
@@ -301,6 +317,22 @@ export class Worker<T = any> {
           this.logger.warn(`Lease lost before starting job ${jobId}; aborting stale execution`)
           return
         }
+        if (raw === 'EXPIRED' || raw === 'CANCELLED') {
+          const terminalErr = raw === 'EXPIRED'
+            ? new JobExpiredError(jobId)
+            : new JobCancelledError('Job cancelled before start')
+          const currentJob = await this.queue.getJob(jobId)
+          if (!currentJob) {
+            await this.cleanupOrphanActive(jobId)
+            return
+          }
+          currentJob.leaseToken = leaseToken
+          const failed = await currentJob.moveToFailed(terminalErr, undefined, leaseToken)
+          if (failed && 'onJobFailed' in this.queue && typeof this.queue.onJobFailed === 'function') {
+            await this.queue.onJobFailed(currentJob)
+          }
+          return
+        }
 
         const jobObj = normalizeHash(raw)
         const loadedJob = new Job<T>(this.queue, jobId)
@@ -314,11 +346,63 @@ export class Worker<T = any> {
         loadedJob.heartbeatAt = claimedAt
         job = loadedJob
 
-        const result = await this.runWithHeartbeatAndTimeout(loadedJob)
+        const hooks = typeof this.queue.getHooks === 'function' ? this.queue.getHooks() : undefined
+        const trace = (loadedJob.traceparent || loadedJob.tracestate)
+          ? { traceparent: loadedJob.traceparent, tracestate: loadedJob.tracestate }
+          : undefined
+
+        if (hooks?.onBeforeProcess) {
+          try {
+            await hooks.onBeforeProcess({ job: loadedJob, queue: this.queue.name, trace })
+          }
+          catch (hookErr) {
+            this.logger.warn(`onBeforeProcess hook error for job ${jobId}: ${toError(hookErr).message}`)
+          }
+        }
+
+        const startedAt = Date.now()
+        let result: any
+        try {
+          result = await this.runWithHeartbeatAndTimeout(loadedJob)
+        }
+        catch (handlerErr) {
+          if (hooks?.onError) {
+            try {
+              await hooks.onError({
+                job: loadedJob,
+                queue: this.queue.name,
+                error: toError(handlerErr),
+                durationMs: Date.now() - startedAt,
+                trace,
+              })
+            }
+            catch (hookErr) {
+              this.logger.warn(`onError hook error for job ${jobId}: ${toError(hookErr).message}`)
+            }
+          }
+          throw handlerErr
+        }
+
         const completed = await loadedJob.moveToCompleted(result, leaseToken)
 
-        if (completed && 'onJobCompleted' in this.queue && typeof this.queue.onJobCompleted === 'function') {
-          await this.queue.onJobCompleted(loadedJob)
+        if (completed) {
+          if (hooks?.onAfterProcess) {
+            try {
+              await hooks.onAfterProcess({
+                job: loadedJob,
+                queue: this.queue.name,
+                result,
+                durationMs: Date.now() - startedAt,
+                trace,
+              })
+            }
+            catch (hookErr) {
+              this.logger.warn(`onAfterProcess hook error for job ${jobId}: ${toError(hookErr).message}`)
+            }
+          }
+          if ('onJobCompleted' in this.queue && typeof this.queue.onJobCompleted === 'function') {
+            await this.queue.onJobCompleted(loadedJob)
+          }
         }
       }
       catch (rawErr) {
@@ -469,25 +553,33 @@ export class Worker<T = any> {
     // Clamp beatInterval below lease/2 so short leases (e.g. 50-150ms) still heartbeat in time
     const beatInterval = Math.max(10, Math.min(Math.max(10, Math.floor(lease / 2)), Math.floor(lease / 3) || 10))
     let beatInFlight = false
-    let rejectLeaseLost: ((_err: Error) => void) | null = null
-    const leaseLostPromise = new Promise<never>((_, reject) => {
-      rejectLeaseLost = reject
+    let rejectAbort: ((_err: Error) => void) | null = null
+    const abortRacePromise = new Promise<never>((_, reject) => {
+      rejectAbort = reject
     })
-    // Prevent unhandled rejection if handler completes before lease loss
-    leaseLostPromise.catch(() => {})
+    // Prevent unhandled rejection if handler completes before lease loss / cancellation
+    abortRacePromise.catch(() => {})
+
+    const onExternalAbort = (): void => {
+      const reason = abortController.signal.reason
+      rejectAbort?.(reason instanceof Error ? reason : new JobCancelledError(typeof reason === 'string' ? reason : 'Job cancelled'))
+    }
+    abortController.signal.addEventListener('abort', onExternalAbort, { once: true })
 
     let beatTimer: ReturnType<typeof setInterval> | null = setInterval(() => {
       if (beatInFlight) return
       beatInFlight = true
-      job.heartbeat(job.leaseToken).then((alive) => {
-        if (!alive) {
+      job.heartbeatStatus(job.leaseToken).then((status) => {
+        if (status !== 'alive') {
           if (beatTimer) {
             clearInterval(beatTimer)
             beatTimer = null
           }
-          const lossErr = new LockContentionError(job.id)
-          abortController.abort(lossErr)
-          rejectLeaseLost?.(lossErr)
+          const abortErr = status === 'cancelled'
+            ? new JobCancelledError('Job cancelled')
+            : new LockContentionError(job.id)
+          abortController.abort(abortErr)
+          rejectAbort?.(abortErr)
         }
       }).catch((error) => {
         this.logger.warn(`Heartbeat for job ${job.id} failed: ${toError(error).message}`)
@@ -504,7 +596,7 @@ export class Worker<T = any> {
     let timeoutHandle: ReturnType<typeof setTimeout> | null = null
 
     try {
-      const racers: Array<Promise<any>> = [this.handler(job, abortController.signal), leaseLostPromise]
+      const racers: Array<Promise<any>> = [this.handler(job, abortController.signal), abortRacePromise]
       if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
         const timeoutPromise = new Promise<never>((_, reject) => {
           timeoutHandle = setTimeout(() => {
@@ -521,6 +613,7 @@ export class Worker<T = any> {
       return await Promise.race(racers)
     }
     finally {
+      abortController.signal.removeEventListener('abort', onExternalAbort)
       // Identity-guarded deletion prevents attempt #1 from deleting attempt #2's AbortController
       if (this.activeControllers.get(job.id) === abortController) {
         this.activeControllers.delete(job.id)
@@ -537,6 +630,18 @@ export class Worker<T = any> {
   }
 
   /**
+   * Abort an active job currently executing on this local worker instance.
+   */
+  cancelLocalJob(jobId: string, reason = 'Job cancelled'): boolean {
+    const controller = this.activeControllers.get(jobId)
+    if (!controller) return false
+    if (!controller.signal.aborted) {
+      controller.abort(new JobCancelledError(reason))
+    }
+    return true
+  }
+
+  /**
    * Adjust the concurrency level dynamically.
    */
   adjustConcurrency(newConcurrency: number): void {
@@ -547,5 +652,9 @@ export class Worker<T = any> {
     if (this.running && this.processing.size < this.concurrency) {
       this.wake()
     }
+  }
+
+  async [Symbol.asyncDispose](): Promise<void> {
+    await this.stop()
   }
 }

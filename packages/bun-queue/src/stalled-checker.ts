@@ -227,6 +227,10 @@ class StalledJobChecker {
       this.logger.error(`Error checking stalled jobs: ${(error as Error).message}`)
     }
   }
+
+  async [Symbol.asyncDispose](): Promise<void> {
+    await this.stop()
+  }
 }
 
 export { StalledJobChecker }

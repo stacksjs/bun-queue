@@ -15,6 +15,31 @@ export interface LogEntry {
 
 export type LogSink = (entry: LogEntry) => void
 
+export type QueueOverflowPolicy = 'reject' | 'dropOldest'
+
+export interface TraceContext {
+  traceparent?: string
+  tracestate?: string
+}
+
+export interface JobDeduplicationOptions {
+  /** Deduplication key identifier (scoped per queue). */
+  id: string
+  /** Optional TTL in milliseconds for the dedup window (omit for job-lifetime dedup). */
+  ttl?: number
+  /** Extend the dedup TTL whenever a duplicate enqueue arrives (debounce mode). */
+  extend?: boolean
+  /** Replace the existing job's payload (and delay if delayed) on duplicate enqueue. */
+  replace?: boolean
+}
+
+export interface QueueHooks<T = any> {
+  onBeforeAdd?: (ctx: { queue: string, data: T, options: JobOptions, trace?: TraceContext }) => void | Promise<void>
+  onBeforeProcess?: (ctx: { job: any, queue: string, trace?: TraceContext }) => void | Promise<void>
+  onAfterProcess?: (ctx: { job: any, queue: string, result: any, durationMs: number, trace?: TraceContext }) => void | Promise<void>
+  onError?: (ctx: { job: any, queue: string, error: Error, durationMs: number, trace?: TraceContext }) => void | Promise<void>
+}
+
 export interface QueueConfig {
   driver?: QueueDriverName
   verbose?: boolean
@@ -77,6 +102,12 @@ export interface QueueConfig {
   stalledThreshold?: number
   distributedLock?: boolean
   defaultDeadLetterOptions?: DeadLetterQueueOptions
+  /** Maximum number of pending jobs (waiting + prioritized + delayed) before applying `overflowPolicy`. */
+  maxQueueSize?: number
+  /** Backpressure strategy when `maxQueueSize` is reached: `'reject'` (default) or `'dropOldest'`. */
+  overflowPolicy?: QueueOverflowPolicy
+  /** OpenTelemetry-friendly lifecycle hooks for tracing, metrics, and auditing. */
+  hooks?: QueueHooks<any>
   horizontalScaling?: {
     enabled?: boolean
     instanceId?: string
@@ -182,6 +213,16 @@ export interface JobOptions {
    * returned to the queue. The worker heartbeats it at a third of this.
    */
   lease?: number
+  /** Relative expiration TTL in milliseconds from enqueue time; expired jobs are not executed. */
+  ttl?: number
+  /** Absolute expiration deadline (epoch ms); jobs claimed after this timestamp fail as expired. */
+  expiresAt?: number
+  /** TTL-based job deduplication / throttling / debouncing configuration. */
+  deduplication?: JobDeduplicationOptions
+  /** W3C Trace Context `traceparent` header propagated from producer to worker & child jobs. */
+  traceparent?: string
+  /** Optional W3C Trace Context `tracestate` header. */
+  tracestate?: string
 }
 
 export interface RateLimiter {
@@ -208,6 +249,9 @@ export interface Job<T = any> {
   failedReason?: string
   dependencies?: string[]
   stalledCount?: number
+  expiresAt?: number
+  traceparent?: string
+  tracestate?: string
 }
 
 export interface QueueEvents {

@@ -440,4 +440,8 @@ export class LeaderElection {
   private getTermKey(): string {
     return `${this.keyPrefix}:term`
   }
+
+  async [Symbol.asyncDispose](): Promise<void> {
+    await this.stop()
+  }
 }
