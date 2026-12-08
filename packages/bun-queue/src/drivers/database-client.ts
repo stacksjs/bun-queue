@@ -1,3 +1,4 @@
+import type { Statement } from 'bun:sqlite'
 import type { LocalScriptExecutor } from '../commands/script-loader'
 import type { ScriptName } from '../commands/scripts'
 import type { SyncRedisOps } from './script-executor'
@@ -5,6 +6,12 @@ import { Database } from 'bun:sqlite'
 import { executeBundledScriptSync } from './script-executor'
 
 type EntryType = 'string' | 'hash' | 'list' | 'set' | 'zset'
+
+const INTEGER_RE = /^-?\d+$/
+
+function compareBinary(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0
+}
 
 function globToRegExp(pattern: string): RegExp {
   let regex = '^'
@@ -23,6 +30,10 @@ function wrongTypeError(): Error {
   return new Error('WRONGTYPE Operation against a key holding the wrong kind of value')
 }
 
+function invalidExpireError(): Error {
+  return new Error('ERR invalid expire time in \'set\' command')
+}
+
 function sanitizeTablePrefix(name: string): string {
   const cleaned = name.replace(/[^a-zA-Z0-9_]/g, '_')
   if (!cleaned || /^\d/.test(cleaned)) {
@@ -31,15 +42,39 @@ function sanitizeTablePrefix(name: string): string {
   return cleaned
 }
 
+function toNullProto<T extends Record<string, any>>(obj: T): T {
+  const out = Object.create(null) as T
+  for (const [k, v] of Object.entries(obj)) {
+    out[k as keyof T] = v
+  }
+  return out
+}
+
+interface KvRow {
+  t: EntryType
+  v: string
+  expires_at: number | null
+}
+
 /**
  * ACID SQLite-backed RedisClient-compatible driver using `bun:sqlite`.
- * Executes bundled scripts inside real SQLite transactions with WAL mode.
+ * Uses cached prepared statements, `busy_timeout`, WAL mode, `BEGIN IMMEDIATE`
+ * transactions, and prototype-safe JSON decoding.
  */
 export class DatabaseRedisClient implements LocalScriptExecutor {
   connected = true
   private readonly db: Database
   private readonly table: string
   private readonly ownsDb: boolean
+  private readonly stmtGet: Statement<KvRow, [string]>
+  private readonly stmtPut: Statement<unknown, [string, EntryType, string, number | null]>
+  private readonly stmtDel: Statement<unknown, [string]>
+  private readonly stmtUpdateExp: Statement<unknown, [number, string]>
+  private readonly stmtAllKeys: Statement<{ k: string, expires_at: number | null }, []>
+  private readonly stmtScanPage: Statement<{ k: string, expires_at: number | null }, [string, number, number]>
+  private readonly stmtPurgeExpired: Statement<unknown, [number]>
+  private readonly runTxImmediate: <T>(fn: () => T) => T
+  private writeCounter = 0
 
   constructor(options: { path?: string, table?: string, db?: Database } = {}) {
     this.table = sanitizeTablePrefix(options.table || 'bun_queue_kv')
@@ -56,6 +91,8 @@ export class DatabaseRedisClient implements LocalScriptExecutor {
       }
     }
 
+    this.db.run('PRAGMA busy_timeout = 5000;')
+
     this.db.run(`
       CREATE TABLE IF NOT EXISTS ${this.table} (
         k TEXT PRIMARY KEY,
@@ -64,6 +101,40 @@ export class DatabaseRedisClient implements LocalScriptExecutor {
         expires_at INTEGER
       )
     `)
+    this.db.run(`
+      CREATE INDEX IF NOT EXISTS idx_${this.table}_expires
+      ON ${this.table}(expires_at) WHERE expires_at IS NOT NULL
+    `)
+
+    this.stmtGet = this.db.prepare<KvRow, [string]>(
+      `SELECT t, v, expires_at FROM ${this.table} WHERE k = ?`,
+    )
+    this.stmtPut = this.db.prepare<unknown, [string, EntryType, string, number | null]>(
+      `INSERT INTO ${this.table} (k, t, v, expires_at) VALUES (?, ?, ?, ?)
+      ON CONFLICT(k) DO UPDATE SET t = excluded.t, v = excluded.v, expires_at = excluded.expires_at`,
+    )
+    this.stmtDel = this.db.prepare<unknown, [string]>(
+      `DELETE FROM ${this.table} WHERE k = ?`,
+    )
+    this.stmtUpdateExp = this.db.prepare<unknown, [number, string]>(
+      `UPDATE ${this.table} SET expires_at = ? WHERE k = ?`,
+    )
+    this.stmtAllKeys = this.db.prepare<{ k: string, expires_at: number | null }, []>(
+      `SELECT k, expires_at FROM ${this.table}`,
+    )
+    this.stmtScanPage = this.db.prepare<{ k: string, expires_at: number | null }, [string, number, number]>(
+      `SELECT k, expires_at FROM ${this.table} WHERE k GLOB ? ORDER BY k LIMIT ? OFFSET ?`,
+    )
+    this.stmtPurgeExpired = this.db.prepare<unknown, [number]>(
+      `DELETE FROM ${this.table} WHERE expires_at IS NOT NULL AND expires_at <= ?`,
+    )
+
+    const tx = this.db.transaction((fn: () => any) => fn())
+    this.runTxImmediate = <T>(fn: () => T): T => tx.immediate(fn) as T
+  }
+
+  getDatabase(): Database {
+    return this.db
   }
 
   close(): void {
@@ -73,28 +144,31 @@ export class DatabaseRedisClient implements LocalScriptExecutor {
     }
   }
 
-  private getRow(key: string): { t: EntryType, v: string, expires_at: number | null } | null {
-    const row = this.db.query(`SELECT t, v, expires_at FROM ${this.table} WHERE k = ?`).get(key) as
-      | { t: EntryType, v: string, expires_at: number | null }
-      | null
+  private maybePurgeExpired(): void {
+    this.writeCounter += 1
+    if ((this.writeCounter & 255) === 0) {
+      this.stmtPurgeExpired.run(Date.now())
+    }
+  }
+
+  private getRow(key: string): KvRow | null {
+    const row = this.stmtGet.get(key)
     if (!row) return null
     if (row.expires_at !== null && Date.now() >= row.expires_at) {
-      this.db.query(`DELETE FROM ${this.table} WHERE k = ?`).run(key)
+      this.stmtDel.run(key)
       return null
     }
     return row
   }
 
   private putRow(key: string, type: EntryType, value: unknown, expiresAt: number | null = null): void {
+    this.maybePurgeExpired()
     const serialized = type === 'string' ? String(value) : JSON.stringify(value)
-    this.db.query(
-      `INSERT INTO ${this.table} (k, t, v, expires_at) VALUES (?, ?, ?, ?)
-      ON CONFLICT(k) DO UPDATE SET t = excluded.t, v = excluded.v, expires_at = excluded.expires_at`,
-    ).run(key, type, serialized, expiresAt)
+    this.stmtPut.run(key, type, serialized, expiresAt)
   }
 
   private deleteRow(key: string): number {
-    const res = this.db.query(`DELETE FROM ${this.table} WHERE k = ?`).run(key)
+    const res = this.stmtDel.run(key)
     return res.changes
   }
 
@@ -102,7 +176,16 @@ export class DatabaseRedisClient implements LocalScriptExecutor {
     const row = this.getRow(key)
     if (!row) return null
     if (row.t !== expected) throw wrongTypeError()
-    const value = expected === 'string' ? (row.v as unknown as T) : (JSON.parse(row.v) as T)
+    let value: T
+    if (expected === 'string') {
+      value = row.v as unknown as T
+    }
+    else if (expected === 'hash' || expected === 'zset') {
+      value = toNullProto(JSON.parse(row.v)) as T
+    }
+    else {
+      value = JSON.parse(row.v) as T
+    }
     return { value, expiresAt: row.expires_at }
   }
 
@@ -113,16 +196,18 @@ export class DatabaseRedisClient implements LocalScriptExecutor {
     },
 
     set: (key: string, value: string, opts?: { nx?: boolean, px?: number, ex?: number }): 'OK' | null => {
+      if (opts?.px !== undefined && (!Number.isFinite(opts.px) || opts.px <= 0)) {
+        throw invalidExpireError()
+      }
+      if (opts?.ex !== undefined && (!Number.isFinite(opts.ex) || opts.ex <= 0)) {
+        throw invalidExpireError()
+      }
       if (opts?.nx && this.getRow(key) !== null) return null
       const expiresAt = opts?.px !== undefined
         ? Date.now() + opts.px
         : opts?.ex !== undefined
           ? Date.now() + opts.ex * 1000
           : null
-      if (expiresAt !== null && expiresAt <= Date.now()) {
-        this.deleteRow(key)
-        return 'OK'
-      }
       this.putRow(key, 'string', String(value), expiresAt)
       return 'OK'
     },
@@ -137,8 +222,16 @@ export class DatabaseRedisClient implements LocalScriptExecutor {
 
     incr: (key: string): number => {
       const parsed = this.readParsed<string>(key, 'string')
-      const num = parsed ? Number.parseInt(parsed.value, 10) : 0
-      if (Number.isNaN(num)) throw new Error('ERR value is not an integer or out of range')
+      let num = 0
+      if (parsed) {
+        if (!INTEGER_RE.test(parsed.value)) {
+          throw new Error('ERR value is not an integer or out of range')
+        }
+        num = Number(parsed.value)
+        if (!Number.isSafeInteger(num)) {
+          throw new Error('ERR value is not an integer or out of range')
+        }
+      }
       const next = num + 1
       this.putRow(key, 'string', String(next), parsed?.expiresAt ?? null)
       return next
@@ -151,7 +244,7 @@ export class DatabaseRedisClient implements LocalScriptExecutor {
         this.deleteRow(key)
         return 1
       }
-      this.db.query(`UPDATE ${this.table} SET expires_at = ? WHERE k = ?`).run(Date.now() + seconds * 1000, key)
+      this.stmtUpdateExp.run(Date.now() + seconds * 1000, key)
       return 1
     },
 
@@ -162,23 +255,29 @@ export class DatabaseRedisClient implements LocalScriptExecutor {
         this.deleteRow(key)
         return 1
       }
-      this.db.query(`UPDATE ${this.table} SET expires_at = ? WHERE k = ?`).run(Date.now() + ms, key)
+      this.stmtUpdateExp.run(Date.now() + ms, key)
       return 1
     },
 
     hget: (key: string, field: string): string | null => {
       const parsed = this.readParsed<Record<string, string>>(key, 'hash')
-      return parsed?.value[field] ?? null
+      if (!parsed || !Object.hasOwn(parsed.value, field)) return null
+      return parsed.value[field]
+    },
+
+    hexists: (key: string, field: string): number => {
+      const parsed = this.readParsed<Record<string, string>>(key, 'hash')
+      return parsed && Object.hasOwn(parsed.value, field) ? 1 : 0
     },
 
     hset: (key: string, ...fieldValues: string[]): number => {
       const parsed = this.readParsed<Record<string, string>>(key, 'hash')
-      const obj = parsed ? parsed.value : {}
+      const obj = parsed ? parsed.value : (Object.create(null) as Record<string, string>)
       let added = 0
       for (let i = 0; i < fieldValues.length; i += 2) {
         const field = String(fieldValues[i])
         const value = String(fieldValues[i + 1] ?? '')
-        if (!(field in obj)) added += 1
+        if (!Object.hasOwn(obj, field)) added += 1
         obj[field] = value
       }
       this.putRow(key, 'hash', obj, parsed?.expiresAt ?? null)
@@ -190,7 +289,7 @@ export class DatabaseRedisClient implements LocalScriptExecutor {
       if (!parsed) return 0
       let deleted = 0
       for (const f of fields) {
-        if (f in parsed.value) {
+        if (Object.hasOwn(parsed.value, f)) {
           delete parsed.value[f]
           deleted += 1
         }
@@ -202,9 +301,18 @@ export class DatabaseRedisClient implements LocalScriptExecutor {
 
     hincrby: (key: string, field: string, increment: number): number => {
       const parsed = this.readParsed<Record<string, string>>(key, 'hash')
-      const obj = parsed ? parsed.value : {}
-      const num = obj[field] !== undefined ? Number.parseInt(obj[field], 10) : 0
-      if (Number.isNaN(num)) throw new Error('ERR hash value is not an integer')
+      const obj = parsed ? parsed.value : (Object.create(null) as Record<string, string>)
+      let num = 0
+      if (Object.hasOwn(obj, field)) {
+        const raw = obj[field]
+        if (!INTEGER_RE.test(raw)) {
+          throw new Error('ERR hash value is not an integer')
+        }
+        num = Number(raw)
+        if (!Number.isSafeInteger(num)) {
+          throw new Error('ERR hash value is not an integer')
+        }
+      }
       const next = num + increment
       obj[field] = String(next)
       this.putRow(key, 'hash', obj, parsed?.expiresAt ?? null)
@@ -354,9 +462,9 @@ export class DatabaseRedisClient implements LocalScriptExecutor {
 
     zadd: (key: string, score: number, member: string): number => {
       const parsed = this.readParsed<Record<string, number>>(key, 'zset')
-      const map = parsed ? parsed.value : {}
+      const map = parsed ? parsed.value : (Object.create(null) as Record<string, number>)
       const m = String(member)
-      const isNew = !(m in map)
+      const isNew = !Object.hasOwn(map, m)
       map[m] = score
       this.putRow(key, 'zset', map, parsed?.expiresAt ?? null)
       return isNew ? 1 : 0
@@ -368,7 +476,7 @@ export class DatabaseRedisClient implements LocalScriptExecutor {
       let removed = 0
       for (const m of members) {
         const s = String(m)
-        if (s in parsed.value) {
+        if (Object.hasOwn(parsed.value, s)) {
           delete parsed.value[s]
           removed += 1
         }
@@ -381,8 +489,9 @@ export class DatabaseRedisClient implements LocalScriptExecutor {
     zscore: (key: string, member: string): string | null => {
       const parsed = this.readParsed<Record<string, number>>(key, 'zset')
       if (!parsed) return null
-      const score = parsed.value[String(member)]
-      return score === undefined ? null : String(score)
+      const m = String(member)
+      if (!Object.hasOwn(parsed.value, m)) return null
+      return String(parsed.value[m])
     },
 
     zcard: (key: string): number => {
@@ -393,7 +502,7 @@ export class DatabaseRedisClient implements LocalScriptExecutor {
     zrange: (key: string, start: number, stop: number, withScores = false): string[] => {
       const parsed = this.readParsed<Record<string, number>>(key, 'zset')
       if (!parsed) return []
-      const sorted = Object.entries(parsed.value).sort((a, b) => (a[1] - b[1]) || a[0].localeCompare(b[0]))
+      const sorted = Object.entries(parsed.value).sort((a, b) => (a[1] - b[1]) || compareBinary(a[0], b[0]))
       const len = sorted.length
       let s = start < 0 ? len + start : start
       let e = stop < 0 ? len + stop : stop
@@ -413,7 +522,7 @@ export class DatabaseRedisClient implements LocalScriptExecutor {
       if (!parsed) return []
       const matched = Object.entries(parsed.value)
         .filter(([, score]) => score >= min && score <= max)
-        .sort((a, b) => (a[1] - b[1]) || a[0].localeCompare(b[0]))
+        .sort((a, b) => (a[1] - b[1]) || compareBinary(a[0], b[0]))
         .map(([member]) => member)
       if (limit) return matched.slice(limit.offset, limit.offset + limit.count)
       return matched
@@ -465,23 +574,22 @@ export class DatabaseRedisClient implements LocalScriptExecutor {
   }
 
   async keys(pattern: string): Promise<string[]> {
-    const re = globToRegExp(pattern)
+    const re = pattern === '*' ? null : globToRegExp(pattern)
     const now = Date.now()
-    const rows = this.db.query(`SELECT k, expires_at FROM ${this.table}`).all() as Array<{ k: string, expires_at: number | null }>
+    const rows = this.stmtAllKeys.all()
     const out: string[] = []
     for (const row of rows) {
       if (row.expires_at !== null && now >= row.expires_at) {
         this.deleteRow(row.k)
         continue
       }
-      if (re.test(row.k)) out.push(row.k)
+      if (!re || re.test(row.k)) out.push(row.k)
     }
     return out
   }
 
   async execBundledScript(name: ScriptName, keys: string[], args: string[]): Promise<any> {
-    const run = this.db.transaction(() => executeBundledScriptSync(this.ops, name, keys, args))
-    return run()
+    return this.runTxImmediate(() => executeBundledScriptSync(this.ops, name, keys, args))
   }
 
   async send(command: string, args: string[] = []): Promise<any> {
@@ -506,8 +614,11 @@ export class DatabaseRedisClient implements LocalScriptExecutor {
       case 'DEL':
       case 'UNLINK':
         return ops.del(...args)
-      case 'EXISTS':
-        return ops.exists(args[0])
+      case 'EXISTS': {
+        let count = 0
+        for (const k of args) count += ops.exists(k)
+        return count
+      }
       case 'INCR':
         return ops.incr(args[0])
       case 'EXPIRE':
@@ -516,6 +627,8 @@ export class DatabaseRedisClient implements LocalScriptExecutor {
         return ops.pexpire(args[0], Number(args[1]))
       case 'HGET':
         return ops.hget(args[0], args[1])
+      case 'HEXISTS':
+        return ops.hexists(args[0], args[1])
       case 'HSET':
       case 'HMSET':
         return ops.hset(args[0], ...args.slice(1))
@@ -598,17 +711,28 @@ export class DatabaseRedisClient implements LocalScriptExecutor {
         return this.keys(args[0] || '*')
       case 'SCAN': {
         const cursor = Number(args[0] || 0)
-        let match: string | undefined
+        let match = '*'
         let count = 100
         for (let i = 1; i < args.length; i++) {
           const flag = args[i].toUpperCase()
-          if (flag === 'MATCH') match = args[++i]
-          else if (flag === 'COUNT') count = Number(args[++i])
+          if (flag === 'MATCH') match = args[++i] || '*'
+          else if (flag === 'COUNT') count = Math.max(1, Number(args[++i]) || 100)
         }
-        const all = await this.keys(match || '*')
-        const slice = all.slice(cursor, cursor + count)
-        const nextCursor = cursor + count >= all.length ? '0' : String(cursor + count)
-        return [nextCursor, slice]
+        const now = Date.now()
+        // Fetch count + 1 to detect whether more rows remain without a full table scan
+        const rows = this.stmtScanPage.all(match, count + 1, cursor)
+        const hasMore = rows.length > count
+        const page = hasMore ? rows.slice(0, count) : rows
+        const out: string[] = []
+        for (const row of page) {
+          if (row.expires_at !== null && now >= row.expires_at) {
+            this.deleteRow(row.k)
+            continue
+          }
+          out.push(row.k)
+        }
+        const nextCursor = hasMore ? String(cursor + count) : '0'
+        return [nextCursor, out]
       }
       default:
         throw new Error(`DatabaseRedisClient: unsupported command "${command}"`)

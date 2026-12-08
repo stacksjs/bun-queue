@@ -5,10 +5,10 @@ import { executeBundledScriptSync } from './script-executor'
 
 type EntryType = 'string' | 'hash' | 'list' | 'set' | 'zset'
 
-interface StoreEntry {
-  type: EntryType
-  value: any
-  expiresAt?: number
+const INTEGER_RE = /^-?\d+$/
+
+function compareBinary(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0
 }
 
 function globToRegExp(pattern: string): RegExp {
@@ -28,28 +28,303 @@ function wrongTypeError(): Error {
   return new Error('WRONGTYPE Operation against a key holding the wrong kind of value')
 }
 
+function invalidExpireError(): Error {
+  return new Error('ERR invalid expire time in \'set\' command')
+}
+
 /**
- * Shared in-memory Redis-compatible backing store with strict type checking
- * and millisecond-accurate TTL expiry.
+ * Circular-buffer deque providing O(1) pushFront/pushBack/popFront/popBack
+ * for Redis list operations.
+ */
+class CircularDeque {
+  private buf: Array<string | undefined>
+  private head = 0
+  private tail = 0
+  private count = 0
+
+  constructor(initialCapacity = 16) {
+    this.buf = Array.from({ length: initialCapacity })
+  }
+
+  get length(): number {
+    return this.count
+  }
+
+  private grow(): void {
+    const oldCap = this.buf.length
+    const nextCap = oldCap * 2
+    const next = Array.from<string | undefined>({ length: nextCap })
+    for (let i = 0; i < this.count; i++) {
+      next[i] = this.buf[(this.head + i) & (oldCap - 1)]
+    }
+    this.buf = next
+    this.head = 0
+    this.tail = this.count
+  }
+
+  pushFront(val: string): void {
+    if (this.count === this.buf.length) this.grow()
+    const mask = this.buf.length - 1
+    this.head = (this.head - 1) & mask
+    this.buf[this.head] = val
+    this.count += 1
+  }
+
+  pushBack(val: string): void {
+    if (this.count === this.buf.length) this.grow()
+    const mask = this.buf.length - 1
+    this.buf[this.tail] = val
+    this.tail = (this.tail + 1) & mask
+    this.count += 1
+  }
+
+  popFront(): string | null {
+    if (this.count === 0) return null
+    const mask = this.buf.length - 1
+    const val = this.buf[this.head]!
+    this.buf[this.head] = undefined
+    this.head = (this.head + 1) & mask
+    this.count -= 1
+    return val
+  }
+
+  popBack(): string | null {
+    if (this.count === 0) return null
+    const mask = this.buf.length - 1
+    this.tail = (this.tail - 1) & mask
+    const val = this.buf[this.tail]!
+    this.buf[this.tail] = undefined
+    this.count -= 1
+    return val
+  }
+
+  at(index: number): string {
+    const mask = this.buf.length - 1
+    return this.buf[(this.head + index) & mask]!
+  }
+
+  slice(start: number, endInclusive: number): string[] {
+    const len = this.count
+    if (len === 0) return []
+    let s = start < 0 ? len + start : start
+    let e = endInclusive < 0 ? len + endInclusive : endInclusive
+    if (s < 0) s = 0
+    if (e >= len) e = len - 1
+    if (s > e || s >= len) return []
+    const out: string[] = Array.from({ length: e - s + 1 })
+    const mask = this.buf.length - 1
+    for (let i = s; i <= e; i++) {
+      out[i - s] = this.buf[(this.head + i) & mask]!
+    }
+    return out
+  }
+
+  indexOf(target: string): number {
+    const mask = this.buf.length - 1
+    for (let i = 0; i < this.count; i++) {
+      if (this.buf[(this.head + i) & mask] === target) return i
+    }
+    return -1
+  }
+
+  remove(count: number, target: string): number {
+    if (this.count === 0) return 0
+    const items = this.slice(0, this.count - 1)
+    let removed = 0
+    const kept: string[] = []
+    if (count === 0) {
+      for (let i = 0; i < items.length; i++) {
+        if (items[i] === target) removed += 1
+        else kept.push(items[i])
+      }
+    }
+    else if (count > 0) {
+      for (let i = 0; i < items.length; i++) {
+        if (items[i] === target && removed < count) removed += 1
+        else kept.push(items[i])
+      }
+    }
+    else {
+      const limit = -count
+      const keepFlags = Array.from<boolean>({ length: items.length }).fill(true)
+      for (let i = items.length - 1; i >= 0 && removed < limit; i--) {
+        if (items[i] === target) {
+          keepFlags[i] = false
+          removed += 1
+        }
+      }
+      for (let i = 0; i < items.length; i++) {
+        if (keepFlags[i]) kept.push(items[i])
+      }
+    }
+    if (removed > 0) {
+      this.replaceAll(kept)
+    }
+    return removed
+  }
+
+  trim(start: number, stop: number): void {
+    const kept = this.slice(start, stop)
+    this.replaceAll(kept)
+  }
+
+  private replaceAll(items: string[]): void {
+    let cap = 16
+    while (cap < items.length) cap *= 2
+    const next = Array.from<string | undefined>({ length: cap })
+    for (let i = 0; i < items.length; i++) {
+      next[i] = items[i]
+    }
+    this.buf = next
+    this.head = 0
+    this.tail = items.length & (cap - 1)
+    this.count = items.length
+  }
+}
+
+/**
+ * Lazily-sorted Redis ZSET with binary lexicographical tie-breaking.
+ * Repeated range/score queries with no intervening writes execute without re-sorting.
+ */
+class SortedSet {
+  private readonly map = new Map<string, number>()
+  private sortedCache: Array<[string, number]> | null = null
+
+  get size(): number {
+    return this.map.size
+  }
+
+  set(member: string, score: number): boolean {
+    const existing = this.map.get(member)
+    const isNew = existing === undefined
+    if (existing !== score) {
+      this.map.set(member, score)
+      this.sortedCache = null
+    }
+    return isNew
+  }
+
+  delete(member: string): boolean {
+    const deleted = this.map.delete(member)
+    if (deleted) this.sortedCache = null
+    return deleted
+  }
+
+  get(member: string): number | undefined {
+    return this.map.get(member)
+  }
+
+  getSorted(): Array<[string, number]> {
+    if (this.sortedCache === null) {
+      this.sortedCache = Array.from(this.map.entries()).sort(
+        (a, b) => (a[1] - b[1]) || compareBinary(a[0], b[0]),
+      )
+    }
+    return this.sortedCache
+  }
+
+  rangeByScore(min: number, max: number, limit?: { offset: number, count: number }): string[] {
+    const sorted = this.getSorted()
+    const len = sorted.length
+    if (len === 0) return []
+
+    // Binary search lower bound for min
+    let lo = 0
+    let hi = len
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1
+      if (sorted[mid][1] < min) lo = mid + 1
+      else hi = mid
+    }
+
+    const offset = limit ? Math.max(0, limit.offset) : 0
+    const maxItems = limit ? Math.max(0, limit.count) : len
+    if (limit && maxItems === 0) return []
+
+    const out: string[] = []
+    let skipped = 0
+    for (let i = lo; i < len; i++) {
+      const [member, score] = sorted[i]
+      if (score > max) break
+      if (skipped < offset) {
+        skipped += 1
+        continue
+      }
+      out.push(member)
+      if (out.length >= maxItems) break
+    }
+    return out
+  }
+
+  remRangeByScore(min: number, max: number): number {
+    let removed = 0
+    for (const [member, score] of this.map.entries()) {
+      if (score >= min && score <= max) {
+        this.map.delete(member)
+        removed += 1
+      }
+    }
+    if (removed > 0) this.sortedCache = null
+    return removed
+  }
+}
+
+interface StoreEntry {
+  type: EntryType
+  value: any
+  expiresAt?: number
+}
+
+/**
+ * High-performance in-memory Redis-compatible backing store with strict type checking,
+ * O(1) list deque operations, lazily-sorted ZSETs, and active TTL reaping.
  */
 export class MemoryStore {
   private readonly entries = new Map<string, StoreEntry>()
+  private readonly expiringKeys = new Set<string>()
+  private writeCounter = 0
 
   clear(): void {
     this.entries.clear()
+    this.expiringKeys.clear()
+  }
+
+  private maybeReapExpired(): void {
+    this.writeCounter += 1
+    if ((this.writeCounter & 255) !== 0 || this.expiringKeys.size === 0) return
+    const now = Date.now()
+    let checked = 0
+    for (const k of this.expiringKeys) {
+      if (checked >= 16) break
+      checked += 1
+      const entry = this.entries.get(k)
+      if (!entry) {
+        this.expiringKeys.delete(k)
+      }
+      else if (entry.expiresAt !== undefined && now >= entry.expiresAt) {
+        this.entries.delete(k)
+        this.expiringKeys.delete(k)
+      }
+    }
+  }
+
+  private deleteKey(key: string): boolean {
+    this.expiringKeys.delete(key)
+    return this.entries.delete(key)
   }
 
   private getEntry(key: string): StoreEntry | undefined {
     const entry = this.entries.get(key)
     if (!entry) return undefined
     if (entry.expiresAt !== undefined && Date.now() >= entry.expiresAt) {
-      this.entries.delete(key)
+      this.deleteKey(key)
       return undefined
     }
     return entry
   }
 
   private requireType<T>(key: string, expected: EntryType, create: () => T): T {
+    this.maybeReapExpired()
     const entry = this.getEntry(key)
     if (!entry) {
       const value = create()
@@ -73,12 +348,12 @@ export class MemoryStore {
 
   private pruneIfEmpty(key: string, entry: StoreEntry): void {
     if (
-      (entry.type === 'list' && (entry.value as string[]).length === 0)
+      (entry.type === 'list' && (entry.value as CircularDeque).length === 0)
       || (entry.type === 'set' && (entry.value as Set<string>).size === 0)
-      || (entry.type === 'zset' && (entry.value as Map<string, number>).size === 0)
+      || (entry.type === 'zset' && (entry.value as SortedSet).size === 0)
       || (entry.type === 'hash' && (entry.value as Map<string, string>).size === 0)
     ) {
-      this.entries.delete(key)
+      this.deleteKey(key)
     }
   }
 
@@ -89,6 +364,13 @@ export class MemoryStore {
     },
 
     set: (key: string, value: string, opts?: { nx?: boolean, px?: number, ex?: number }): 'OK' | null => {
+      this.maybeReapExpired()
+      if (opts?.px !== undefined && (!Number.isFinite(opts.px) || opts.px <= 0)) {
+        throw invalidExpireError()
+      }
+      if (opts?.ex !== undefined && (!Number.isFinite(opts.ex) || opts.ex <= 0)) {
+        throw invalidExpireError()
+      }
       if (opts?.nx && this.getEntry(key) !== undefined) {
         return null
       }
@@ -97,18 +379,16 @@ export class MemoryStore {
         : opts?.ex !== undefined
           ? Date.now() + opts.ex * 1000
           : undefined
-      if (expiresAt !== undefined && expiresAt <= Date.now()) {
-        this.entries.delete(key)
-        return 'OK'
-      }
       this.entries.set(key, { type: 'string', value: String(value), expiresAt })
+      if (expiresAt !== undefined) this.expiringKeys.add(key)
+      else this.expiringKeys.delete(key)
       return 'OK'
     },
 
     del: (...keys: string[]): number => {
       let deleted = 0
       for (const k of keys) {
-        if (this.entries.delete(k)) deleted += 1
+        if (this.deleteKey(k)) deleted += 1
       }
       return deleted
     },
@@ -116,11 +396,18 @@ export class MemoryStore {
     exists: (key: string): number => (this.getEntry(key) !== undefined ? 1 : 0),
 
     incr: (key: string): number => {
+      this.maybeReapExpired()
       const current = this.readType<string>(key, 'string')
       const entry = this.entries.get(key)
-      const num = current === undefined ? 0 : Number.parseInt(current, 10)
-      if (Number.isNaN(num)) {
-        throw new Error('ERR value is not an integer or out of range')
+      let num = 0
+      if (current !== undefined) {
+        if (!INTEGER_RE.test(current)) {
+          throw new Error('ERR value is not an integer or out of range')
+        }
+        num = Number(current)
+        if (!Number.isSafeInteger(num)) {
+          throw new Error('ERR value is not an integer or out of range')
+        }
       }
       const next = num + 1
       this.entries.set(key, { type: 'string', value: String(next), expiresAt: entry?.expiresAt })
@@ -131,10 +418,11 @@ export class MemoryStore {
       const entry = this.getEntry(key)
       if (!entry) return 0
       if (seconds <= 0) {
-        this.entries.delete(key)
+        this.deleteKey(key)
         return 1
       }
       entry.expiresAt = Date.now() + seconds * 1000
+      this.expiringKeys.add(key)
       return 1
     },
 
@@ -142,16 +430,22 @@ export class MemoryStore {
       const entry = this.getEntry(key)
       if (!entry) return 0
       if (ms <= 0) {
-        this.entries.delete(key)
+        this.deleteKey(key)
         return 1
       }
       entry.expiresAt = Date.now() + ms
+      this.expiringKeys.add(key)
       return 1
     },
 
     hget: (key: string, field: string): string | null => {
       const map = this.readType<Map<string, string>>(key, 'hash')
       return map?.get(field) ?? null
+    },
+
+    hexists: (key: string, field: string): number => {
+      const map = this.readType<Map<string, string>>(key, 'hash')
+      return map?.has(field) ? 1 : 0
     },
 
     hset: (key: string, ...fieldValues: string[]): number => {
@@ -181,9 +475,15 @@ export class MemoryStore {
     hincrby: (key: string, field: string, increment: number): number => {
       const map = this.requireType<Map<string, string>>(key, 'hash', () => new Map())
       const current = map.get(field)
-      const num = current === undefined ? 0 : Number.parseInt(current, 10)
-      if (Number.isNaN(num)) {
-        throw new Error('ERR hash value is not an integer')
+      let num = 0
+      if (current !== undefined) {
+        if (!INTEGER_RE.test(current)) {
+          throw new Error('ERR hash value is not an integer')
+        }
+        num = Number(current)
+        if (!Number.isSafeInteger(num)) {
+          throw new Error('ERR hash value is not an integer')
+        }
       }
       const next = num + increment
       map.set(field, String(next))
@@ -191,101 +491,56 @@ export class MemoryStore {
     },
 
     lpush: (key: string, ...values: string[]): number => {
-      const list = this.requireType<string[]>(key, 'list', () => [])
+      const list = this.requireType<CircularDeque>(key, 'list', () => new CircularDeque())
       for (const v of values) {
-        list.unshift(String(v))
+        list.pushFront(String(v))
       }
       return list.length
     },
 
     rpush: (key: string, ...values: string[]): number => {
-      const list = this.requireType<string[]>(key, 'list', () => [])
+      const list = this.requireType<CircularDeque>(key, 'list', () => new CircularDeque())
       for (const v of values) {
-        list.push(String(v))
+        list.pushBack(String(v))
       }
       return list.length
     },
 
     lpop: (key: string): string | null => {
-      const list = this.readType<string[]>(key, 'list')
+      const list = this.readType<CircularDeque>(key, 'list')
       if (!list || list.length === 0) return null
-      const val = list.shift()!
+      const val = list.popFront()!
       const entry = this.entries.get(key)
       if (entry) this.pruneIfEmpty(key, entry)
       return val
     },
 
     lrange: (key: string, start: number, stop: number): string[] => {
-      const list = this.readType<string[]>(key, 'list')
+      const list = this.readType<CircularDeque>(key, 'list')
       if (!list || list.length === 0) return []
-      const len = list.length
-      let s = start < 0 ? len + start : start
-      let e = stop < 0 ? len + stop : stop
-      if (s < 0) s = 0
-      if (e >= len) e = len - 1
-      if (s > e || s >= len) return []
-      return list.slice(s, e + 1)
+      return list.slice(start, stop)
     },
 
     lrem: (key: string, count: number, value: string): number => {
-      const list = this.readType<string[]>(key, 'list')
+      const list = this.readType<CircularDeque>(key, 'list')
       if (!list) return 0
-      const target = String(value)
-      let removed = 0
-      if (count === 0) {
-        for (let i = list.length - 1; i >= 0; i--) {
-          if (list[i] === target) {
-            list.splice(i, 1)
-            removed += 1
-          }
-        }
-      }
-      else if (count > 0) {
-        for (let i = 0; i < list.length && removed < count;) {
-          if (list[i] === target) {
-            list.splice(i, 1)
-            removed += 1
-          }
-          else {
-            i += 1
-          }
-        }
-      }
-      else {
-        const limit = -count
-        for (let i = list.length - 1; i >= 0 && removed < limit; i--) {
-          if (list[i] === target) {
-            list.splice(i, 1)
-            removed += 1
-          }
-        }
-      }
+      const removed = list.remove(count, String(value))
       const entry = this.entries.get(key)
       if (entry) this.pruneIfEmpty(key, entry)
       return removed
     },
 
     ltrim: (key: string, start: number, stop: number): 'OK' => {
-      const list = this.readType<string[]>(key, 'list')
+      const list = this.readType<CircularDeque>(key, 'list')
       if (!list) return 'OK'
-      const len = list.length
-      let s = start < 0 ? len + start : start
-      let e = stop < 0 ? len + stop : stop
-      if (s < 0) s = 0
-      if (e >= len) e = len - 1
-      if (s > e || s >= len) {
-        this.entries.delete(key)
-        return 'OK'
-      }
-      const sliced = list.slice(s, e + 1)
-      const entry = this.entries.get(key)!
-      entry.value = sliced
-      this.pruneIfEmpty(key, entry)
+      list.trim(start, stop)
+      const entry = this.entries.get(key)
+      if (entry) this.pruneIfEmpty(key, entry)
       return 'OK'
     },
 
     lpos: (key: string, value: string): number | null => {
-      const list = this.readType<string[]>(key, 'list')
+      const list = this.readType<CircularDeque>(key, 'list')
       if (!list) return null
       const idx = list.indexOf(String(value))
       return idx === -1 ? null : idx
@@ -327,15 +582,12 @@ export class MemoryStore {
     },
 
     zadd: (key: string, score: number, member: string): number => {
-      const zset = this.requireType<Map<string, number>>(key, 'zset', () => new Map())
-      const m = String(member)
-      const isNew = !zset.has(m)
-      zset.set(m, score)
-      return isNew ? 1 : 0
+      const zset = this.requireType<SortedSet>(key, 'zset', () => new SortedSet())
+      return zset.set(String(member), score) ? 1 : 0
     },
 
     zrem: (key: string, ...members: string[]): number => {
-      const zset = this.readType<Map<string, number>>(key, 'zset')
+      const zset = this.readType<SortedSet>(key, 'zset')
       if (!zset) return 0
       let removed = 0
       for (const m of members) {
@@ -347,21 +599,21 @@ export class MemoryStore {
     },
 
     zscore: (key: string, member: string): string | null => {
-      const zset = this.readType<Map<string, number>>(key, 'zset')
+      const zset = this.readType<SortedSet>(key, 'zset')
       if (!zset) return null
       const score = zset.get(String(member))
       return score === undefined ? null : String(score)
     },
 
     zcard: (key: string): number => {
-      const zset = this.readType<Map<string, number>>(key, 'zset')
+      const zset = this.readType<SortedSet>(key, 'zset')
       return zset ? zset.size : 0
     },
 
     zrange: (key: string, start: number, stop: number, withScores = false): string[] => {
-      const zset = this.readType<Map<string, number>>(key, 'zset')
+      const zset = this.readType<SortedSet>(key, 'zset')
       if (!zset || zset.size === 0) return []
-      const sorted = Array.from(zset.entries()).sort((a, b) => (a[1] - b[1]) || a[0].localeCompare(b[0]))
+      const sorted = zset.getSorted()
       const len = sorted.length
       let s = start < 0 ? len + start : start
       let e = stop < 0 ? len + stop : stop
@@ -377,28 +629,15 @@ export class MemoryStore {
     },
 
     zrangebyscore: (key: string, min: number, max: number, limit?: { offset: number, count: number }): string[] => {
-      const zset = this.readType<Map<string, number>>(key, 'zset')
+      const zset = this.readType<SortedSet>(key, 'zset')
       if (!zset || zset.size === 0) return []
-      const matched = Array.from(zset.entries())
-        .filter(([, score]) => score >= min && score <= max)
-        .sort((a, b) => (a[1] - b[1]) || a[0].localeCompare(b[0]))
-        .map(([member]) => member)
-      if (limit) {
-        return matched.slice(limit.offset, limit.offset + limit.count)
-      }
-      return matched
+      return zset.rangeByScore(min, max, limit)
     },
 
     zremrangebyscore: (key: string, min: number, max: number): number => {
-      const zset = this.readType<Map<string, number>>(key, 'zset')
+      const zset = this.readType<SortedSet>(key, 'zset')
       if (!zset) return 0
-      let removed = 0
-      for (const [member, score] of zset.entries()) {
-        if (score >= min && score <= max) {
-          zset.delete(member)
-          removed += 1
-        }
-      }
+      const removed = zset.remRangeByScore(min, max)
       const entry = this.entries.get(key)
       if (entry) this.pruneIfEmpty(key, entry)
       return removed
@@ -416,14 +655,14 @@ export class MemoryStore {
   }
 
   llen(key: string): number {
-    const list = this.readType<string[]>(key, 'list')
+    const list = this.readType<CircularDeque>(key, 'list')
     return list ? list.length : 0
   }
 
   rpop(key: string): string | null {
-    const list = this.readType<string[]>(key, 'list')
+    const list = this.readType<CircularDeque>(key, 'list')
     if (!list || list.length === 0) return null
-    const val = list.pop()!
+    const val = list.popBack()!
     const entry = this.entries.get(key)
     if (entry) this.pruneIfEmpty(key, entry)
     return val
@@ -435,24 +674,43 @@ export class MemoryStore {
   }
 
   keys(pattern: string): string[] {
-    const re = globToRegExp(pattern)
+    const re = pattern === '*' ? null : globToRegExp(pattern)
     const now = Date.now()
     const matched: string[] = []
     for (const [k, entry] of this.entries.entries()) {
       if (entry.expiresAt !== undefined && now >= entry.expiresAt) {
-        this.entries.delete(k)
+        this.deleteKey(k)
         continue
       }
-      if (re.test(k)) matched.push(k)
+      if (!re || re.test(k)) matched.push(k)
     }
     return matched
   }
 
   scan(cursor: number, pattern?: string, count = 100): [string, string[]] {
-    const all = this.keys(pattern || '*')
-    const slice = all.slice(cursor, cursor + count)
-    const nextCursor = cursor + count >= all.length ? '0' : String(cursor + count)
-    return [nextCursor, slice]
+    const re = !pattern || pattern === '*' ? null : globToRegExp(pattern)
+    const now = Date.now()
+    const pageSize = Math.max(1, count)
+    const matched: string[] = []
+    let idx = 0
+    let scanned = 0
+    for (const [k, entry] of this.entries.entries()) {
+      if (idx < cursor) {
+        idx += 1
+        continue
+      }
+      idx += 1
+      scanned += 1
+      if (entry.expiresAt !== undefined && now >= entry.expiresAt) {
+        this.deleteKey(k)
+        continue
+      }
+      if (!re || re.test(k)) matched.push(k)
+      if (scanned >= pageSize) {
+        return [idx >= this.entries.size ? '0' : String(idx), matched]
+      }
+    }
+    return ['0', matched]
   }
 }
 
@@ -538,8 +796,11 @@ export class MemoryRedisClient implements LocalScriptExecutor {
       case 'DEL':
       case 'UNLINK':
         return ops.del(...args)
-      case 'EXISTS':
-        return ops.exists(args[0])
+      case 'EXISTS': {
+        let count = 0
+        for (const k of args) count += ops.exists(k)
+        return count
+      }
       case 'INCR':
         return ops.incr(args[0])
       case 'EXPIRE':
@@ -548,6 +809,8 @@ export class MemoryRedisClient implements LocalScriptExecutor {
         return ops.pexpire(args[0], Number(args[1]))
       case 'HGET':
         return ops.hget(args[0], args[1])
+      case 'HEXISTS':
+        return ops.hexists(args[0], args[1])
       case 'HSET':
       case 'HMSET':
         return ops.hset(args[0], ...args.slice(1))
