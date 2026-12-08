@@ -12,6 +12,7 @@ export interface FailedJobManagerOptions {
   prefix?: string
   table?: string
   path?: string
+  url?: string
   db?: Database
   client?: RedisClient
   queueConfig?: QueueConfig
@@ -31,7 +32,7 @@ export class FailedJobManager {
       case 'valkey':
       case 'memory': {
         const cfg: QueueConfig | RedisClient | undefined = options.client
-          ?? options.queueConfig
+          ?? (options.url ? { ...options.queueConfig, driver, [driver]: { url: options.url } } : options.queueConfig)
           ?? { driver }
         this.provider = new RedisFailedJobProvider(options.prefix || 'failed_jobs', cfg)
         break

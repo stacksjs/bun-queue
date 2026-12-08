@@ -2,6 +2,7 @@ import type { Queue } from './queue'
 import type { DeadLetterQueueOptions } from './types'
 import { scriptLoader } from './commands'
 import { Job } from './job'
+import { JobManualFailError, JobManualReleaseError } from './job-base'
 import { createLogger } from './logger'
 import { backoffDelay, generateId, normalizeHash, toError } from './utils'
 
@@ -353,6 +354,24 @@ export class Worker<T = any> {
 
           const maxAttempts = currentJob.opts.attempts ?? 1
           const nextAttemptsMade = currentJob.attemptsMade + 1
+          const forceTerminal = (err instanceof JobManualFailError) || Boolean((err as any)?.isTerminal)
+
+          if (err instanceof JobManualReleaseError && nextAttemptsMade < maxAttempts) {
+            if (err.releaseDelayMs > 0) {
+              const delayed = await currentJob.moveToDelayedRetry(err, Date.now() + err.releaseDelayMs, leaseToken)
+              if (delayed) {
+                this.queue.events?.emitJobDelayed(jobId, err.releaseDelayMs)
+                this.queue.events?.emitJobRetried(jobId, currentJob.attemptsMade)
+              }
+            }
+            else {
+              const requeued = await currentJob.retryImmediately(err, leaseToken)
+              if (requeued) {
+                this.queue.events?.emitJobRetried(jobId, currentJob.attemptsMade)
+              }
+            }
+            return
+          }
 
           const perJobDlq = typeof currentJob.opts.deadLetter === 'object' && currentJob.opts.deadLetter !== null
             ? currentJob.opts.deadLetter as DeadLetterQueueOptions
@@ -366,9 +385,9 @@ export class Worker<T = any> {
             perJobDlq?.maxRetries ?? this.queue.getDefaultDeadLetterOptions()?.maxRetries
           ) ?? maxAttempts
 
-          const shouldMoveToDlq = useDeadLetter && nextAttemptsMade >= deadLetterMaxRetries
+          const shouldMoveToDlq = useDeadLetter && (forceTerminal || nextAttemptsMade >= deadLetterMaxRetries)
 
-          if (!shouldMoveToDlq && nextAttemptsMade < maxAttempts) {
+          if (!forceTerminal && !shouldMoveToDlq && nextAttemptsMade < maxAttempts) {
             // Retryable failure: move directly to delayed or waiting WITHOUT touching `failed`
             const delay = backoffDelay(currentJob.opts.backoff, nextAttemptsMade)
             if (delay > 0) {

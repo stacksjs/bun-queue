@@ -154,6 +154,10 @@ export class Queue<T = any> {
     return this.logLevel
   }
 
+  isClosed(): boolean {
+    return this.closed
+  }
+
   /**
    * Wake the local worker immediately when new work is ready.
    */

@@ -24,11 +24,19 @@ const defaultConfig: QueueConfig = {
   stalledThreshold: 30000,
 }
 
+function cloneDefaultJobOptions(): QueueConfig['defaultJobOptions'] {
+  const base = defaultConfig.defaultJobOptions!
+  return {
+    ...base,
+    backoff: base.backoff && !Array.isArray(base.backoff) ? { ...base.backoff } : base.backoff,
+  }
+}
+
 // Active config object shared across synchronous readers; updated when `getConfig()`
 // loads a user `queue.config.ts` file or when `setConfig()` is called.
 export const config: QueueConfig = {
   ...defaultConfig,
-  defaultJobOptions: { ...defaultConfig.defaultJobOptions },
+  defaultJobOptions: cloneDefaultJobOptions(),
   metrics: defaultConfig.metrics ? { ...defaultConfig.metrics } : undefined,
 }
 
@@ -37,9 +45,17 @@ let _explicitOverrides: Partial<QueueConfig> = {}
 
 function applyConfigMerge(target: QueueConfig, overrides: Partial<QueueConfig>): void {
   if (overrides.defaultJobOptions) {
+    const prevBackoff = target.defaultJobOptions?.backoff
+    const nextBackoff = overrides.defaultJobOptions.backoff
+    const mergedBackoff = nextBackoff !== undefined
+      ? (Array.isArray(nextBackoff)
+          ? [...nextBackoff]
+          : (prevBackoff && !Array.isArray(prevBackoff) ? { ...prevBackoff, ...nextBackoff } : { ...nextBackoff }))
+      : prevBackoff
     target.defaultJobOptions = {
       ...target.defaultJobOptions,
       ...overrides.defaultJobOptions,
+      ...(mergedBackoff !== undefined ? { backoff: mergedBackoff } : {}),
     }
   }
   if (overrides.metrics) {
@@ -54,7 +70,41 @@ function applyConfigMerge(target: QueueConfig, overrides: Partial<QueueConfig>):
       ...overrides.cleanup,
     }
   }
-  const { defaultJobOptions: _djo, metrics: _m, cleanup: _c, ...rest } = overrides
+  if (overrides.redis) {
+    target.redis = { ...target.redis, ...overrides.redis }
+  }
+  if (overrides.dragonfly) {
+    target.dragonfly = { ...target.dragonfly, ...overrides.dragonfly }
+  }
+  if (overrides.valkey) {
+    target.valkey = { ...target.valkey, ...overrides.valkey }
+  }
+  if (overrides.database) {
+    target.database = { ...target.database, ...overrides.database }
+  }
+  if (overrides.horizontalScaling) {
+    target.horizontalScaling = {
+      ...target.horizontalScaling,
+      ...overrides.horizontalScaling,
+      leaderElection: overrides.horizontalScaling.leaderElection
+        ? { ...target.horizontalScaling?.leaderElection, ...overrides.horizontalScaling.leaderElection }
+        : target.horizontalScaling?.leaderElection,
+      workCoordination: overrides.horizontalScaling.workCoordination
+        ? { ...target.horizontalScaling?.workCoordination, ...overrides.horizontalScaling.workCoordination }
+        : target.horizontalScaling?.workCoordination,
+    }
+  }
+  const {
+    defaultJobOptions: _djo,
+    metrics: _m,
+    cleanup: _c,
+    redis: _r,
+    dragonfly: _df,
+    valkey: _v,
+    database: _db,
+    horizontalScaling: _hs,
+    ...rest
+  } = overrides
   Object.assign(target, rest)
 }
 
@@ -103,7 +153,7 @@ export function resetConfig(): QueueConfig {
   }
   Object.assign(config, {
     ...defaultConfig,
-    defaultJobOptions: { ...defaultConfig.defaultJobOptions },
+    defaultJobOptions: cloneDefaultJobOptions(),
     metrics: defaultConfig.metrics ? { ...defaultConfig.metrics } : undefined,
   })
   return config

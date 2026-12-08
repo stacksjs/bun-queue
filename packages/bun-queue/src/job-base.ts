@@ -5,6 +5,27 @@ import { JobMiddlewareStack } from './middleware'
 import { getQueueManager } from './queue-manager'
 import { JobTimeoutError } from './worker'
 
+export class JobManualFailError extends Error {
+  readonly isManualFail = true
+  constructor(cause: Error | string) {
+    super(typeof cause === 'string' ? cause : cause.message)
+    this.name = 'JobManualFailError'
+    if (cause instanceof Error && cause.stack) {
+      this.stack = cause.stack
+    }
+  }
+}
+
+export class JobManualReleaseError extends Error {
+  readonly releaseDelayMs: number
+  readonly countAttempt = true
+  constructor(delayMs: number) {
+    super(`Job released back to queue${delayMs > 0 ? ` for ${delayMs}ms` : ''}`)
+    this.name = 'JobManualReleaseError'
+    this.releaseDelayMs = Math.max(0, delayMs)
+  }
+}
+
 export interface JobMiddleware {
   handle: (job: JobContract, next: () => Promise<any>) => Promise<any>
 }
@@ -28,9 +49,10 @@ export interface ShouldQueue {
   maxExceptions?: number
   deleteWhenMissingModels?: boolean
   failOnTimeout?: boolean
-  middleware?: JobMiddleware[]
+  middleware?: JobMiddleware[] | (() => JobMiddleware[])
   tags?: string[]
   uniqueId?: () => string
+  uniqueFor?: number
 }
 
 export interface JobContract<TArgs extends any[] = any[], TResult = any> extends ShouldQueue {
@@ -88,7 +110,7 @@ implements JobContract<TArgs, TResult>, InteractsWithQueue, Dispatchable<TArgs, 
   maxExceptions?: number
   deleteWhenMissingModels?: boolean = false
   failOnTimeout?: boolean = false
-  middleware?: JobMiddleware[] = []
+  middleware?: JobMiddleware[] | (() => JobMiddleware[]) = []
   tags?: string[] = []
   job?: Job<any>
 
@@ -122,8 +144,10 @@ implements JobContract<TArgs, TResult>, InteractsWithQueue, Dispatchable<TArgs, 
    */
   async dispatchSync(...args: TArgs): Promise<TResult> {
     const execute = async (): Promise<TResult> => {
-      if (this.middleware && this.middleware.length > 0) {
-        const stack = new JobMiddlewareStack(this, this.middleware)
+      const rawMw = typeof this.middleware === 'function' ? this.middleware() : this.middleware
+      const middlewares = Array.isArray(rawMw) ? rawMw : []
+      if (middlewares.length > 0) {
+        const stack = new JobMiddlewareStack(this, middlewares)
         return stack.execute(async () => this.handle(...args))
       }
       return this.handle(...args)
@@ -205,7 +229,8 @@ implements JobContract<TArgs, TResult>, InteractsWithQueue, Dispatchable<TArgs, 
   }
 
   withMiddleware(...middleware: JobMiddleware[]): this {
-    this.middleware = [...(this.middleware || []), ...middleware]
+    const existing = typeof this.middleware === 'function' ? this.middleware() : (this.middleware || [])
+    this.middleware = [...existing, ...middleware]
     return this
   }
 
@@ -220,21 +245,41 @@ implements JobContract<TArgs, TResult>, InteractsWithQueue, Dispatchable<TArgs, 
   }
 
   async fail(exception?: Error | string): Promise<void> {
+    const error = typeof exception === 'string' ? new Error(exception) : (exception || new Error('Job failed'))
+    if ((this as any)._inProcessor) {
+      ;(this as any)._manualFailError = error
+      return
+    }
     if (this.job) {
-      const error = typeof exception === 'string' ? new Error(exception) : (exception || new Error('Job failed'))
-      await this.job.moveToFailed(error)
+      const moved = await this.job.moveToFailed(error)
+      if (moved) {
+        await this.job.queue.onJobFailed(this.job).catch(() => {})
+      }
     }
   }
 
   /**
-   * Release the job back onto the queue after `delay` ms (default 0), preserving
-   * original arguments, options, and attemptsMade without creating circular JSON.
+   * Release the job back onto the queue after `delay` ms (default 0), respecting
+   * `tries` so released jobs cannot loop infinitely past their retry budget.
    */
   async release(delay = 0): Promise<void> {
+    const delayMs = Math.max(0, Number.isFinite(delay) ? delay : 0)
+    if ((this as any)._inProcessor) {
+      ;(this as any)._manualReleaseDelayMs = delayMs
+      return
+    }
     if (!this.job) return
 
-    const delayMs = Math.max(0, delay)
+    const maxAttempts = this.job.opts.attempts ?? this.tries ?? 1
     const releaseErr = new Error(`Job released back to queue${delayMs > 0 ? ` for ${delayMs}ms` : ''}`)
+    if (this.job.attemptsMade + 1 >= maxAttempts) {
+      const moved = await this.job.moveToFailed(releaseErr)
+      if (moved) {
+        await this.job.queue.onJobFailed(this.job).catch(() => {})
+      }
+      return
+    }
+
     if (delayMs > 0) {
       await this.job.moveToDelayedRetry(releaseErr, Date.now() + delayMs)
     }

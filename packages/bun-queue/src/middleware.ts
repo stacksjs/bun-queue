@@ -99,17 +99,25 @@ function getJobClassName(job: JobContract): string {
   return name && name !== 'Object' ? name : 'job'
 }
 
+export type MiddlewareKeyResolver = string | ((job: JobContract) => string)
+
+function resolveMiddlewareKey(resolver: MiddlewareKeyResolver | undefined, job: JobContract, fallback: string): string {
+  if (!resolver) return fallback
+  return typeof resolver === 'function' ? (resolver(job) || fallback) : resolver
+}
+
 /**
  * Atomic Redis-backed fixed-window rate limiter middleware.
+ * Supports static keys OR dynamic per-job key resolvers `(job) => string`.
  */
 export class RateLimitMiddleware implements JobMiddleware {
-  private readonly key: string
+  private readonly key: MiddlewareKeyResolver
   private readonly maxAttempts: number
   private readonly decaySeconds: number
   private releaseSeconds?: number
 
-  constructor(keyOrMax: string | number, maxOrDecay: number, decaySeconds: number = 60) {
-    if (typeof keyOrMax === 'string') {
+  constructor(keyOrMax: MiddlewareKeyResolver | number, maxOrDecay: number, decaySeconds: number = 60) {
+    if (typeof keyOrMax === 'string' || typeof keyOrMax === 'function') {
       this.key = keyOrMax
       this.maxAttempts = maxOrDecay
       this.decaySeconds = decaySeconds
@@ -139,7 +147,8 @@ export class RateLimitMiddleware implements JobMiddleware {
     }
 
     const ttl = Math.max(1, Math.floor(this.decaySeconds))
-    const key = `${ctx.prefix}:mw:ratelimit:${this.key}:${getJobClassName(job)}`
+    const resolvedKey = resolveMiddlewareKey(this.key, job, 'default')
+    const key = `${ctx.prefix}:mw:ratelimit:${resolvedKey}:${getJobClassName(job)}`
 
     const [allowed] = await scriptLoader.execCommand(
       ctx.client,
@@ -149,7 +158,7 @@ export class RateLimitMiddleware implements JobMiddleware {
     ) as [number, number]
 
     if (Number(allowed) !== 1) {
-      throw new RateLimitExceededError(this.key, this.maxAttempts, ttl, this.releaseSeconds)
+      throw new RateLimitExceededError(resolvedKey, this.maxAttempts, ttl, this.releaseSeconds)
     }
 
     return next()
@@ -212,23 +221,24 @@ export class UniqueJobMiddleware implements JobMiddleware {
  * Atomic Redis-backed throttle middleware (limits job runs to `max` per `everySeconds`).
  */
 export class ThrottleMiddleware extends RateLimitMiddleware {
-  constructor(max: number, everySeconds: number = 60, keyPrefix: string = 'throttle') {
+  constructor(max: number, everySeconds: number = 60, keyPrefix: MiddlewareKeyResolver = 'throttle') {
     super(keyPrefix, max, everySeconds)
   }
 }
 
 /**
  * Atomic Redis-backed non-overlapping execution middleware.
- * Acquires a lock with a random token before running `next()` and releases it
- * immediately in `finally` via Lua compare-and-delete.
+ * Supports dynamic `(job) => string` keys, optional lock auto-extension for long jobs,
+ * and immediate Lua compare-and-delete release in `finally`.
  */
 export class WithoutOverlappingMiddleware implements JobMiddleware {
-  private keyName?: string
+  private keyName?: MiddlewareKeyResolver
   private releaseAfterSeconds?: number
   private expireAfterSeconds = 3600
+  private autoExtendEnabled = false
 
-  constructor(keyOrExpireAfter?: string | number, expireAfterSeconds?: number) {
-    if (typeof keyOrExpireAfter === 'string') {
+  constructor(keyOrExpireAfter?: MiddlewareKeyResolver | number, expireAfterSeconds?: number) {
+    if (typeof keyOrExpireAfter === 'string' || typeof keyOrExpireAfter === 'function') {
       this.keyName = keyOrExpireAfter
       if (expireAfterSeconds !== undefined) {
         this.expireAfterSeconds = expireAfterSeconds
@@ -254,6 +264,11 @@ export class WithoutOverlappingMiddleware implements JobMiddleware {
     return this
   }
 
+  withAutoExtend(enabled = true): this {
+    this.autoExtendEnabled = enabled
+    return this
+  }
+
   async handle(job: JobContract, next: () => Promise<any>): Promise<any> {
     const ctx = getJobRedisContext(job)
     if (!ctx) {
@@ -261,7 +276,8 @@ export class WithoutOverlappingMiddleware implements JobMiddleware {
       return next()
     }
 
-    const identifier = this.keyName || job.uniqueId?.() || getJobClassName(job)
+    const fallbackId = job.uniqueId?.() || getJobClassName(job)
+    const identifier = resolveMiddlewareKey(this.keyName, job, fallbackId)
     const key = `${ctx.prefix}:mw:overlap:${getJobClassName(job)}:${identifier}`
     const token = generateId()
     const lockTtlMs = Math.max(1000, Math.floor(this.expireAfterSeconds * 1000))
@@ -271,10 +287,28 @@ export class WithoutOverlappingMiddleware implements JobMiddleware {
       throw new OverlappingJobError(key, this.releaseAfterSeconds)
     }
 
+    let extendTimer: ReturnType<typeof setInterval> | null = null
+    if (this.autoExtendEnabled) {
+      const intervalMs = Math.max(250, Math.floor(lockTtlMs / 2))
+      let extending = false
+      extendTimer = setInterval(() => {
+        if (extending) return
+        extending = true
+        scriptLoader.execCommand(ctx.client, 'lockExtend', [key], [token, lockTtlMs.toString()])
+          .catch(() => {})
+          .finally(() => { extending = false })
+      }, intervalMs)
+      if (typeof extendTimer.unref === 'function') extendTimer.unref()
+    }
+
     try {
       return await next()
     }
     finally {
+      if (extendTimer) {
+        clearInterval(extendTimer)
+        extendTimer = null
+      }
       await scriptLoader.execCommand(ctx.client, 'lockRelease', [key], [token]).catch((err) => {
         mwLogger.warn(`WithoutOverlappingMiddleware: failed to release lock ${key}: ${toError(err).message}`)
       })
@@ -283,22 +317,33 @@ export class WithoutOverlappingMiddleware implements JobMiddleware {
 }
 
 /**
- * Skip job execution if the job belongs to a cancelled batch (works for both `Bus.batch` and `BatchProcessor`).
+ * Skip job execution if the job belongs to a cancelled batch (works for both `Bus.batch`
+ * across multiple queues via persisted `batchKey`, and `BatchProcessor`).
  */
 export class SkipIfBatchCancelledMiddleware implements JobMiddleware {
   async handle(job: JobContract, next: () => Promise<any>): Promise<any> {
     const ctx = getJobRedisContext(job)
+    const jobData = job.job?.data as any
     const batchId = (job as { batchId?: string }).batchId
-      || (job.job?.data as any)?.batchId
-      || (job.job?.data as any)?.payload?.batchId
+      || jobData?.batchId
+      || jobData?.payload?.batchId
+    const explicitBatchKey = typeof jobData?.batchKey === 'string' ? jobData.batchKey : null
 
-    if (ctx && batchId && job.job?.queue) {
-      const [busStatus, chunkStatus] = await Promise.all([
-        ctx.client.send('HGET', [`${job.job.queue.keyPrefix}:bus-batch:${batchId}`, 'status']),
-        ctx.client.send('HGET', [`${job.job.queue.keyPrefix}:batch:${batchId}`, 'status']),
-      ])
-      if (busStatus === 'cancelled' || chunkStatus === 'cancelled') {
-        mwLogger.debug(`Skipping job in cancelled batch ${batchId}`)
+    if (ctx && (batchId || explicitBatchKey)) {
+      const checks: Promise<any>[] = []
+      if (explicitBatchKey) {
+        checks.push(ctx.client.send('HGET', [explicitBatchKey, 'status']))
+      }
+      if (batchId && job.job?.queue) {
+        const defaultBusKey = `${job.job.queue.keyPrefix}:bus-batch:${batchId}`
+        if (defaultBusKey !== explicitBatchKey) {
+          checks.push(ctx.client.send('HGET', [defaultBusKey, 'status']))
+        }
+        checks.push(ctx.client.send('HGET', [`${job.job.queue.keyPrefix}:batch:${batchId}`, 'status']))
+      }
+      const statuses = await Promise.all(checks)
+      if (statuses.some(s => s === 'cancelled')) {
+        mwLogger.debug(`Skipping job in cancelled batch ${batchId || explicitBatchKey}`)
         return undefined
       }
     }
@@ -351,14 +396,15 @@ export class ThrottlesExceptionsMiddleware implements JobMiddleware {
 }
 
 /**
- * Redis-backed circuit breaker middleware: opens after `failureThreshold` failures
- * within `windowSeconds`, cooling down for `cooldownSeconds` before probing again.
+ * Redis-backed circuit breaker middleware with half-open single-probe protection:
+ * opens after `failureThreshold` failures within `windowSeconds`, cools down for
+ * `cooldownSeconds`, and then admits a single half-open probe before fully closing.
  */
 export class CircuitBreakerMiddleware implements JobMiddleware {
   private releaseSeconds?: number
 
   constructor(
-    private readonly keyName: string,
+    private readonly keyName: MiddlewareKeyResolver,
     private readonly failureThreshold = 5,
     private readonly cooldownSeconds = 30,
     private readonly windowSeconds = 60,
@@ -373,32 +419,67 @@ export class CircuitBreakerMiddleware implements JobMiddleware {
     const ctx = getJobRedisContext(job)
     if (!ctx) return next()
 
-    const baseKey = `${ctx.prefix}:mw:cb:${this.keyName}`
+    const resolvedName = resolveMiddlewareKey(this.keyName, job, getJobClassName(job))
+    const baseKey = `${ctx.prefix}:mw:cb:${resolvedName}`
     const openKey = `${baseKey}:open`
+    const halfOpenKey = `${baseKey}:half-open`
+    const probeLockKey = `${baseKey}:probe`
     const failKey = `${baseKey}:failures`
 
     if (await ctx.client.exists(openKey)) {
-      throw new CircuitOpenError(this.keyName, this.releaseSeconds ?? this.cooldownSeconds)
+      throw new CircuitOpenError(resolvedName, this.releaseSeconds ?? this.cooldownSeconds)
+    }
+
+    let isHalfOpenProbe = false
+    let probeToken: string | null = null
+    if (await ctx.client.exists(halfOpenKey)) {
+      probeToken = generateId()
+      const probeTtlMs = Math.max(1000, Math.floor(this.cooldownSeconds * 1000))
+      const acquired = await ctx.client.send('SET', [probeLockKey, probeToken, 'NX', 'PX', probeTtlMs.toString()])
+      if (acquired !== 'OK') {
+        throw new CircuitOpenError(resolvedName, this.releaseSeconds ?? Math.max(1, Math.floor(this.cooldownSeconds / 2)))
+      }
+      isHalfOpenProbe = true
     }
 
     try {
       const result = await next()
-      await ctx.client.del(failKey).catch(() => {})
+      await ctx.client.del(failKey, halfOpenKey).catch(() => {})
       return result
     }
     catch (err) {
-      const [, failures] = await scriptLoader.execCommand(
-        ctx.client,
-        'middlewareRateLimit',
-        [failKey],
-        [String(this.failureThreshold + 1), String(Math.max(1, Math.floor(this.windowSeconds)))],
-      ) as [number, number]
+      try {
+        if (isHalfOpenProbe) {
+          // Probe failed: immediately re-open the circuit
+          const cooldownMs = Math.max(1000, Math.floor(this.cooldownSeconds * 1000))
+          await ctx.client.send('SET', [openKey, '1', 'PX', cooldownMs.toString()])
+          await ctx.client.send('SET', [halfOpenKey, '1', 'PX', String(cooldownMs * 2)])
+        }
+        else {
+          const [, failures] = await scriptLoader.execCommand(
+            ctx.client,
+            'middlewareRateLimit',
+            [failKey],
+            [String(this.failureThreshold + 1), String(Math.max(1, Math.floor(this.windowSeconds)))],
+          ) as [number, number]
 
-      if (Number(failures) >= this.failureThreshold) {
-        const cooldownMs = Math.max(1000, Math.floor(this.cooldownSeconds * 1000))
-        await ctx.client.send('SET', [openKey, '1', 'PX', cooldownMs.toString()]).catch(() => {})
+          if (Number(failures) >= this.failureThreshold) {
+            const cooldownMs = Math.max(1000, Math.floor(this.cooldownSeconds * 1000))
+            await ctx.client.send('SET', [openKey, '1', 'PX', cooldownMs.toString()])
+            // Keep half-open sentinel alive past openKey so the first caller after cooldown acquires the single probe lock
+            await ctx.client.send('SET', [halfOpenKey, '1', 'PX', String(cooldownMs * 2)])
+          }
+        }
+      }
+      catch (redisErr) {
+        mwLogger.warn(`CircuitBreakerMiddleware(${resolvedName}): failed to update circuit state: ${toError(redisErr).message}`)
       }
       throw err
+    }
+    finally {
+      if (probeToken) {
+        await scriptLoader.execCommand(ctx.client, 'lockRelease', [probeLockKey], [probeToken]).catch(() => {})
+      }
     }
   }
 }
@@ -475,33 +556,33 @@ export const CircuitBreaker: typeof CircuitBreakerMiddleware = CircuitBreakerMid
  * Canonical middleware factory.
  */
 export const middleware: {
-  rateLimit: (keyOrMax: string | number, maxOrDecay: number, decaySeconds?: number) => RateLimitMiddleware
-  rateLimited: (keyOrMax: string | number, maxOrDecay?: number, decaySeconds?: number) => RateLimitMiddleware
+  rateLimit: (keyOrMax: MiddlewareKeyResolver | number, maxOrDecay: number, decaySeconds?: number) => RateLimitMiddleware
+  rateLimited: (keyOrMax: MiddlewareKeyResolver | number, maxOrDecay?: number, decaySeconds?: number) => RateLimitMiddleware
   unique: (keyPrefixOrTtl?: string | number, ttlSeconds?: number) => UniqueJobMiddleware
-  throttle: (max: number, everySeconds?: number, keyPrefix?: string) => ThrottleMiddleware
-  withoutOverlapping: (keyOrExpire?: string | number, expireAfterSeconds?: number) => WithoutOverlappingMiddleware
+  throttle: (max: number, everySeconds?: number, keyPrefix?: MiddlewareKeyResolver) => ThrottleMiddleware
+  withoutOverlapping: (keyOrExpire?: MiddlewareKeyResolver | number, expireAfterSeconds?: number) => WithoutOverlappingMiddleware
   skipIfBatchCancelled: () => SkipIfBatchCancelledMiddleware
   throttlesExceptions: (maxAttempts?: number, decaySeconds?: number) => ThrottlesExceptionsMiddleware
-  circuitBreaker: (keyName: string, failureThreshold?: number, cooldownSeconds?: number, windowSeconds?: number) => CircuitBreakerMiddleware
+  circuitBreaker: (keyName: MiddlewareKeyResolver, failureThreshold?: number, cooldownSeconds?: number, windowSeconds?: number) => CircuitBreakerMiddleware
   logging: (onLog?: (entry: { job: string, jobId?: string, status: 'start' | 'completed' | 'failed', durationMs?: number, error?: string }) => void) => LoggingMiddleware
   skipIf: (condition: (job: JobContract) => boolean | Promise<boolean>) => SkipIfMiddleware
   onFailure: (onFailure: (job: JobContract, error: Error) => void | Promise<void>) => FailureMiddleware
 } = {
-  rateLimit: (keyOrMax: string | number, maxOrDecay: number, decaySeconds = 60) =>
+  rateLimit: (keyOrMax: MiddlewareKeyResolver | number, maxOrDecay: number, decaySeconds = 60) =>
     new RateLimitMiddleware(keyOrMax, maxOrDecay, decaySeconds),
-  rateLimited: (keyOrMax: string | number, maxOrDecay = 60, decaySeconds = 60) =>
+  rateLimited: (keyOrMax: MiddlewareKeyResolver | number, maxOrDecay = 60, decaySeconds = 60) =>
     new RateLimitMiddleware(keyOrMax, maxOrDecay, decaySeconds),
   unique: (keyPrefixOrTtl: string | number = 'unique', ttlSeconds = 3600) =>
     new UniqueJobMiddleware(keyPrefixOrTtl, ttlSeconds),
-  throttle: (max: number, everySeconds = 60, keyPrefix = 'throttle') =>
+  throttle: (max: number, everySeconds = 60, keyPrefix: MiddlewareKeyResolver = 'throttle') =>
     new ThrottleMiddleware(max, everySeconds, keyPrefix),
-  withoutOverlapping: (keyOrExpire?: string | number, expireAfterSeconds?: number) =>
+  withoutOverlapping: (keyOrExpire?: MiddlewareKeyResolver | number, expireAfterSeconds?: number) =>
     new WithoutOverlappingMiddleware(keyOrExpire, expireAfterSeconds),
   skipIfBatchCancelled: () =>
     new SkipIfBatchCancelledMiddleware(),
   throttlesExceptions: (maxAttempts = 10, decaySeconds = 60) =>
     new ThrottlesExceptionsMiddleware(maxAttempts, decaySeconds),
-  circuitBreaker: (keyName: string, failureThreshold = 5, cooldownSeconds = 30, windowSeconds = 60) =>
+  circuitBreaker: (keyName: MiddlewareKeyResolver, failureThreshold = 5, cooldownSeconds = 30, windowSeconds = 60) =>
     new CircuitBreakerMiddleware(keyName, failureThreshold, cooldownSeconds, windowSeconds),
   logging: onLog =>
     new LoggingMiddleware(onLog),

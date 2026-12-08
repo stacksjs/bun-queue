@@ -1,14 +1,16 @@
-import type { Job } from '../job'
+import type { JobMiddleware } from '../job-base'
 import type { QueueManager } from '../queue-manager'
 import type { DeadLetterQueueOptions, QueueDriverName, QueueManagerConfig } from '../types'
 import { EventEmitter } from 'node:events'
 import process from 'node:process'
 import { scriptLoader } from '../commands'
 import { FailedJobManager } from '../failed'
+import { Job } from '../job'
+import { JobManualFailError, JobManualReleaseError } from '../job-base'
 import { JobProcessor } from '../job-processor'
 import { createLogger } from '../logger'
 import { getQueueManager } from '../queue-manager'
-import { backoffDelay, generateId, toError } from '../utils'
+import { backoffDelay, generateId, normalizeHash, toError } from '../utils'
 
 export type QueueSchedulingStrategy = 'priority' | 'round-robin' | 'weighted'
 
@@ -28,6 +30,7 @@ export interface WorkerOptions {
   maxJobs?: number
   maxTime?: number // Max time in seconds
   rest?: number // Rest time between jobs in ms
+  middleware?: JobMiddleware[]
 }
 
 export interface WorkerEvents {
@@ -89,7 +92,10 @@ export class QueueWorker {
   private readonly emitter = new EventEmitter()
   private readonly weightedQueues: WeightedQueueEntry[]
   private readonly expandedWeightedOrder: string[]
-  private readonly options: Required<Omit<WorkerOptions, 'queue'>> & { queues: string[] }
+  private readonly options: Required<Omit<WorkerOptions, 'queue' | 'middleware'>> & {
+    queues: string[]
+    middleware: JobMiddleware[]
+  }
   private readonly logger = createLogger('queue-worker')
 
   private isRunning = false
@@ -103,6 +109,7 @@ export class QueueWorker {
   private queueCursor = 0
   private jobsProcessed = 0
   private jobsFailed = 0
+  private jobsDispatched = 0
   private startTime = new Date()
 
   constructor(configOrManager?: QueueManagerConfig | QueueManager, options: WorkerOptions = {}) {
@@ -121,6 +128,8 @@ export class QueueWorker {
     this.failedJobManager = new FailedJobManager(failedDriver, {
       prefix: failedCfg?.prefix,
       table: failedCfg?.table,
+      path: failedCfg?.path,
+      url: failedCfg?.url,
       queueConfig: connConfig,
       queueManager: this.manager,
     })
@@ -153,7 +162,12 @@ export class QueueWorker {
       maxJobs: options.maxJobs ?? 0,
       maxTime: options.maxTime ?? 0,
       rest: options.rest ?? 0,
+      middleware: options.middleware ? [...options.middleware] : [],
     }
+  }
+
+  getExitCode(): number {
+    return this.stopStatus
   }
 
   pause(): void {
@@ -184,6 +198,9 @@ export class QueueWorker {
     this.isRunning = true
     this.shouldStop = false
     this.stopStatus = 0
+    this.jobsProcessed = 0
+    this.jobsFailed = 0
+    this.jobsDispatched = 0
     this.startTime = new Date()
 
     this.logger.info(`Starting worker "${this.options.name}" on ${this.options.connection} (${this.options.queues.join(', ')})`)
@@ -335,7 +352,11 @@ export class QueueWorker {
     let totalLaunched = 0
 
     for (const queueName of orderedQueues) {
-      const available = this.options.concurrency - this.activeTasks.size
+      let available = this.options.concurrency - this.activeTasks.size
+      if (this.options.maxJobs > 0) {
+        const remainingBudget = Math.max(0, this.options.maxJobs - this.jobsDispatched)
+        available = Math.min(available, remainingBudget)
+      }
       if (available <= 0 || this.shouldStop) break
 
       const queue = conn.queue(queueName)
@@ -361,33 +382,44 @@ export class QueueWorker {
       if (!claimed || claimed.length === 0) continue
 
       for (const jobId of claimed) {
-        const job = await queue.getJob(jobId)
-        if (!job) {
+        try {
+          const raw = await scriptLoader.execCommand(
+            queue.redisClient,
+            'startJob',
+            [queue.getJobKey(jobId), queue.getKey('active'), queue.getKey('active-leases')],
+            [jobId, leaseToken, claimedAt.toString()],
+          )
+          if (raw === null || raw === undefined || raw === 'LEASE_LOST') {
+            continue
+          }
+          const jobObj = normalizeHash(raw)
+          const job = new Job<any>(queue, jobId)
+          if (!jobObj || !job.hydrateFromHash(jobObj)) {
+            await queue.redisClient.send('LREM', [queue.getKey('active'), '0', jobId]).catch(() => {})
+            await queue.redisClient.send('HDEL', [queue.getKey('active-leases'), jobId]).catch(() => {})
+            continue
+          }
+
+          job.leaseToken = leaseToken
+          job.processedOn = claimedAt
+          job.heartbeatAt = claimedAt
+          queue.events.emitJobActive(jobId)
+
+          this.jobsDispatched += 1
+          let task!: Promise<void>
+          task = this.processClaimedJob(job, leaseToken).finally(() => {
+            this.activeTasks.delete(task)
+          })
+          this.activeTasks.add(task)
+          totalLaunched += 1
+        }
+        catch (startErr) {
+          this.logger.error(`Failed to start claimed job ${jobId}: ${toError(startErr).message}`)
+          // Return stranded job cleanly to waiting if startJob failed before execution
           await queue.redisClient.send('LREM', [queue.getKey('active'), '0', jobId]).catch(() => {})
           await queue.redisClient.send('HDEL', [queue.getKey('active-leases'), jobId]).catch(() => {})
-          continue
+          await queue.redisClient.send('RPUSH', [queue.getKey('waiting'), jobId]).catch(() => {})
         }
-
-        job.leaseToken = leaseToken
-        await queue.redisClient.send('HSET', [
-          queue.getJobKey(jobId),
-          'processedOn',
-          claimedAt.toString(),
-          'heartbeatAt',
-          claimedAt.toString(),
-          'leaseToken',
-          leaseToken,
-        ])
-        job.processedOn = claimedAt
-        job.heartbeatAt = claimedAt
-        queue.events.emitJobActive(jobId)
-
-        let task!: Promise<void>
-        task = this.processClaimedJob(job, leaseToken).finally(() => {
-          this.activeTasks.delete(task)
-        })
-        this.activeTasks.add(task)
-        totalLaunched += 1
       }
     }
 
@@ -402,10 +434,13 @@ export class QueueWorker {
     queueJob.signal = abortController.signal
     this.activeControllers.add(abortController)
 
-    // Heartbeat active jobs at lease / 3 so long jobs (>30s) are NEVER falsely stalled!
+    // Heartbeat active jobs below lease/2 so long or short-lease jobs never falsely stall
     const lease = Number(queueJob.opts.lease) > 0 ? Number(queueJob.opts.lease) : queueJob.queue.stalledThreshold
-    const beatInterval = Math.max(100, Math.floor(lease / 3))
+    const beatInterval = Math.max(10, Math.min(Math.max(10, Math.floor(lease / 2)), Math.floor(lease / 3) || 10))
+    let beatInFlight = false
     let beatTimer: ReturnType<typeof setInterval> | null = setInterval(() => {
+      if (beatInFlight) return
+      beatInFlight = true
       queueJob.heartbeat(leaseToken).then((alive) => {
         if (!alive) {
           if (beatTimer) {
@@ -416,12 +451,18 @@ export class QueueWorker {
         }
       }).catch((err) => {
         this.logger.warn(`Heartbeat failed for job ${queueJob.id}: ${toError(err).message}`)
+      }).finally(() => {
+        beatInFlight = false
       })
     }, beatInterval)
     if (typeof beatTimer.unref === 'function') beatTimer.unref()
 
     try {
-      const result = await this.processor.processWithTimeout(queueJob, timeout)
+      const result = await this.processor.processWithTimeout(queueJob, timeout, {
+        abortController,
+        maxTries: this.options.maxTries,
+        workerMiddleware: this.options.middleware,
+      })
       const completed = await queueJob.moveToCompleted(result, leaseToken)
       if (!completed) {
         this.logger.debug(`Skipped completion for job ${queueJob.id} (released, deleted, or lease lost)`)
@@ -446,7 +487,7 @@ export class QueueWorker {
   }
 
   private async handleJobException(queueJob: Job<any>, error: Error, leaseToken: string): Promise<void> {
-    // Support middleware release without burning an attempt
+    // 1. Middleware-requested release WITHOUT burning an attempt
     const releaseAfterSeconds = (error as any)?.releaseAfterSeconds
     if (typeof releaseAfterSeconds === 'number' && Number.isFinite(releaseAfterSeconds) && releaseAfterSeconds >= 0) {
       const delayMs = Math.max(0, Math.floor(releaseAfterSeconds * 1000))
@@ -462,8 +503,32 @@ export class QueueWorker {
 
     const maxTries = queueJob.opts.attempts ?? this.options.maxTries
     const nextAttempt = queueJob.attemptsMade + 1
+    const forceTerminal = (error instanceof JobManualFailError) || Boolean((error as any)?.isTerminal)
 
-    if (nextAttempt < maxTries) {
+    // 2. JobBase.release(delayMs) respects maxTries so it can never loop infinitely
+    if (error instanceof JobManualReleaseError && nextAttempt < maxTries) {
+      const retried = error.releaseDelayMs > 0
+        ? await queueJob.moveToDelayedRetry(error, Date.now() + error.releaseDelayMs, leaseToken)
+        : await queueJob.retryImmediately(error, leaseToken)
+      if (retried) {
+        this.emitter.emit('jobRetry', queueJob)
+      }
+      return
+    }
+
+    // 3. Honor Dead Letter Queue maxRetries cap before retrying
+    const perJobDlq = typeof queueJob.opts.deadLetter === 'object' && queueJob.opts.deadLetter !== null
+      ? queueJob.opts.deadLetter as DeadLetterQueueOptions
+      : undefined
+    const useDeadLetter = queueJob.opts.deadLetter !== undefined
+      ? (perJobDlq ? perJobDlq.enabled !== false : Boolean(queueJob.opts.deadLetter))
+      : Boolean(queueJob.queue.getDefaultDeadLetterOptions()?.enabled)
+    const deadLetterMaxRetries = (
+      perJobDlq?.maxRetries ?? queueJob.queue.getDefaultDeadLetterOptions()?.maxRetries
+    ) ?? maxTries
+    const shouldMoveToDlq = useDeadLetter && (forceTerminal || nextAttempt >= deadLetterMaxRetries)
+
+    if (!forceTerminal && !shouldMoveToDlq && nextAttempt < maxTries) {
       const configuredBackoff = queueJob.opts.backoff
       const delayMs = configuredBackoff
         ? backoffDelay(configuredBackoff, nextAttempt)
@@ -489,15 +554,7 @@ export class QueueWorker {
     await queueJob.queue.onJobFailed(queueJob)
     this.jobsFailed += 1
 
-    // Honor Dead Letter Queue if configured on job or queue
-    const perJobDlq = typeof queueJob.opts.deadLetter === 'object' && queueJob.opts.deadLetter !== null
-      ? queueJob.opts.deadLetter as DeadLetterQueueOptions
-      : undefined
-    const useDeadLetter = queueJob.opts.deadLetter !== undefined
-      ? (perJobDlq ? perJobDlq.enabled !== false : Boolean(queueJob.opts.deadLetter))
-      : Boolean(queueJob.queue.getDefaultDeadLetterOptions()?.enabled)
-
-    if (useDeadLetter) {
+    if (shouldMoveToDlq) {
       await queueJob.queue.moveJobToDeadLetter(
         queueJob,
         `Failed after ${queueJob.attemptsMade} attempts: ${error.message}`,
@@ -513,19 +570,25 @@ export class QueueWorker {
       serializedPayload = '{}'
     }
 
-    await this.failedJobManager.log(
-      this.options.connection,
-      queueJob.queue.name,
-      serializedPayload,
-      error,
-      queueJob.opts,
-    )
+    try {
+      await this.failedJobManager.log(
+        this.options.connection,
+        queueJob.queue.name,
+        serializedPayload,
+        error,
+        queueJob.opts,
+      )
+    }
+    catch (logErr) {
+      this.logger.error(`Failed to persist failed job record for ${queueJob.id}: ${toError(logErr).message}`)
+    }
 
     this.emitter.emit('jobFailed', queueJob, error)
   }
 
   private shouldStopDueToLimits(): boolean {
-    if (this.options.maxJobs > 0 && this.jobsProcessed >= this.options.maxJobs) {
+    const totalFinished = this.jobsProcessed + this.jobsFailed
+    if (this.options.maxJobs > 0 && (totalFinished >= this.options.maxJobs || this.jobsDispatched >= this.options.maxJobs)) {
       this.logger.info(`Reached max jobs limit (${this.options.maxJobs})`)
       return true
     }
@@ -539,9 +602,10 @@ export class QueueWorker {
     }
 
     if (this.options.memory > 0) {
-      const memoryUsageMB = process.memoryUsage().heapUsed / 1024 / 1024
+      const memoryUsageMB = process.memoryUsage().rss / 1024 / 1024
       if (memoryUsageMB >= this.options.memory) {
-        this.logger.warn(`Memory limit exceeded (${memoryUsageMB.toFixed(1)}MB >= ${this.options.memory}MB)`)
+        this.stopStatus = 12
+        this.logger.warn(`Memory limit exceeded (RSS ${memoryUsageMB.toFixed(1)}MB >= ${this.options.memory}MB)`)
         this.emitter.emit('memoryExceeded')
         return true
       }
@@ -556,7 +620,9 @@ export class QueueWorker {
       const finish = () => {
         if (settled) return
         settled = true
-        this.sleepCancel = null
+        if (this.sleepCancel === finish) {
+          this.sleepCancel = null
+        }
         clearTimeout(t)
         resolve()
       }
@@ -584,7 +650,7 @@ export class QueueWorker {
       paused: this.paused,
       startTime: this.startTime,
       uptime: Math.floor((Date.now() - this.startTime.getTime()) / 1000),
-      memoryUsage: Math.round((process.memoryUsage().heapUsed / 1024 / 1024) * 100) / 100,
+      memoryUsage: Math.round((process.memoryUsage().rss / 1024 / 1024) * 100) / 100,
       isRunning: this.isRunning,
     }
   }

@@ -2,11 +2,25 @@ import type { RedisClient } from 'bun'
 import type { MemoryStore } from './drivers/memory-client'
 
 export type LogLevel = 'debug' | 'info' | 'warn' | 'error' | 'silent'
+export type LogFormat = 'text' | 'json'
+
+export interface LogEntry {
+  timestamp: string
+  level: Exclude<LogLevel, 'silent'>
+  scope: string
+  message: string
+  context?: Record<string, unknown>
+  args?: any[]
+}
+
+export type LogSink = (entry: LogEntry) => void
 
 export interface QueueConfig {
   driver?: QueueDriverName
   verbose?: boolean
   logLevel?: LogLevel
+  logFormat?: LogFormat
+  logSink?: LogSink
   redis?: {
     url?: string
     client?: RedisClient
@@ -89,6 +103,8 @@ export interface QueueManagerConfig {
     driver: QueueDriverName
     table?: string
     prefix?: string
+    path?: string
+    url?: string
   }
   batching?: {
     driver: QueueDriverName

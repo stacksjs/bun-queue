@@ -42,16 +42,17 @@ export class WorkerManager {
     return worker
   }
 
-  async stopWorker(name: string, options: { wait?: boolean } = {}): Promise<boolean> {
+  async stopWorker(name: string, options: { wait?: boolean, timeout?: number } = {}): Promise<boolean> {
     const entry = this.workers.get(name)
     if (!entry) return false
 
-    await entry.worker.stop(0, { ...options, close: true })
+    // Do NOT close FailedJobManager until work() finishes draining (work().finally closes it safely)
+    await entry.worker.stop(0, { wait: options.wait, timeout: options.timeout, close: Boolean(options.wait) })
     this.workers.delete(name)
     return true
   }
 
-  async stopAllWorkers(options: { wait?: boolean } = {}): Promise<void> {
+  async stopAllWorkers(options: { wait?: boolean, timeout?: number } = {}): Promise<void> {
     for (const timer of this.monitorTimers) {
       clearInterval(timer)
     }
@@ -59,7 +60,9 @@ export class WorkerManager {
 
     const entries = Array.from(this.workers.values())
     this.workers.clear()
-    await Promise.allSettled(entries.map(e => e.worker.stop(0, { ...options, close: true })))
+    await Promise.allSettled(
+      entries.map(e => e.worker.stop(0, { wait: options.wait, timeout: options.timeout, close: Boolean(options.wait) })),
+    )
   }
 
   async restartWorker(name: string): Promise<QueueWorker | null> {
@@ -131,9 +134,9 @@ export class WorkerManager {
     await this.restartAllWorkers()
   }
 
-  async terminate(): Promise<void> {
+  async terminate(timeout = 15_000): Promise<void> {
     this.logger.info('Terminating all queue workers...')
-    await this.stopAllWorkers({ wait: true })
+    await this.stopAllWorkers({ wait: true, timeout })
   }
 
   /**

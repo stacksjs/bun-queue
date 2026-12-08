@@ -1,10 +1,11 @@
 import type { QueueConnectionConfig, QueueManagerConfig } from './types'
+import { RedisClient } from 'bun'
 import { Database } from 'bun:sqlite'
 import { config as globalConfig } from './config'
 import { MemoryStore } from './drivers/memory-client'
 import { createLogger } from './logger'
 import { Queue } from './queue'
-import { resolveRedisUrl } from './utils'
+import { hasExternalClient, resolveRedisUrl } from './utils'
 
 export interface QueueConnection {
   name: string
@@ -15,43 +16,49 @@ export interface QueueConnection {
 }
 
 function createDefaultManagerConfig(): QueueManagerConfig {
+  const sharedDefaults = {
+    prefix: globalConfig.prefix || 'queue',
+    logLevel: globalConfig.logLevel,
+    clusterHashTags: globalConfig.clusterHashTags,
+    metrics: globalConfig.metrics ? { ...globalConfig.metrics } : undefined,
+    cleanup: globalConfig.cleanup ? { ...globalConfig.cleanup } : undefined,
+    stalledThreshold: globalConfig.stalledThreshold,
+    stalledJobCheckInterval: globalConfig.stalledJobCheckInterval,
+    maxStalledJobRetries: globalConfig.maxStalledJobRetries,
+  }
   return {
-    default: 'redis',
+    default: globalConfig.driver || 'redis',
     connections: {
       redis: {
         driver: 'redis',
         redis: {
           url: resolveRedisUrl({ driver: 'redis', redis: globalConfig.redis }),
         },
-        prefix: globalConfig.prefix || 'queue',
-        logLevel: globalConfig.logLevel,
+        ...sharedDefaults,
       },
       dragonfly: {
         driver: 'dragonfly',
         dragonfly: {
           url: resolveRedisUrl({ driver: 'dragonfly', dragonfly: globalConfig.dragonfly }),
         },
-        prefix: globalConfig.prefix || 'queue',
-        logLevel: globalConfig.logLevel,
+        ...sharedDefaults,
       },
       valkey: {
         driver: 'valkey',
         valkey: {
           url: resolveRedisUrl({ driver: 'valkey', valkey: globalConfig.valkey }),
         },
-        prefix: globalConfig.prefix || 'queue',
-        logLevel: globalConfig.logLevel,
+        ...sharedDefaults,
       },
       memory: {
         driver: 'memory',
-        prefix: globalConfig.prefix || 'queue',
-        logLevel: globalConfig.logLevel,
+        ...sharedDefaults,
       },
       database: {
         driver: 'database',
-        table: 'bun_queue_kv',
-        prefix: globalConfig.prefix || 'queue',
-        logLevel: globalConfig.logLevel,
+        table: globalConfig.database?.table || globalConfig.table || 'bun_queue_kv',
+        database: globalConfig.database ? { ...globalConfig.database } : undefined,
+        ...sharedDefaults,
       },
     },
   }
@@ -102,6 +109,7 @@ export class QueueManager {
   private createConnection(name: string, rawConfig: QueueConnectionConfig): QueueConnection {
     const queues = new Map<string, Queue<any>>()
     let sharedDb: Database | null = null
+    let sharedRedisClient: RedisClient | null = null
 
     let connectionConfig: QueueConnectionConfig = { ...rawConfig }
     if (rawConfig.driver === 'memory' && !rawConfig.memory?.store) {
@@ -125,12 +133,30 @@ export class QueueManager {
         },
       }
     }
+    else if (
+      (rawConfig.driver === 'redis' || rawConfig.driver === 'dragonfly' || rawConfig.driver === 'valkey')
+      && !hasExternalClient(rawConfig)
+    ) {
+      // Share a single TCP RedisClient across all queues on this connection
+      sharedRedisClient = new RedisClient(resolveRedisUrl(rawConfig))
+      connectionConfig = {
+        ...rawConfig,
+        [rawConfig.driver]: {
+          ...(rawConfig[rawConfig.driver] || {}),
+          client: sharedRedisClient,
+        },
+      }
+    }
 
     return {
       name,
       config: connectionConfig,
       queues,
       queue: <T = any>(queueName = 'default'): Queue<T> => {
+        const existing = queues.get(queueName)
+        if (existing && existing.isClosed()) {
+          queues.delete(queueName)
+        }
         if (!queues.has(queueName)) {
           const q = new Queue<T>(queueName, connectionConfig)
           queues.set(queueName, q)
@@ -141,6 +167,15 @@ export class QueueManager {
         const list = Array.from(queues.values())
         queues.clear()
         await Promise.allSettled(list.map(q => q.close()))
+        if (sharedRedisClient) {
+          try {
+            sharedRedisClient.close()
+          }
+          catch {
+            // Ignore already-closed Redis client
+          }
+          sharedRedisClient = null
+        }
         if (sharedDb) {
           try {
             sharedDb.close()
@@ -243,7 +278,11 @@ export function getQueueManager(config?: QueueManagerConfig): QueueManager {
 }
 
 export function setQueueManager(manager: QueueManager): void {
+  const prev = globalQueueManager
   globalQueueManager = manager
+  if (prev && prev !== manager) {
+    void prev.close().catch(() => {})
+  }
 }
 
 export async function closeQueueManager(): Promise<void> {
