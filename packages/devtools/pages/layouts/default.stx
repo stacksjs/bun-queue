@@ -2,9 +2,10 @@
   import { badgeClass, queueBadgeClass, progressBarColorClass, dotColor, healthColor } from '@/functions/statusColors'
   import { formatTime, formatDuration, formatEventTime, statusLabel } from '@/functions/formatting'
   import { chartOptions, createLineDataset } from '@/functions/charts'
+  import { useSidebar } from '@/stores/sidebar'
 
-  // Sidebar state from store
-  const { collapsed, toggle } = useStore('sidebar')
+  // Initialize and read sidebar store
+  const { collapsed, toggle } = useSidebar()
 
   // Register shared helpers on stx.helpers — available in all template expressions
   Object.assign(stx.helpers, {

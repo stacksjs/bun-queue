@@ -150,12 +150,12 @@
 
           <!-- View Details link -->
           <div class='flex justify-end'>
-            <a
-              :href='"/batches/" + batch.id'
+            <StxLink
+              :to='"/batches/" + encodeURIComponent(batch.id)'
               class='font-medium no-underline text-[0.8125rem] text-indigo-500 hover:text-indigo-400 hover:underline duration-150 transition-colors'
             >
               View Details &rarr;
-            </a>
+            </StxLink>
           </div>
         </div>
       </template>

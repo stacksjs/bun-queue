@@ -45,12 +45,14 @@
   }
 
   const statusMessage = state<string>('Loading dependency graph...')
+  const tooltipVisible = state<boolean>(false)
+  const tooltipName = state<string>('')
+  const tooltipId = state<string>('')
+  const tooltipStatus = state<string>('waiting')
+  const tooltipX = state<number>(0)
+  const tooltipY = state<number>(0)
 
   const graphContainer = useRef<HTMLDivElement>('graph-container')
-  const tooltipRef = useRef<HTMLDivElement>('tooltip')
-  const tooltipNameRef = useRef<HTMLDivElement>('tooltip-name')
-  const tooltipIdRef = useRef<HTMLDivElement>('tooltip-id')
-  const tooltipStatusRef = useRef<HTMLDivElement>('tooltip-status')
 
   function getStatusColor(status: string): string {
     return STATUS_COLORS[status] || DEFAULT_STATUS_COLOR
@@ -60,15 +62,23 @@
 
   let simulation: d3.Simulation<GraphNode, GraphLink> | null = null
 
-  function loadDependencies(): void {
-    depsStore.refetch()
+  function cleanupGraph(): void {
+    if (simulation) {
+      simulation.stop()
+      simulation = null
+    }
+    if (graphContainer.current) {
+      d3.select(graphContainer.current).selectAll('svg').remove()
+    }
   }
 
   function buildGraph(data: GraphData): void {
     const container: HTMLDivElement = graphContainer.current
-    const tooltipEl: HTMLDivElement = tooltipRef.current
-    const width: number = container.clientWidth
-    const height: number = container.clientHeight
+    if (!container) return
+    cleanupGraph()
+
+    const width: number = container.clientWidth || 800
+    const height: number = container.clientHeight || 500
 
     const svg = d3.select(container)
       .append('svg')
@@ -125,35 +135,20 @@
       .attr('fill', (d: GraphNode) => getStatusColor(d.status))
       .on('mouseover', function(event: MouseEvent, d: GraphNode) {
         d3.select(this).attr('r', 16).attr('stroke-width', 3)
-
-        const nameEl: HTMLDivElement = tooltipNameRef.current
-        const idEl: HTMLDivElement = tooltipIdRef.current
-        const statusEl: HTMLDivElement = tooltipStatusRef.current
-
-        nameEl.textContent = d.name || d.label || 'Job'
-        idEl.textContent = 'ID: ' + d.id
-
-        const badgeStatus: string = d.status || 'waiting'
-        const badgeColors: Record<string, string> = {
-          completed: 'background: rgba(16, 185, 129, 0.2); color: #10b981;',
-          active: 'background: rgba(99, 102, 241, 0.2); color: #6366f1;',
-          waiting: 'background: rgba(245, 158, 11, 0.2); color: #f59e0b;',
-          failed: 'background: rgba(239, 68, 68, 0.2); color: #ef4444;',
-        }
-        statusEl.innerHTML =
-          `<span style="display: inline-block; padding: 1px 6px; border-radius: 9999px; font-size: 10px; font-weight: 500; ${badgeColors[badgeStatus] || badgeColors.waiting}">${d.status || 'unknown'}</span>`
-
-        tooltipEl.style.left = (event.pageX + 12) + 'px'
-        tooltipEl.style.top = (event.pageY - 10) + 'px'
-        tooltipEl.style.opacity = '1'
+        tooltipName.set(d.name || d.label || 'Job')
+        tooltipId.set('ID: ' + d.id)
+        tooltipStatus.set(d.status || 'waiting')
+        tooltipX.set(event.pageX + 12)
+        tooltipY.set(event.pageY - 10)
+        tooltipVisible.set(true)
       })
       .on('mousemove', function(event: MouseEvent) {
-        tooltipEl.style.left = (event.pageX + 12) + 'px'
-        tooltipEl.style.top = (event.pageY - 10) + 'px'
+        tooltipX.set(event.pageX + 12)
+        tooltipY.set(event.pageY - 10)
       })
       .on('mouseout', function() {
         d3.select(this).attr('r', 12).attr('stroke-width', 2)
-        tooltipEl.style.opacity = '0'
+        tooltipVisible.set(false)
       })
       .call(d3.drag<SVGCircleElement, GraphNode>()
         .on('start', (event: d3.D3DragEvent<SVGCircleElement, GraphNode, GraphNode>, d: GraphNode) => {
@@ -208,6 +203,10 @@
     statusMessage.set('')
     buildGraph(data)
   })
+
+  onDestroy(() => {
+    cleanupGraph()
+  })
 </script>
 
 <div class='flex overflow-hidden flex-col h-screen'>
@@ -241,11 +240,16 @@
     <div :show='statusMessage()' class='flex items-center justify-center h-full text-sm text-zinc-500'>{{ statusMessage() }}</div>
   </div>
 
-  <!-- Tooltip -->
-  <div class='absolute z-[200] px-3.5 py-2.5 text-xs text-zinc-50 bg-[#141419] border border-zinc-800 rounded-md opacity-0 shadow-lg duration-150 transition-opacity pointer-events-none' ref='tooltip'>
-    <div class='mb-1 font-semibold' ref='tooltip-name'></div>
-    <div class='font-mono text-[0.6875rem] text-zinc-500' ref='tooltip-id'></div>
-    <div class='mt-1' ref='tooltip-status'></div>
+  <!-- Tooltip (reactive stx — zero innerHTML / DOM XSS) -->
+  <div
+    class='absolute z-[200] px-3.5 py-2.5 text-xs text-zinc-50 bg-[#141419] border border-zinc-800 rounded-md shadow-lg duration-150 transition-opacity pointer-events-none'
+    :style='"left: " + tooltipX() + "px; top: " + tooltipY() + "px; opacity: " + (tooltipVisible() ? "1" : "0")'
+  >
+    <div class='mb-1 font-semibold'>{{ tooltipName() }}</div>
+    <div class='font-mono text-[0.6875rem] text-zinc-500'>{{ tooltipId() }}</div>
+    <div class='mt-1'>
+      <span class='inline-flex items-center px-2 py-0.5 font-medium text-[10px] rounded-full' :class='badgeClass(tooltipStatus())'>{{ tooltipStatus() }}</span>
+    </div>
   </div>
 </div>
 @endsection

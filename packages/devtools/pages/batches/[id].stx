@@ -70,7 +70,10 @@
 
   function loadBatch(): Promise<void> {
     return fetch('/api/batches/' + encodeURIComponent(batchId))
-      .then((res: Response) => res.json())
+      .then((res: Response) => {
+        if (!res.ok) throw new Error('HTTP ' + res.status)
+        return res.json()
+      })
       .then((batch: BatchData) => {
         batchName.set(batch.name || 'Batch ' + batch.id)
         batchStatus.set(batch.status || 'pending')
@@ -91,8 +94,11 @@
   function loadJobs(): Promise<void> {
     loading.set(true)
     return fetch('/api/batches/' + encodeURIComponent(batchId) + '/jobs')
-      .then((res: Response) => res.json())
-      .then((data: BatchJob[]) => { jobs.set(data) })
+      .then((res: Response) => {
+        if (!res.ok) throw new Error('HTTP ' + res.status)
+        return res.json()
+      })
+      .then((data: BatchJob[]) => { jobs.set(data || []) })
       .catch((e: unknown) => { console.error('Failed to load batch jobs:', e) })
       .finally(() => { loading.set(false) })
   }
@@ -100,7 +106,6 @@
   onMount((): void => {
     loadBatch()
     loadJobs()
-    useInterval(() => { loadBatch(); loadJobs() }, 10000)
   })
 </script>
 
@@ -214,7 +219,7 @@
             <td class='px-3 py-2.5 text-xs text-zinc-400 border-b border-zinc-800'>{{ formatTime(job.createdAt) }}</td>
             <td class='px-3 py-2.5 font-mono tabular-nums text-right text-xs text-zinc-400 border-b border-zinc-800'>{{ job.duration ? job.duration + 'ms' : '—' }}</td>
             <td class='px-3 py-2.5 text-[0.8125rem] border-b border-zinc-800'>
-              <StxLink :to='"/jobs/" + job.id' class='no-underline text-indigo-500 hover:underline'>View</StxLink>
+              <StxLink :to='"/jobs/" + encodeURIComponent(job.id)' class='no-underline text-indigo-500 hover:underline'>View</StxLink>
             </td>
           </tr>
         </template>

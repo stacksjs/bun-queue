@@ -11,10 +11,10 @@
     totalJobs?: number
     jobCount?: number
     total?: number
-    active?: number
-    waiting?: number
-    completed?: number
-    failed?: number
+    activeJobs?: number
+    waitingJobs?: number
+    completedJobs?: number
+    failedJobs?: number
     createdAt?: string
     updatedAt?: string
   }
@@ -43,16 +43,19 @@
 
   function loadGroup(): Promise<void> {
     return fetch('/api/groups/' + encodeURIComponent(groupId))
-      .then((res: Response) => res.json())
+      .then((res: Response) => {
+        if (!res.ok) throw new Error('HTTP ' + res.status)
+        return res.json()
+      })
       .then((group: GroupData) => {
         groupName.set(group.name || groupId)
         useTitle((group.name || groupId) + ' — bun-queue')
 
         statTotal.set(group.totalJobs || group.jobCount || group.total || 0)
-        statActive.set(group.active || 0)
-        statWaiting.set(group.waiting || 0)
-        statCompleted.set(group.completed || 0)
-        statFailed.set(group.failed || 0)
+        statActive.set(group.activeJobs || 0)
+        statWaiting.set(group.waitingJobs || 0)
+        statCompleted.set(group.completedJobs || 0)
+        statFailed.set(group.failedJobs || 0)
 
         metaCreated.set(formatTime(group.createdAt))
         metaUpdated.set(formatTime(group.updatedAt))
@@ -62,7 +65,10 @@
 
   function loadJobs(): Promise<void> {
     return fetch('/api/groups/' + encodeURIComponent(groupId) + '/jobs')
-      .then((res: Response) => res.json())
+      .then((res: Response) => {
+        if (!res.ok) throw new Error('HTTP ' + res.status)
+        return res.json()
+      })
       .then((data: GroupJob[]) => { jobs.set(data || []) })
       .catch((e: unknown) => { console.error('Failed to load group jobs:', e) })
       .finally(() => { loading.set(false) })
@@ -74,7 +80,6 @@
 
   onMount((): void => {
     loadAll()
-    useInterval(() => { loadAll() }, 10000)
   })
 </script>
 
@@ -160,7 +165,7 @@
             </td>
             <td class='px-3 py-2.5 text-xs text-zinc-400 border-b border-zinc-800'>{{ formatTime(job.updatedAt || job.createdAt) }}</td>
             <td class='px-3 py-2.5 text-[0.8125rem] border-b border-zinc-800'>
-              <StxLink :to='"/jobs/" + job.id' class='no-underline text-indigo-500 hover:underline'>View</StxLink>
+              <StxLink :to='"/jobs/" + encodeURIComponent(job.id)' class='no-underline text-indigo-500 hover:underline'>View</StxLink>
             </td>
           </tr>
         </template>

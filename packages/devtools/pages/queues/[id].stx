@@ -15,11 +15,12 @@
   interface QueueData {
     id: string
     name: string
-    paused?: boolean
-    waiting?: number
-    active?: number
-    completed?: number
-    failed?: number
+    status: string
+    jobCount: number
+    pendingJobs: number
+    activeJobs: number
+    completedJobs: number
+    failedJobs: number
   }
 
   interface QueueJob {
@@ -63,21 +64,20 @@
   const throughputRef = useRef<HTMLCanvasElement>('throughput-chart')
 
   function loadQueue(): void {
-    fetch('/api/queues')
-      .then((res: Response) => res.json())
-      .then((queues: QueueData[]) => {
-        const q: QueueData | undefined = queues.find((q: QueueData) => q.id === queueId || q.name === queueId)
-        if (!q) return
-
+    fetch('/api/queues/' + encodeURIComponent(queueId))
+      .then((res: Response) => {
+        if (!res.ok) throw new Error('HTTP ' + res.status)
+        return res.json()
+      })
+      .then((q: QueueData) => {
         queueName.set(q.name || queueId)
-        queueStatus.set(q.paused ? 'paused' : 'active')
+        queueStatus.set(q.status || 'active')
 
-        const total: number = (q.waiting || 0) + (q.active || 0) + (q.completed || 0) + (q.failed || 0)
-        statTotal.set(total)
-        statPending.set(q.waiting || 0)
-        statActive.set(q.active || 0)
-        statCompleted.set(q.completed || 0)
-        statFailed.set(q.failed || 0)
+        statTotal.set(q.jobCount || 0)
+        statPending.set(q.pendingJobs || 0)
+        statActive.set(q.activeJobs || 0)
+        statCompleted.set(q.completedJobs || 0)
+        statFailed.set(q.failedJobs || 0)
       })
       .catch((e: unknown) => {
         console.error('Failed to load queue:', e)
@@ -86,7 +86,10 @@
 
   function loadJobs(): void {
     fetch('/api/jobs?queue=' + encodeURIComponent(queueId))
-      .then((res: Response) => res.json())
+      .then((res: Response) => {
+        if (!res.ok) throw new Error('HTTP ' + res.status)
+        return res.json()
+      })
       .then((data: QueueJob[]) => {
         jobs.set(data || [])
         errorMessage.set('')
@@ -102,10 +105,13 @@
 
   function loadThroughput(): void {
     fetch('/api/metrics?queue=' + encodeURIComponent(queueId))
-      .then((res: Response) => res.json())
-      .then((data: { throughput?: ThroughputPoint[] }) => {
-        const labels: string[] = data.throughput ? data.throughput.map((d: ThroughputPoint) => d.label || d.time || '') : []
-        const values: number[] = data.throughput ? data.throughput.map((d: ThroughputPoint) => d.value || d.count || 0) : []
+      .then((res: Response) => {
+        if (!res.ok) throw new Error('HTTP ' + res.status)
+        return res.json()
+      })
+      .then((data: { timestamps?: string[], throughput?: number[] }) => {
+        const labels: string[] = Array.isArray(data.timestamps) ? data.timestamps : []
+        const values: number[] = Array.isArray(data.throughput) ? data.throughput : []
 
         if (!throughputRef.current) return
         const ctx = throughputRef.current.getContext('2d')
@@ -152,10 +158,13 @@
       })
   }
 
-  onMount((): void => {
+  onMount((): (() => void) => {
     loadQueue()
     loadJobs()
     loadThroughput()
+    return () => {
+      if (throughputChart) { throughputChart.destroy(); throughputChart = null }
+    }
   })
 </script>
 
@@ -237,7 +246,7 @@
     </div>
 
     <!-- Empty state -->
-    <div :show='!loading() && jobs().length === 0' class='py-8 text-[0.8125rem] text-center text-zinc-500'>
+    <div :show='!loading() && !errorMessage() && jobs().length === 0' class='py-8 text-[0.8125rem] text-center text-zinc-500'>
       No jobs found in this queue.
     </div>
 
@@ -271,7 +280,7 @@
             <td class='px-3 py-2.5 text-xs text-zinc-400 border-b border-zinc-800'>{{ formatTime(job.createdAt) }}</td>
             <td class='px-3 py-2.5 font-mono tabular-nums text-right text-xs text-zinc-400 border-b border-zinc-800'>{{ job.duration ? job.duration + 'ms' : '—' }}</td>
             <td class='px-3 py-2.5 text-[0.8125rem] border-b border-zinc-800'>
-              <StxLink :to='"/jobs/" + job.id' class='no-underline text-indigo-500 hover:underline'>View</StxLink>
+              <StxLink :to='"/jobs/" + encodeURIComponent(job.id)' class='no-underline text-indigo-500 hover:underline'>View</StxLink>
             </td>
           </tr>
         </template>

@@ -53,9 +53,11 @@
   }
 
   function loadMetrics(timeRange: string): void {
-    statsStore.refetch()
-    globalThis.fetch('/api/metrics?timeRange=' + timeRange)
-      .then((res: Response) => res.json())
+    fetch('/api/metrics?timeRange=' + encodeURIComponent(timeRange))
+      .then((res: Response) => {
+        if (!res.ok) throw new Error('HTTP ' + res.status)
+        return res.json()
+      })
       .then((mData: MetricsData) => {
         statThroughput.set(
           mData.throughput.length > 0
@@ -109,11 +111,17 @@
       })
   }
 
-  onMount((): void => {
+  onMount((): (() => void) => {
     const params = useSearchParams()
     const initRange: string = params.get('timeRange') || '24h'
     activeRange.set(initRange)
     loadMetrics(initRange)
+
+    return () => {
+      if (throughputChart) { throughputChart.destroy(); throughputChart = null }
+      if (latencyChart) { latencyChart.destroy(); latencyChart = null }
+      if (errorRateChart) { errorRateChart.destroy(); errorRateChart = null }
+    }
   })
 </script>
 
@@ -127,7 +135,7 @@
       <template @for='range in timeRanges()'>
         <button
           class='px-3.5 py-1.5 font-medium text-sm text-zinc-400 hover:text-zinc-50 hover:bg-[#1e1e26] border-none rounded duration-150 transition-all cursor-pointer time-range-btn'
-          :class='{ } === activeRange() range active:'
+          :class='{ active: activeRange() === range }'
           @click='selectRange(range)'
         >{{ range }}</button>
       </template>

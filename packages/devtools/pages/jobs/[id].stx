@@ -27,6 +27,8 @@
 
   const loading = state<boolean>(true)
   const loadError = state<boolean>(false)
+  const actionError = state<string>('')
+  const confirmingDelete = state<boolean>(false)
   const jobName = state<string>('')
   const status = state<string>('')
   const duration = state<number | null>(null)
@@ -61,8 +63,12 @@
   function loadJob(): void {
     loading.set(true)
     loadError.set(false)
+    actionError.set('')
     fetch('/api/jobs/' + encodeURIComponent(jobId))
-      .then((res: Response) => res.json())
+      .then((res: Response) => {
+        if (!res.ok) throw new Error('HTTP ' + res.status)
+        return res.json()
+      })
       .then((job: JobDetail) => {
         jobName.set(job.name || 'Job ' + job.id)
         status.set(job.status)
@@ -98,16 +104,36 @@
   }
 
   function retryJob(): void {
+    actionError.set('')
     fetch('/api/jobs/' + encodeURIComponent(jobId) + '/retry', { method: 'POST' })
-      .then(() => { loadJob() })
-      .catch((e: unknown) => { console.error('Retry failed:', e) })
+      .then((res: Response) => {
+        if (!res.ok) throw new Error('Retry failed (HTTP ' + res.status + ')')
+        loadJob()
+      })
+      .catch((e: unknown) => {
+        actionError.set(e instanceof Error ? e.message : 'Retry failed')
+      })
   }
 
-  function deleteJob(): void {
-    if (!confirm('Are you sure you want to delete this job?')) return
+  function requestDelete(): void {
+    confirmingDelete.set(true)
+  }
+
+  function cancelDelete(): void {
+    confirmingDelete.set(false)
+  }
+
+  function confirmDeleteJob(): void {
+    actionError.set('')
     fetch('/api/jobs/' + encodeURIComponent(jobId), { method: 'DELETE' })
-      .then(() => { navigate('/jobs') })
-      .catch((e: unknown) => { console.error('Delete failed:', e) })
+      .then((res: Response) => {
+        if (!res.ok) throw new Error('Delete failed (HTTP ' + res.status + ')')
+        navigate('/jobs')
+      })
+      .catch((e: unknown) => {
+        confirmingDelete.set(false)
+        actionError.set(e instanceof Error ? e.message : 'Delete failed')
+      })
   }
 
   onMount((): void => { loadJob() })
@@ -134,15 +160,21 @@
   </div>
 
   <!-- Action buttons -->
-  <div class='flex gap-3 mb-6'>
+  <div class='flex flex-wrap gap-3 items-center mb-6'>
     <button @click='retryJob()' class='inline-flex gap-1.5 items-center px-4 py-2 font-medium text-[0.8125rem] text-white bg-indigo-500 hover:bg-indigo-400 border border-transparent rounded-md duration-150 transition-all cursor-pointer' title='Retry this job'>
       <svg width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><polyline points='23 4 23 10 17 10'/><path d='M20.49 15a9 9 0 1 1-2.12-9.36L23 10'/></svg>
       Retry
     </button>
-    <button @click='deleteJob()' class='inline-flex gap-1.5 items-center px-4 py-2 font-medium text-[0.8125rem] text-red-500 bg-red-500/15 hover:bg-red-500/25 border border-red-500/30 rounded-md duration-150 transition-all cursor-pointer' title='Delete this job'>
+    <button :if='!confirmingDelete()' @click='requestDelete()' class='inline-flex gap-1.5 items-center px-4 py-2 font-medium text-[0.8125rem] text-red-500 bg-red-500/15 hover:bg-red-500/25 border border-red-500/30 rounded-md duration-150 transition-all cursor-pointer' title='Delete this job'>
       <svg width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><polyline points='3 6 5 6 21 6'/><path d='M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2'/></svg>
       Delete
     </button>
+    <div :if='confirmingDelete()' class='inline-flex gap-2 items-center px-3 py-1.5 text-xs text-red-300 bg-red-500/10 border border-red-500/30 rounded-md'>
+      <span>Delete this job?</span>
+      <button @click='confirmDeleteJob()' class='px-2.5 py-1 font-medium text-white bg-red-600 hover:bg-red-500 border-none rounded cursor-pointer'>Confirm</button>
+      <button @click='cancelDelete()' class='px-2.5 py-1 font-medium text-zinc-300 bg-zinc-800 hover:bg-zinc-700 border-none rounded cursor-pointer'>Cancel</button>
+    </div>
+    <span :if='actionError()' class='text-xs text-red-400'>{{ actionError() }}</span>
   </div>
 
   <!-- Error panel -->

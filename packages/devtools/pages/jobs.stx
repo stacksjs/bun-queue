@@ -62,8 +62,11 @@
   })
 
   function retryJob(jobId: string): void {
-    globalThis.fetch('/api/jobs/' + encodeURIComponent(jobId) + '/retry', { method: 'POST' })
-      .then(() => jobsStore.refetch())
+    fetch('/api/jobs/' + encodeURIComponent(jobId) + '/retry', { method: 'POST' })
+      .then((res: Response) => {
+        if (!res.ok) throw new Error('Retry failed with HTTP ' + res.status)
+        jobsStore.refetch()
+      })
       .catch((err: unknown) => { console.error('Retry failed:', err) })
   }
 
@@ -74,7 +77,9 @@
   function flushBuffer(): void {
     const buffered: Job[] = buffer()
     if (buffered.length) {
-      allJobs.set(buffered.concat(allJobs()))
+      const bufferedIds = new Set(buffered.map((j: Job) => j.id))
+      const existing = allJobs().filter((j: Job) => !bufferedIds.has(j.id))
+      allJobs.set(buffered.concat(existing))
       buffer.set([])
     }
   }
@@ -114,34 +119,42 @@
     isAtTop.set(window.scrollY < 50)
   }, { passive: true })
 
-  const wsUrl: string | undefined = window.__BQ_WS_URL
   const wsStatus = state<string>('CLOSED')
 
-  onMount((): (() => void) | void => {
-    if (!wsUrl) return
+  onMount((): (() => void) => {
+    let ws: ReturnType<typeof useWebSocket> | null = null
+    let disposed = false
 
-    const ws = useWebSocket(wsUrl, {
-      immediate: false,
-      onOpen: () => {
-        wsStatus.set('OPEN')
-        ws.subscribe('dashboard')
-          .listen('job.added', handleJobEvent)
-          .listen('job.completed', handleJobEvent)
-          .listen('job.failed', handleJobEvent)
-          .listen('job.active', handleJobEvent)
-          .listen('job.stalled', handleJobEvent)
-          .listen('job.removed', (data: JobEvent) => {
-            const current: Job[] = allJobs()
-            allJobs.set(current.filter((j: Job) => j.id !== data.jobId))
-          })
-      },
-      onClose: () => { wsStatus.set('CLOSED') },
-      onError: () => { wsStatus.set('CLOSED') }
-    })
+    fetch('/api/config')
+      .then((res: Response) => (res.ok ? res.json() : null))
+      .then((cfg: { wsUrl?: string | null } | null) => {
+        if (disposed || !cfg?.wsUrl) return
 
-    const connectTimer = setTimeout(() => { ws.connect() }, 200)
+        ws = useWebSocket(cfg.wsUrl, {
+          immediate: true,
+          onOpen: () => {
+            wsStatus.set('OPEN')
+            ws!.subscribe('dashboard')
+              .listen('job.added', handleJobEvent)
+              .listen('job.completed', handleJobEvent)
+              .listen('job.failed', handleJobEvent)
+              .listen('job.active', handleJobEvent)
+              .listen('job.stalled', handleJobEvent)
+              .listen('job.removed', (data: JobEvent) => {
+                const current: Job[] = allJobs()
+                allJobs.set(current.filter((j: Job) => j.id !== data.jobId))
+              })
+          },
+          onClose: () => { wsStatus.set('CLOSED') },
+          onError: () => { wsStatus.set('CLOSED') },
+        })
+      })
+      .catch(() => {})
 
-    return () => { clearTimeout(connectTimer); ws.close() }
+    return () => {
+      disposed = true
+      if (ws) ws.close()
+    }
   })
 </script>
 
@@ -167,11 +180,11 @@
   <!-- Toolbar -->
   <div class='flex flex-wrap gap-3 items-center mb-6'>
     <div class='flex gap-1 p-1 bg-[#141419] border border-zinc-800 rounded-md' ref='filter-bar'>
-      <button class='px-3 py-1.5 font-medium text-sm text-zinc-400 hover:text-zinc-50 hover:bg-[#1e1e26] border-none rounded duration-150 transition-all cursor-pointer filter-btn' :class='"all" { } === activeFilter() active:' @click='activeFilter.set("all")' data-status='all'>All</button>
-      <button class='px-3 py-1.5 font-medium text-sm text-zinc-400 hover:text-zinc-50 hover:bg-[#1e1e26] border-none rounded duration-150 transition-all cursor-pointer filter-btn' :class='"waiting" { } === activeFilter() active:' @click='activeFilter.set("waiting")' data-status='waiting'>Waiting</button>
-      <button class='px-3 py-1.5 font-medium text-sm text-zinc-400 hover:text-zinc-50 hover:bg-[#1e1e26] border-none rounded duration-150 transition-all cursor-pointer filter-btn' :class='"active" { } === activeFilter() active:' @click='activeFilter.set("active")' data-status='active'>Active</button>
-      <button class='px-3 py-1.5 font-medium text-sm text-zinc-400 hover:text-zinc-50 hover:bg-[#1e1e26] border-none rounded duration-150 transition-all cursor-pointer filter-btn' :class='"completed" { } === activeFilter() active:' @click='activeFilter.set("completed")' data-status='completed'>Completed</button>
-      <button class='px-3 py-1.5 font-medium text-sm text-zinc-400 hover:text-zinc-50 hover:bg-[#1e1e26] border-none rounded duration-150 transition-all cursor-pointer filter-btn' :class='"failed" { } === activeFilter() active:' @click='activeFilter.set("failed")' data-status='failed'>Failed</button>
+      <button class='px-3 py-1.5 font-medium text-sm text-zinc-400 hover:text-zinc-50 hover:bg-[#1e1e26] border-none rounded duration-150 transition-all cursor-pointer filter-btn' :class='{ active: activeFilter() === "all" }' @click='activeFilter.set("all")' data-status='all'>All</button>
+      <button class='px-3 py-1.5 font-medium text-sm text-zinc-400 hover:text-zinc-50 hover:bg-[#1e1e26] border-none rounded duration-150 transition-all cursor-pointer filter-btn' :class='{ active: activeFilter() === "waiting" }' @click='activeFilter.set("waiting")' data-status='waiting'>Waiting</button>
+      <button class='px-3 py-1.5 font-medium text-sm text-zinc-400 hover:text-zinc-50 hover:bg-[#1e1e26] border-none rounded duration-150 transition-all cursor-pointer filter-btn' :class='{ active: activeFilter() === "active" }' @click='activeFilter.set("active")' data-status='active'>Active</button>
+      <button class='px-3 py-1.5 font-medium text-sm text-zinc-400 hover:text-zinc-50 hover:bg-[#1e1e26] border-none rounded duration-150 transition-all cursor-pointer filter-btn' :class='{ active: activeFilter() === "completed" }' @click='activeFilter.set("completed")' data-status='completed'>Completed</button>
+      <button class='px-3 py-1.5 font-medium text-sm text-zinc-400 hover:text-zinc-50 hover:bg-[#1e1e26] border-none rounded duration-150 transition-all cursor-pointer filter-btn' :class='{ active: activeFilter() === "failed" }' @click='activeFilter.set("failed")' data-status='failed'>Failed</button>
     </div>
     <div class='relative flex-1 max-w-[280px]'>
       <svg class='absolute left-3 top-1/2 text-zinc-500 pointer-events-none -translate-y-1/2' width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><circle cx='11' cy='11' r='8'/><line x1='21' y1='21' x2='16.65' y2='16.65'/></svg>
@@ -215,7 +228,7 @@
             <td class='px-4 py-2.5 text-xs text-zinc-400 border-b border-zinc-800'>{{ job.completedAt || job.failedAt || job.processedAt || job.createdAt }}</td>
             <td class='px-4 py-2.5 text-right whitespace-nowrap border-b border-zinc-800'>
               <button :if='job.status === "failed"' @click='retryJob(job.id)' class='mr-3 font-medium text-amber-400 text-xs hover:text-amber-300 bg-transparent border-none duration-150 transition-colors cursor-pointer'>Retry</button>
-              <StxLink :to='"/jobs/" + job.id' class='font-medium no-underline text-indigo-400 text-xs hover:text-indigo-500 hover:underline duration-150 transition-colors'>View Details</StxLink>
+              <StxLink :to='"/jobs/" + encodeURIComponent(job.id)' class='font-medium no-underline text-indigo-400 text-xs hover:text-indigo-500 hover:underline duration-150 transition-colors'>View Details</StxLink>
             </td>
           </tr>
         </template>

@@ -27,6 +27,7 @@
   }
 
   interface DashboardJob {
+    id: string
     name: string
     queue: string
     status: string
@@ -34,6 +35,7 @@
   }
 
   interface DashboardQueue {
+    id: string
     name: string
     activeJobs: number
     pendingJobs: number
@@ -94,9 +96,47 @@
     loadCharts()
   }
 
+  function renderQueueStatusChart(stats: DashboardStats): void {
+    if (!queueStatusCanvas.current || stats.totalJobs == null) return
+    if (queueStatusChart) queueStatusChart.destroy()
+    const ctx2 = queueStatusCanvas.current.getContext('2d')
+    const waiting = Math.max(0, (stats.totalJobs || 0) - (stats.activeJobs || 0) - (stats.completedJobs || 0) - (stats.failedJobs || 0))
+    queueStatusChart = new Chart(ctx2, {
+      type: 'doughnut',
+      data: {
+        labels: ['Completed', 'Active', 'Waiting', 'Failed'],
+        datasets: [{
+          data: [stats.completedJobs || 0, stats.activeJobs || 0, waiting, stats.failedJobs || 0],
+          backgroundColor: ['#10b981', '#6366f1', '#f59e0b', '#ef4444'],
+          borderColor: '#141419',
+          borderWidth: 2,
+        }],
+      },
+      options: {
+        responsive: true,
+        maintainAspectRatio: false,
+        plugins: {
+          legend: {
+            position: 'bottom',
+            labels: { color: '#a1a1aa', font: { size: 11 }, padding: 16, usePointStyle: true, pointStyleWidth: 8 },
+          },
+        },
+        cutout: '65%',
+      },
+    })
+  }
+
+  effect(() => {
+    const stats: DashboardStats = statsStore.data()
+    renderQueueStatusChart(stats)
+  })
+
   function loadCharts(): void {
-    globalThis.fetch('/api/metrics?timeRange=24h')
-      .then((metricsRes: Response) => metricsRes.json())
+    fetch('/api/metrics?timeRange=24h')
+      .then((metricsRes: Response) => {
+        if (!metricsRes.ok) throw new Error('HTTP ' + metricsRes.status)
+        return metricsRes.json()
+      })
       .then((metrics: MetricsData) => {
         if (!throughputCanvas.current) return
         if (throughputChart) throughputChart.destroy()
@@ -115,7 +155,7 @@
               pointRadius: 0,
               pointHitRadius: 10,
               borderWidth: 2,
-            }]
+            }],
           },
           options: {
             responsive: true,
@@ -123,37 +163,9 @@
             plugins: { legend: { display: false } },
             scales: {
               x: { grid: { color: 'rgba(39,39,42,0.5)' }, ticks: { color: '#71717a', font: { size: 10 }, maxRotation: 0, maxTicksLimit: 8 } },
-              y: { grid: { color: 'rgba(39,39,42,0.5)' }, ticks: { color: '#71717a', font: { size: 10 } }, beginAtZero: true }
-            }
-          }
-        })
-
-        const stats: DashboardStats = statsStore.data()
-        if (!queueStatusCanvas.current) return
-        if (queueStatusChart) queueStatusChart.destroy()
-        const ctx2 = queueStatusCanvas.current.getContext('2d')
-        queueStatusChart = new Chart(ctx2, {
-          type: 'doughnut',
-          data: {
-            labels: ['Completed', 'Active', 'Waiting', 'Failed'],
-            datasets: [{
-              data: [stats.completedJobs || 0, stats.activeJobs || 0, (stats.totalJobs || 0) - (stats.activeJobs || 0) - (stats.completedJobs || 0) - (stats.failedJobs || 0), stats.failedJobs || 0],
-              backgroundColor: ['#10b981', '#6366f1', '#f59e0b', '#ef4444'],
-              borderColor: '#141419',
-              borderWidth: 2,
-            }]
-          },
-          options: {
-            responsive: true,
-            maintainAspectRatio: false,
-            plugins: {
-              legend: {
-                position: 'bottom',
-                labels: { color: '#a1a1aa', font: { size: 11 }, padding: 16, usePointStyle: true, pointStyleWidth: 8 }
-              }
+              y: { grid: { color: 'rgba(39,39,42,0.5)' }, ticks: { color: '#71717a', font: { size: 10 } }, beginAtZero: true },
             },
-            cutout: '65%',
-          }
+          },
         })
       })
       .catch((err: unknown) => {
@@ -161,43 +173,41 @@
       })
   }
 
-  const wsUrl: string | undefined = window.__BQ_WS_URL
   const wsStatus = state<string>('CLOSED')
+  const scheduleReload = useDebounce(() => { loadDashboard() }, 1000)
 
-  let reloadTimer: ReturnType<typeof setTimeout> | null = null
-  function scheduleReload(): void {
-    if (reloadTimer) return
-    reloadTimer = setTimeout(() => {
-      reloadTimer = null
-      loadDashboard()
-    }, 2000)
-  }
-
-  onMount((): (() => void) | void => {
+  onMount((): (() => void) => {
     loadCharts()
 
-    if (!wsUrl) return
+    let ws: ReturnType<typeof useWebSocket> | null = null
+    let disposed = false
 
-    const ws = useWebSocket(wsUrl, {
-      immediate: false,
-      onOpen: () => {
-        wsStatus.set('OPEN')
-        ws.subscribe('dashboard')
-          .listen('job.added', scheduleReload)
-          .listen('job.completed', scheduleReload)
-          .listen('job.failed', scheduleReload)
-          .listen('job.active', scheduleReload)
-      },
-      onClose: () => { wsStatus.set('CLOSED') },
-      onError: () => { wsStatus.set('CLOSED') }
-    })
+    fetch('/api/config')
+      .then((res: Response) => (res.ok ? res.json() : null))
+      .then((cfg: { wsUrl?: string | null } | null) => {
+        if (disposed || !cfg?.wsUrl) return
 
-    const connectTimer = setTimeout(() => { ws.connect() }, 200)
+        ws = useWebSocket(cfg.wsUrl, {
+          immediate: true,
+          onOpen: () => {
+            wsStatus.set('OPEN')
+            ws!.subscribe('dashboard')
+              .listen('job.added', scheduleReload)
+              .listen('job.completed', scheduleReload)
+              .listen('job.failed', scheduleReload)
+              .listen('job.active', scheduleReload)
+          },
+          onClose: () => { wsStatus.set('CLOSED') },
+          onError: () => { wsStatus.set('CLOSED') },
+        })
+      })
+      .catch(() => {})
 
     return () => {
-      clearTimeout(connectTimer)
-      if (reloadTimer) clearTimeout(reloadTimer)
-      ws.close()
+      disposed = true
+      if (ws) ws.close()
+      if (throughputChart) { throughputChart.destroy(); throughputChart = null }
+      if (queueStatusChart) { queueStatusChart.destroy(); queueStatusChart = null }
     }
   })
 </script>
@@ -295,7 +305,9 @@
         <tbody>
           <template @for='job in recentJobs()'>
             <tr class='hover:bg-[#1e1e26]'>
-              <td class='px-3 py-2.5 font-medium text-sm text-zinc-50 border-b border-zinc-800 last:border-b-0'>{{ job.name }}</td>
+              <td class='px-3 py-2.5 font-medium text-sm text-zinc-50 border-b border-zinc-800 last:border-b-0'>
+                <StxLink :to='"/jobs/" + encodeURIComponent(job.id)' class='no-underline text-zinc-50 hover:text-indigo-400'>{{ job.name }}</StxLink>
+              </td>
               <td class='px-3 py-2.5 text-xs text-zinc-400 border-b border-zinc-800 last:border-b-0'>{{ job.queue }}</td>
               <td class='px-3 py-2.5 border-b border-zinc-800 last:border-b-0'>
                 <span class='inline-flex items-center px-2 py-0.5 font-medium text-[0.6875rem] rounded-full' :class='badgeClass(job.status)'>{{ job.status }}</span>
@@ -325,7 +337,7 @@
       <!-- Queue cards -->
       <div :show='!loading() && queues().length > 0' class='flex flex-col gap-3'>
         <template @for='q in queues()'>
-          <div class='flex items-center justify-between px-4 py-3 bg-[#1e1e26] hover:bg-indigo-500/[0.08] rounded-md duration-150 transition-colors'>
+          <StxLink :to='"/queues/" + encodeURIComponent(q.id)' class='flex items-center justify-between px-4 py-3 no-underline bg-[#1e1e26] hover:bg-indigo-500/[0.08] rounded-md duration-150 transition-colors'>
             <div>
               <div class='font-medium text-sm text-zinc-50'>{{ q.name }}</div>
             </div>
@@ -334,7 +346,7 @@
               <span>Pending <strong class='text-zinc-400'>{{ q.pendingJobs }}</strong></span>
               <span>Failed <strong class='text-zinc-400'>{{ q.failedJobs }}</strong></span>
             </div>
-          </div>
+          </StxLink>
         </template>
       </div>
     </div>

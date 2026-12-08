@@ -79,7 +79,7 @@
 
   const statsStore = useStats()
 
-  const connected = state<boolean>(true)
+  const connected = state<boolean>(false)
   const autoRefreshEnabled = state<boolean>(true)
   const jobsPerSec = derived<string>(() => {
     const s: MonitoringStats = statsStore.data()
@@ -116,62 +116,70 @@
 
   function refreshMonitoring(): void {
     statsStore.refetch()
-    globalThis.fetch('/api/queues/metrics')
-      .then((queuesRes: Response) => queuesRes.json())
+    fetch('/api/queues/metrics')
+      .then((queuesRes: Response) => {
+        if (!queuesRes.ok) throw new Error('HTTP ' + queuesRes.status)
+        return queuesRes.json()
+      })
       .then((queueData: QueueHealth[]) => {
         queues.set(queueData)
-        connected.set(true)
       })
       .catch((err: unknown) => {
         console.error('Monitoring refresh failed:', err)
-        connected.set(false)
       })
   }
 
-  useInterval(() => {
-    if (autoRefreshEnabled() && !connected()) {
+  const throttledRefresh = useDebounce(() => {
+    if (autoRefreshEnabled()) {
       refreshMonitoring()
     }
-  }, REFRESH_INTERVAL)
+  }, 500)
 
-  const wsUrl: string | undefined = window.__BQ_WS_URL
-
-  onMount((): (() => void) | void => {
+  onMount((): (() => void) => {
     refreshMonitoring()
 
-    if (!wsUrl) return
+    let ws: ReturnType<typeof useWebSocket> | null = null
+    let disposed = false
 
-    const ws = useWebSocket(wsUrl, {
-      immediate: false,
-      onOpen: () => {
-        connected.set(true)
-        ws.subscribe('dashboard')
-          .listen('job.added', (data: WsEventData) => {
-            addEvent('queued', 'Job ' + data.jobId + ' added to ' + data.queue)
-            refreshMonitoring()
-          })
-          .listen('job.active', (data: WsEventData) => {
-            addEvent('started', 'Job ' + data.jobId + ' started processing on ' + data.queue)
-          })
-          .listen('job.completed', (data: WsEventData) => {
-            addEvent('completed', 'Job ' + data.jobId + ' completed on ' + data.queue)
-            refreshMonitoring()
-          })
-          .listen('job.failed', (data: WsEventData) => {
-            addEvent('failed', 'Job ' + data.jobId + ' failed on ' + data.queue + ': ' + (data.error || 'unknown error'))
-            refreshMonitoring()
-          })
-          .listen('job.stalled', (data: WsEventData) => {
-            addEvent('failed', 'Job ' + data.jobId + ' stalled on ' + data.queue)
-          })
-      },
-      onClose: () => { connected.set(false) },
-      onError: () => { connected.set(false) }
-    })
+    fetch('/api/config')
+      .then((res: Response) => (res.ok ? res.json() : null))
+      .then((cfg: { wsUrl?: string | null } | null) => {
+        if (disposed || !cfg?.wsUrl) return
 
-    const connectTimer = setTimeout(() => { ws.connect() }, 200)
+        ws = useWebSocket(cfg.wsUrl, {
+          immediate: true,
+          onOpen: () => {
+            connected.set(true)
+            ws!.subscribe('dashboard')
+              .listen('job.added', (data: WsEventData) => {
+                addEvent('queued', 'Job ' + data.jobId + ' added to ' + data.queue)
+                throttledRefresh()
+              })
+              .listen('job.active', (data: WsEventData) => {
+                addEvent('started', 'Job ' + data.jobId + ' started processing on ' + data.queue)
+              })
+              .listen('job.completed', (data: WsEventData) => {
+                addEvent('completed', 'Job ' + data.jobId + ' completed on ' + data.queue)
+                throttledRefresh()
+              })
+              .listen('job.failed', (data: WsEventData) => {
+                addEvent('failed', 'Job ' + data.jobId + ' failed on ' + data.queue + ': ' + (data.error || 'unknown error'))
+                throttledRefresh()
+              })
+              .listen('job.stalled', (data: WsEventData) => {
+                addEvent('failed', 'Job ' + data.jobId + ' stalled on ' + data.queue)
+              })
+          },
+          onClose: () => { connected.set(false) },
+          onError: () => { connected.set(false) },
+        })
+      })
+      .catch(() => { connected.set(false) })
 
-    return () => { clearTimeout(connectTimer); ws.close() }
+    return () => {
+      disposed = true
+      if (ws) ws.close()
+    }
   })
 </script>
 
@@ -188,19 +196,19 @@
     <div class='flex gap-2 items-center font-medium text-sm'>
       <div
         class='h-2 w-2 rounded-full status-dot-pulse'
-        :class=': ? "bg-emerald-500" "bg-red-500 connected() disconnected"'
+        :class='connected() ? "bg-emerald-500" : "bg-red-500 disconnected"'
       ></div>
-      <span :style='"color: " + (connected() ? "#10b981" : "#ef4444")'
+      <span :style='"color: " + (connected() ? "#10b981" : "#ef4444")'>
         {{ connected() ? 'Connected' : 'Disconnected' }}
       </span>
     </div>
     <div class='flex gap-2 items-center ml-auto text-sm text-zinc-400'>
-      <span>Auto-refresh</span>
+      <span>Live updates</span>
       <label class='relative h-5 w-9 cursor-pointer toggle-switch'>
-        <input type='checkbox' checked class='h-0 w-0 opacity-0' @click='toggleAutoRefresh()'>
+        <input type='checkbox' :checked='autoRefreshEnabled()' class='h-0 w-0 opacity-0' @change='toggleAutoRefresh()'>
         <span class='toggle-slider'></span>
       </label>
-      <span class='text-xs text-zinc-500'>{{ autoRefreshEnabled() ? 'every 3s' : 'paused' }}</span>
+      <span class='text-xs text-zinc-500'>{{ autoRefreshEnabled() ? 'live' : 'paused' }}</span>
     </div>
   </div>
 

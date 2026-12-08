@@ -119,7 +119,7 @@
             </div>
           </div>
           <div class='pt-3 border-t border-zinc-800'>
-            <StxLink :to='"/queues/" + q.id' class='font-medium no-underline text-indigo-400 text-sm hover:text-indigo-500 hover:underline duration-150 transition-colors'>View Details &rarr;</StxLink>
+            <StxLink :to='"/queues/" + encodeURIComponent(q.id)' class='font-medium no-underline text-indigo-400 text-sm hover:text-indigo-500 hover:underline duration-150 transition-colors'>View Details &rarr;</StxLink>
           </div>
         </div>
       </template>
