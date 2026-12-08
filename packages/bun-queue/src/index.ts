@@ -75,7 +75,9 @@ export { RateLimiter } from './rate-limiter'
 
 export * from './types'
 
-export type { QueueConnectionConfig, QueueManagerConfig } from './types'
+export type { QueueConnectionConfig, QueueDriverName, QueueManagerConfig, RedisCompatibleDriverName } from './types'
+
+export { getRedisClient, resolveRedisUrl } from './utils'
 
 export { WorkCoordinator } from './work-coordinator'
 

@@ -9,6 +9,14 @@ export interface QueueConfig {
     url?: string
     client?: RedisClient
   }
+  dragonfly?: {
+    url?: string
+    client?: RedisClient
+  }
+  valkey?: {
+    url?: string
+    client?: RedisClient
+  }
   prefix?: string
   defaultJobOptions?: JobOptions
   limiter?: RateLimiter
@@ -46,23 +54,26 @@ export interface QueueConfig {
   }
 }
 
+export type QueueDriverName = 'redis' | 'dragonfly' | 'valkey' | 'memory' | 'database'
+export type RedisCompatibleDriverName = 'redis' | 'dragonfly' | 'valkey'
+
 export interface QueueManagerConfig {
   default?: string
   connections?: Record<string, QueueConnectionConfig>
   failed?: {
-    driver: 'redis' | 'database'
+    driver: RedisCompatibleDriverName | 'database'
     table?: string
     prefix?: string
   }
   batching?: {
-    driver: 'redis' | 'database'
+    driver: RedisCompatibleDriverName | 'database'
     table?: string
     prefix?: string
   }
 }
 
 export interface QueueConnectionConfig extends QueueConfig {
-  driver: 'redis' | 'memory' | 'database'
+  driver: QueueDriverName
   table?: string
 }
 

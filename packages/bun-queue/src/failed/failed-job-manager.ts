@@ -6,9 +6,11 @@ export class FailedJobManager {
   private provider: FailedJobProvider
   private logger = createLogger('failed-jobs')
 
-  constructor(driver: 'redis' | 'database' = 'redis', options: any = {}) {
+  constructor(driver: 'redis' | 'dragonfly' | 'valkey' | 'database' = 'redis', options: any = {}) {
     switch (driver) {
       case 'redis':
+      case 'dragonfly':
+      case 'valkey':
         this.provider = new RedisFailedJobProvider(options.prefix)
         break
       case 'database':

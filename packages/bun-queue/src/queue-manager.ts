@@ -12,6 +12,14 @@ function createDefaultManagerConfig(): QueueManagerConfig {
         driver: 'redis',
         ...config,
       } as QueueConnectionConfig,
+      dragonfly: {
+        driver: 'dragonfly',
+        ...config,
+      } as QueueConnectionConfig,
+      valkey: {
+        driver: 'valkey',
+        ...config,
+      } as QueueConnectionConfig,
       memory: {
         driver: 'memory',
         prefix: 'test_queues',

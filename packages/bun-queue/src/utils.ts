@@ -4,17 +4,33 @@ import process from 'node:process'
 import { config } from './config'
 
 /**
- * Gets a Redis client from the config or creates a new one
+ * Resolves the connection URL for Redis / Dragonfly / Valkey drivers.
+ */
+export function resolveRedisUrl(queueConfig?: QueueConfig): string {
+  const cfg = queueConfig || config
+  return (
+    cfg.dragonfly?.url
+    || cfg.valkey?.url
+    || cfg.redis?.url
+    || process.env.DRAGONFLY_URL
+    || process.env.VALKEY_URL
+    || process.env.REDIS_URL
+    || 'redis://localhost:6379'
+  )
+}
+
+/**
+ * Gets a Redis-compatible client (Redis, Dragonfly, or Valkey) from the config or creates a new one
  */
 export function getRedisClient(queueConfig?: QueueConfig): RedisClient {
   const cfg = queueConfig || config
 
-  if (cfg.redis?.client) {
-    return cfg.redis.client
+  const existingClient = cfg.dragonfly?.client || cfg.valkey?.client || cfg.redis?.client
+  if (existingClient) {
+    return existingClient
   }
 
-  const url = cfg.redis?.url || process.env.REDIS_URL || 'redis://localhost:6379'
-  return new RedisClient(url)
+  return new RedisClient(resolveRedisUrl(cfg))
 }
 
 /**
