@@ -24,12 +24,17 @@ if (!pack.success)
 const parsed = JSON.parse(pack.stdout.toString()) as PackReport[] | Record<string, PackReport>
 const report = Array.isArray(parsed) ? parsed[0] : Object.values(parsed)[0]
 const packedFiles = new Set(report?.files?.map(file => file.path) || [])
-if (!packedFiles.has('dist/index.js') || !packedFiles.has('dist/index.d.ts'))
-  throw new Error('Publishable npm tarball is missing dist/index.js or dist/index.d.ts')
+if (!packedFiles.has('dist/index.js') || !packedFiles.has('dist/index.d.ts') || !packedFiles.has('dist/cli.js'))
+  throw new Error('Publishable npm tarball is missing dist/index.js, dist/index.d.ts, or dist/cli.js')
 
 const distIndex = resolve(import.meta.dir, '../packages/bun-queue/dist/index.js')
 if (!existsSync(distIndex))
   throw new Error('Published dist/index.js does not exist')
+
+const distCli = resolve(import.meta.dir, '../packages/bun-queue/dist/cli.js')
+const cliCheck = Bun.spawnSync(['bun', distCli, 'version'], { stdout: 'pipe', stderr: 'pipe' })
+if (!cliCheck.success || !cliCheck.stdout.toString().trim())
+  throw new Error(`Published dist/cli.js failed version check: ${cliCheck.stderr.toString()}`)
 
 const artifactUrl = new URL('../packages/bun-queue/dist/index.js', import.meta.url).href
 const { Queue } = await import(artifactUrl)

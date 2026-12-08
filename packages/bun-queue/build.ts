@@ -7,7 +7,7 @@ import { rmSync } from 'node:fs'
 // so dist/ requires no external .lua runtime assets.
 rmSync('./dist', { recursive: true, force: true })
 
-const result = await Bun.build({
+const libResult = await Bun.build({
   entrypoints: ['src/index.ts'],
   outdir: './dist',
   target: 'bun',
@@ -16,10 +16,26 @@ const result = await Bun.build({
   plugins: [dts({ build: { config: { root: 'src' } } })],
 })
 
-if (!result.success) {
-  for (const log of result.logs) {
+if (!libResult.success) {
+  for (const log of libResult.logs) {
     // eslint-disable-next-line no-console
     console.error(log)
   }
-  throw new Error('Failed to build @stacksjs/bun-queue')
+  throw new Error('Failed to build @stacksjs/bun-queue library')
+}
+
+const cliResult = await Bun.build({
+  entrypoints: ['bin/cli.ts'],
+  outdir: './dist',
+  target: 'bun',
+  minify: true,
+  packages: 'external',
+})
+
+if (!cliResult.success) {
+  for (const log of cliResult.logs) {
+    // eslint-disable-next-line no-console
+    console.error(log)
+  }
+  throw new Error('Failed to build @stacksjs/bun-queue CLI')
 }

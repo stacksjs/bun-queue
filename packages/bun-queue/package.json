@@ -23,13 +23,13 @@
     "bun",
     "typescript"
   ],
+  "bin": {
+    "bun-queue": "./dist/cli.js"
+  },
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
-    },
-    "./*": {
-      "import": "./dist/*"
     }
   },
   "module": "./dist/index.js",
@@ -38,6 +38,10 @@
     "README.md",
     "dist"
   ],
+  "dependencies": {
+    "@stacksjs/clapp": "^0.2.10",
+    "bunfig": "^0.15.18"
+  },
   "scripts": {
     "build": "bun --bun build.ts && bun run compile",
     "compile": "bun build ./bin/cli.ts --compile --minify --outfile bin/queue",
@@ -62,14 +66,6 @@
     "changelog": "bunx @stacksjs/logsmith --verbose",
     "changelog:generate": "bunx @stacksjs/logsmith --output CHANGELOG.md",
     "release": "bun --bun run changelog:generate && bunx --bun @stacksjs/bumpx prompt --recursive",
-    "typecheck": "bun --bun tsc --noEmit",
-    "example:basic": "bun examples/basic.ts",
-    "example:advanced": "bun examples/advanced.ts",
-    "example:advanced-features": "bun examples/advanced-features.ts",
-    "example:priority-queue": "bun examples/priority-queue.ts",
-    "example:key-rate-limiting": "bun examples/key-rate-limiting.ts",
-    "example:distributed-locks": "bun examples/distributed-locks.ts",
-    "example:cron-jobs": "bun examples/cron-jobs.ts",
-    "example:dead-letter-queue": "bun examples/dead-letter-queue.ts"
+    "typecheck": "bun --bun tsc --noEmit"
   }
 }
