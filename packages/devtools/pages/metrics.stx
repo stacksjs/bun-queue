@@ -2,7 +2,6 @@
 
 @section('title')Performance Metrics — bun-queue@endsection
 
-
 @push('styles')
 <style>
   .chart-container { position: relative; height: 280px; width: 100%; }
@@ -15,7 +14,8 @@
   useHead({ title: 'Metrics — bun-queue' })
   import { useStats } from '@/stores/stats'
 
-  const { chartOptions, createLineDataset } = stx.helpers
+  const { chartOptions, createLineDataset, upsertChart } = stx.helpers
+
   interface MetricsData {
     timestamps: string[]
     throughput: number[]
@@ -29,9 +29,9 @@
 
   const statsStore = useStats()
 
-  let throughputChart: Chart | null = null
-  let latencyChart: Chart | null = null
-  let errorRateChart: Chart | null = null
+  let throughputChart: any = null
+  let latencyChart: any = null
+  let errorRateChart: any = null
 
   const throughputRef = useRef<HTMLCanvasElement>('throughput-chart')
   const latencyRef = useRef<HTMLCanvasElement>('latency-chart')
@@ -39,11 +39,12 @@
 
   const timeRanges = state<string[]>(['24h', '7d', '30d'])
   const activeRange = state<string>('24h')
+  const loadError = state<string>('')
   const statThroughput = state<string>('--')
   const statLatency = state<string>('--')
   const statErrorRate = state<string>('--')
   const statUptime = derived<string>(() => {
-    const s: StatsData = statsStore.data()
+    const s: StatsData = statsStore.data() as any
     return s.uptime != null ? String(Math.round(s.uptime / 3600)) : '--'
   })
 
@@ -53,6 +54,7 @@
   }
 
   function loadMetrics(timeRange: string): void {
+    loadError.set('')
     fetch('/api/metrics?timeRange=' + encodeURIComponent(timeRange))
       .then((res: Response) => {
         if (!res.ok) throw new Error('HTTP ' + res.status)
@@ -75,45 +77,42 @@
             : '0.00'
         )
 
-        if (!throughputRef.current || !latencyRef.current || !errorRateRef.current) return
-        if (throughputChart) throughputChart.destroy()
-        throughputChart = new Chart(throughputRef.current.getContext('2d'), {
+        throughputChart = upsertChart(throughputChart, throughputRef.current, {
           type: 'line',
           data: {
             labels: mData.timestamps,
-            datasets: [createLineDataset('Throughput (jobs/min)', mData.throughput, 'rgb(99, 102, 241)')]
+            datasets: [createLineDataset('Throughput (jobs/min)', mData.throughput, 'rgb(99, 102, 241)')],
           },
-          options: chartOptions()
+          options: chartOptions(),
         })
 
-        if (latencyChart) latencyChart.destroy()
-        latencyChart = new Chart(latencyRef.current.getContext('2d'), {
+        latencyChart = upsertChart(latencyChart, latencyRef.current, {
           type: 'line',
           data: {
             labels: mData.timestamps,
-            datasets: [createLineDataset('Latency (ms)', mData.latency, 'rgb(245, 158, 11)')]
+            datasets: [createLineDataset('Latency (ms)', mData.latency, 'rgb(245, 158, 11)')],
           },
-          options: chartOptions()
+          options: chartOptions(),
         })
 
-        if (errorRateChart) errorRateChart.destroy()
-        errorRateChart = new Chart(errorRateRef.current.getContext('2d'), {
+        errorRateChart = upsertChart(errorRateChart, errorRateRef.current, {
           type: 'line',
           data: {
             labels: mData.timestamps,
-            datasets: [createLineDataset('Error Rate (%)', mData.errorRate, 'rgb(239, 68, 68)')]
+            datasets: [createLineDataset('Error Rate (%)', mData.errorRate, 'rgb(239, 68, 68)')],
           },
-          options: chartOptions()
+          options: chartOptions(),
         })
       })
       .catch((err: unknown) => {
-        console.error('Failed to load metrics:', err)
+        loadError.set(err instanceof Error ? err.message : 'Failed to load metrics')
       })
   }
 
   onMount((): (() => void) => {
     const params = useSearchParams()
-    const initRange: string = params.get('timeRange') || '24h'
+    const candidate: string = params.get('timeRange') || '24h'
+    const initRange = ['24h', '7d', '30d'].includes(candidate) ? candidate : '24h'
     activeRange.set(initRange)
     loadMetrics(initRange)
 
@@ -126,43 +125,49 @@
 </script>
 
 <div class='mx-auto p-6 max-w-[1200px]'>
-  <div class='flex items-center justify-between mb-6'>
+  <div class='flex flex-wrap gap-3 items-center justify-between mb-6'>
     <div>
       <h1 class='font-semibold text-lg text-zinc-50'>Performance Metrics</h1>
-      <p class='mt-1 text-sm text-zinc-500'>Job throughput, latency, and error analysis</p>
+      <p class='mt-1 text-sm text-zinc-400'>Job throughput, latency, and error analysis</p>
     </div>
-    <div class='flex gap-1 p-1 bg-[#141419] border border-zinc-800 rounded-md'>
+    <div class='flex gap-1 p-1 bg-[#141419] border border-zinc-800 rounded-md' role='group' aria-label='Metrics time range'>
       <template @for='range in timeRanges()'>
         <button
+          type='button'
           class='px-3.5 py-1.5 font-medium text-sm text-zinc-400 hover:text-zinc-50 hover:bg-[#1e1e26] border-none rounded duration-150 transition-all cursor-pointer time-range-btn'
           :class='{ active: activeRange() === range }'
+          :aria-pressed='String(activeRange() === range)'
           @click='selectRange(range)'
         >{{ range }}</button>
       </template>
     </div>
   </div>
 
+  <div :if='loadError()' role='alert' class='mb-6 px-4 py-3 text-red-300 text-sm bg-red-500/10 border border-red-500/30 rounded-lg'>
+    Failed to load metrics: {{ loadError() }}
+  </div>
+
   <!-- Summary Stats -->
   <div class='grid gap-4 grid-cols-4 max-sm:grid-cols-2 mb-6'>
     <div class='p-4 bg-[#141419] border border-zinc-800 rounded-lg hover:border-indigo-500 duration-150 transition-colors'>
-      <div class='font-medium text-xs text-zinc-500 tracking-wide uppercase'>Avg Throughput</div>
-      <div class='mt-1 font-bold tabular-nums text-[1.75rem] text-indigo-500'>{{ statThroughput() }}</div>
-      <div class='font-normal text-xs text-zinc-500'>jobs/min</div>
+      <div class='font-medium text-xs text-zinc-400 tracking-wide uppercase'>Avg Throughput</div>
+      <div class='mt-1 font-bold tabular-nums text-[1.75rem] text-indigo-400'>{{ statThroughput() }}</div>
+      <div class='font-normal text-xs text-zinc-400'>jobs/min</div>
     </div>
     <div class='p-4 bg-[#141419] border border-zinc-800 rounded-lg hover:border-indigo-500 duration-150 transition-colors'>
-      <div class='font-medium text-xs text-zinc-500 tracking-wide uppercase'>Avg Latency</div>
-      <div class='mt-1 font-bold tabular-nums text-[1.75rem] text-indigo-500'>{{ statLatency() }}</div>
-      <div class='font-normal text-xs text-zinc-500'>ms</div>
+      <div class='font-medium text-xs text-zinc-400 tracking-wide uppercase'>Avg Latency</div>
+      <div class='mt-1 font-bold tabular-nums text-[1.75rem] text-indigo-400'>{{ statLatency() }}</div>
+      <div class='font-normal text-xs text-zinc-400'>ms</div>
     </div>
     <div class='p-4 bg-[#141419] border border-zinc-800 rounded-lg hover:border-indigo-500 duration-150 transition-colors'>
-      <div class='font-medium text-xs text-zinc-500 tracking-wide uppercase'>Avg Error Rate</div>
-      <div class='mt-1 font-bold tabular-nums text-[1.75rem] text-red-500'>{{ statErrorRate() }}</div>
-      <div class='font-normal text-xs text-zinc-500'>%</div>
+      <div class='font-medium text-xs text-zinc-400 tracking-wide uppercase'>Avg Error Rate</div>
+      <div class='mt-1 font-bold tabular-nums text-[1.75rem] text-red-400'>{{ statErrorRate() }}</div>
+      <div class='font-normal text-xs text-zinc-400'>%</div>
     </div>
     <div class='p-4 bg-[#141419] border border-zinc-800 rounded-lg hover:border-indigo-500 duration-150 transition-colors'>
-      <div class='font-medium text-xs text-zinc-500 tracking-wide uppercase'>Uptime</div>
-      <div class='mt-1 font-bold tabular-nums text-[1.75rem] text-emerald-500'>{{ statUptime() }}</div>
-      <div class='font-normal text-xs text-zinc-500'>hours</div>
+      <div class='font-medium text-xs text-zinc-400 tracking-wide uppercase'>Uptime</div>
+      <div class='mt-1 font-bold tabular-nums text-[1.75rem] text-emerald-400'>{{ statUptime() }}</div>
+      <div class='font-normal text-xs text-zinc-400'>hours</div>
     </div>
   </div>
 
@@ -172,7 +177,7 @@
       <span class='font-semibold text-sm text-zinc-50'>Job Throughput</span>
     </div>
     <div class='chart-container'>
-      <canvas ref='throughput-chart'></canvas>
+      <canvas ref='throughput-chart' role='img' aria-label='Job throughput chart'></canvas>
     </div>
   </div>
 
@@ -182,7 +187,7 @@
       <span class='font-semibold text-sm text-zinc-50'>Job Latency</span>
     </div>
     <div class='chart-container'>
-      <canvas ref='latency-chart'></canvas>
+      <canvas ref='latency-chart' role='img' aria-label='Job latency chart'></canvas>
     </div>
   </div>
 
@@ -192,7 +197,7 @@
       <span class='font-semibold text-sm text-zinc-50'>Error Rate</span>
     </div>
     <div class='chart-container'>
-      <canvas ref='error-rate-chart'></canvas>
+      <canvas ref='error-rate-chart' role='img' aria-label='Job error rate chart'></canvas>
     </div>
   </div>
 </div>

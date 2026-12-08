@@ -4,7 +4,7 @@
 
 @push('styles')
 <style>
-  .search-input::placeholder { color: #71717a; }
+  .search-input::placeholder { color: #a1a1aa; }
   .filter-btn.active { background: #6366f1; color: white; }
 </style>
 @endpush
@@ -13,6 +13,8 @@
 <script client>
   useHead({ title: 'Jobs — bun-queue' })
   import { useJobs } from '@/stores/jobs'
+
+  const { connectDashboardSocket } = stx.helpers
 
   interface Job {
     id: string
@@ -33,13 +35,15 @@
   const jobsStore = useJobs()
   const allJobs = jobsStore.data
   const loading = jobsStore.loading
+  const storeError = derived<string>(() => jobsStore.error() || '')
 
   const activeFilter = state<string>('all')
   const searchQuery = state<string>('')
-
-  const isAtTop = state<boolean>(true)
-  const buffer = state<Job[]>([])
-  const bufferedCount = derived<number>(() => buffer().length)
+  const actionError = state<string>('')
+  const actionMessage = state<string>('')
+  const livePaused = state<boolean>(false)
+  const pendingUpdates = state<number>(0)
+  const selectedKeys = state<string[]>([])
 
   const filteredJobs = derived<Job[]>(() => {
     let jobs: Job[] = allJobs()
@@ -61,179 +65,256 @@
     return jobs
   })
 
-  function retryJob(jobId: string): void {
-    fetch('/api/jobs/' + encodeURIComponent(jobId) + '/retry', { method: 'POST' })
-      .then((res: Response) => {
-        if (!res.ok) throw new Error('Retry failed with HTTP ' + res.status)
-        jobsStore.refetch()
-      })
-      .catch((err: unknown) => { console.error('Retry failed:', err) })
+  function jobKey(job: Job): string {
+    return job.queue + '::' + job.id
   }
 
-  function loadJobs(): void {
-    jobsStore.refetch()
+  function isSelected(job: Job): boolean {
+    return selectedKeys().includes(jobKey(job))
   }
 
-  function flushBuffer(): void {
-    const buffered: Job[] = buffer()
-    if (buffered.length) {
-      const bufferedIds = new Set(buffered.map((j: Job) => j.id))
-      const existing = allJobs().filter((j: Job) => !bufferedIds.has(j.id))
-      allJobs.set(buffered.concat(existing))
-      buffer.set([])
+  function toggleSelect(job: Job): void {
+    const key = jobKey(job)
+    const cur = selectedKeys()
+    if (cur.includes(key)) {
+      selectedKeys.set(cur.filter((k: string) => k !== key))
+    }
+    else {
+      selectedKeys.set(cur.concat([key]))
     }
   }
 
-  function handleJobEvent(eventData: JobEvent): void {
-    globalThis.fetch('/api/jobs/' + encodeURIComponent(eventData.jobId))
-      .then((res: Response) => res.ok ? res.json() : null)
-      .then((job: Job | null) => {
-        if (!job) return
-
-        if (isAtTop()) {
-          const current: Job[] = allJobs()
-          const idx: number = current.findIndex((j: Job) => j.id === job.id)
-          if (idx >= 0) {
-            const updated: Job[] = current.slice()
-            updated[idx] = job
-            allJobs.set(updated)
-          } else {
-            allJobs.set([job].concat(current))
-          }
-        } else {
-          const buf: Job[] = buffer()
-          const bufIdx: number = buf.findIndex((j: Job) => j.id === job.id)
-          if (bufIdx >= 0) {
-            const updatedBuf: Job[] = buf.slice()
-            updatedBuf[bufIdx] = job
-            buffer.set(updatedBuf)
-          } else {
-            buffer.set([job].concat(buf))
-          }
-        }
-      })
-      .catch((err: unknown) => { console.error('Failed to fetch job update:', err) })
+  function toggleSelectAll(): void {
+    const visible = filteredJobs()
+    if (selectedKeys().length >= visible.length && visible.length > 0) {
+      selectedKeys.set([])
+    }
+    else {
+      selectedKeys.set(visible.map((j: Job) => jobKey(j)))
+    }
   }
 
-  useEventListener('scroll', () => {
-    isAtTop.set(window.scrollY < 50)
-  }, { passive: true })
+  function selectedItems(): Array<{ id: string, queue: string }> {
+    return selectedKeys().map((key: string) => {
+      const idx = key.indexOf('::')
+      return { queue: key.slice(0, idx), id: key.slice(idx + 2) }
+    })
+  }
+
+  function retryJob(job: Job): void {
+    actionError.set('')
+    actionMessage.set('')
+    fetch('/api/jobs/' + encodeURIComponent(job.id) + '/retry?queue=' + encodeURIComponent(job.queue), {
+      method: 'POST',
+      headers: { 'X-Requested-With': 'fetch' },
+    })
+      .then((res: Response) => {
+        if (!res.ok) throw new Error('Retry failed (HTTP ' + res.status + ')')
+        actionMessage.set('Retried job ' + job.id)
+        jobsStore.refetch()
+      })
+      .catch((err: unknown) => {
+        actionError.set(err instanceof Error ? err.message : 'Retry failed')
+      })
+  }
+
+  function bulkRetry(): void {
+    const items = selectedItems()
+    if (items.length === 0) return
+    actionError.set('')
+    fetch('/api/jobs/bulk-retry', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'fetch' },
+      body: JSON.stringify({ jobs: items }),
+    })
+      .then((res: Response) => {
+        if (!res.ok) throw new Error('Bulk retry failed (HTTP ' + res.status + ')')
+        return res.json()
+      })
+      .then((r: { retried: string[] }) => {
+        selectedKeys.set([])
+        actionMessage.set('Retried ' + r.retried.length + ' job(s)')
+        jobsStore.refetch()
+      })
+      .catch((err: unknown) => {
+        actionError.set(err instanceof Error ? err.message : 'Bulk retry failed')
+      })
+  }
+
+  function bulkDelete(): void {
+    const items = selectedItems()
+    if (items.length === 0) return
+    actionError.set('')
+    fetch('/api/jobs/bulk-delete', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'fetch' },
+      body: JSON.stringify({ jobs: items }),
+    })
+      .then((res: Response) => {
+        if (!res.ok) throw new Error('Bulk delete failed (HTTP ' + res.status + ')')
+        return res.json()
+      })
+      .then((r: { deleted: string[] }) => {
+        selectedKeys.set([])
+        actionMessage.set('Deleted ' + r.deleted.length + ' job(s)')
+        jobsStore.refetch()
+      })
+      .catch((err: unknown) => {
+        actionError.set(err instanceof Error ? err.message : 'Bulk delete failed')
+      })
+  }
+
+  function flushUpdates(): void {
+    pendingUpdates.set(0)
+    jobsStore.refetch()
+  }
+
+  const debouncedRefetch = useDebounce(() => {
+    jobsStore.refetch()
+  }, 500)
+
+  function onJobStreamEvent(): void {
+    if (livePaused()) {
+      pendingUpdates.set(pendingUpdates() + 1)
+    }
+    else {
+      debouncedRefetch()
+    }
+  }
 
   const wsStatus = state<string>('CLOSED')
 
   onMount((): (() => void) => {
-    let ws: ReturnType<typeof useWebSocket> | null = null
-    let disposed = false
+    const disconnect = connectDashboardSocket({
+      channel: 'dashboard',
+      onStatusChange: (s: 'OPEN' | 'CLOSED') => { wsStatus.set(s) },
+      events: {
+        'job.added': onJobStreamEvent,
+        'job.completed': onJobStreamEvent,
+        'job.failed': onJobStreamEvent,
+        'job.active': onJobStreamEvent,
+        'job.stalled': onJobStreamEvent,
+        'job.delayed': onJobStreamEvent,
+        'job.retried': onJobStreamEvent,
+        'job.removed': (data: JobEvent) => {
+          const current: Job[] = allJobs()
+          allJobs.set(current.filter((j: Job) => j.id !== data.jobId))
+          selectedKeys.set(selectedKeys().filter((k: string) => !k.endsWith('::' + data.jobId)))
+        },
+      },
+    })
 
-    fetch('/api/config')
-      .then((res: Response) => (res.ok ? res.json() : null))
-      .then((cfg: { wsUrl?: string | null } | null) => {
-        if (disposed || !cfg?.wsUrl) return
-
-        ws = useWebSocket(cfg.wsUrl, {
-          immediate: true,
-          onOpen: () => {
-            wsStatus.set('OPEN')
-            ws!.subscribe('dashboard')
-              .listen('job.added', handleJobEvent)
-              .listen('job.completed', handleJobEvent)
-              .listen('job.failed', handleJobEvent)
-              .listen('job.active', handleJobEvent)
-              .listen('job.stalled', handleJobEvent)
-              .listen('job.removed', (data: JobEvent) => {
-                const current: Job[] = allJobs()
-                allJobs.set(current.filter((j: Job) => j.id !== data.jobId))
-              })
-          },
-          onClose: () => { wsStatus.set('CLOSED') },
-          onError: () => { wsStatus.set('CLOSED') },
-        })
-      })
-      .catch(() => {})
-
-    return () => {
-      disposed = true
-      if (ws) ws.close()
-    }
+    return () => { disconnect() }
   })
 </script>
 
 <div class='mx-auto p-6 max-w-[1200px]'>
-  <div class='flex items-center justify-between mb-6'>
+  <div class='flex flex-wrap gap-3 items-center justify-between mb-6'>
     <div>
       <h1 class='font-semibold text-lg text-zinc-50'>Jobs</h1>
-      <p class='mt-1 text-sm text-zinc-500'>Browse and filter job history</p>
+      <p class='mt-1 text-sm text-zinc-400'>Browse, filter, and manage job history</p>
     </div>
-    <div :if='wsStatus() === "OPEN"' class='flex gap-1.5 items-center'>
-      <span class='h-1.5 w-1.5 bg-emerald-500 rounded-full animate-pulse'></span>
-      <span class='text-xs text-zinc-500'>Live</span>
+    <div class='flex gap-3 items-center'>
+      <div :if='wsStatus() === "OPEN"' class='flex gap-1.5 items-center'>
+        <span class='h-1.5 w-1.5 bg-emerald-500 rounded-full animate-pulse'></span>
+        <span class='text-xs text-zinc-400'>Live</span>
+      </div>
+      <button
+        type='button'
+        @click='livePaused.set(!livePaused())'
+        class='px-3 py-1.5 text-xs text-zinc-300 bg-[#1e1e26] border border-zinc-800 rounded-md hover:border-indigo-500 cursor-pointer'
+      >
+        {{ livePaused() ? 'Resume Stream' : 'Pause Stream' }}
+      </button>
     </div>
   </div>
 
-  <!-- New items badge (scroll-to-pause) -->
-  <div :if='bufferedCount() > 0' class='mb-4'>
-    <button @click='flushBuffer()' class='py-2 w-full font-medium text-indigo-400 text-sm bg-indigo-500/10 hover:bg-indigo-500/20 border border-indigo-500/30 rounded-lg duration-150 transition-colors cursor-pointer'>
-      {{ bufferedCount() }} new job{{ bufferedCount() > 1 ? 's' : '' }} — click to show
+  <!-- Error / status banners -->
+  <div :if='storeError() || actionError()' role='alert' class='mb-4 px-4 py-2.5 text-red-300 text-sm bg-red-500/10 border border-red-500/30 rounded-lg'>
+    {{ actionError() || storeError() }}
+  </div>
+  <div :if='actionMessage()' aria-live='polite' class='mb-4 px-4 py-2.5 text-emerald-300 text-sm bg-emerald-500/10 border border-emerald-500/30 rounded-lg'>
+    {{ actionMessage() }}
+  </div>
+
+  <!-- Buffered updates notice -->
+  <div :if='pendingUpdates() > 0' class='mb-4'>
+    <button type='button' @click='flushUpdates()' class='py-2 w-full font-medium text-indigo-300 text-sm bg-indigo-500/10 hover:bg-indigo-500/20 border border-indigo-500/30 rounded-lg duration-150 transition-colors cursor-pointer'>
+      {{ pendingUpdates() }} new update{{ pendingUpdates() > 1 ? 's' : '' }} — click to refresh
     </button>
   </div>
 
   <!-- Toolbar -->
   <div class='flex flex-wrap gap-3 items-center mb-6'>
-    <div class='flex gap-1 p-1 bg-[#141419] border border-zinc-800 rounded-md' ref='filter-bar'>
-      <button class='px-3 py-1.5 font-medium text-sm text-zinc-400 hover:text-zinc-50 hover:bg-[#1e1e26] border-none rounded duration-150 transition-all cursor-pointer filter-btn' :class='{ active: activeFilter() === "all" }' @click='activeFilter.set("all")' data-status='all'>All</button>
-      <button class='px-3 py-1.5 font-medium text-sm text-zinc-400 hover:text-zinc-50 hover:bg-[#1e1e26] border-none rounded duration-150 transition-all cursor-pointer filter-btn' :class='{ active: activeFilter() === "waiting" }' @click='activeFilter.set("waiting")' data-status='waiting'>Waiting</button>
-      <button class='px-3 py-1.5 font-medium text-sm text-zinc-400 hover:text-zinc-50 hover:bg-[#1e1e26] border-none rounded duration-150 transition-all cursor-pointer filter-btn' :class='{ active: activeFilter() === "active" }' @click='activeFilter.set("active")' data-status='active'>Active</button>
-      <button class='px-3 py-1.5 font-medium text-sm text-zinc-400 hover:text-zinc-50 hover:bg-[#1e1e26] border-none rounded duration-150 transition-all cursor-pointer filter-btn' :class='{ active: activeFilter() === "completed" }' @click='activeFilter.set("completed")' data-status='completed'>Completed</button>
-      <button class='px-3 py-1.5 font-medium text-sm text-zinc-400 hover:text-zinc-50 hover:bg-[#1e1e26] border-none rounded duration-150 transition-all cursor-pointer filter-btn' :class='{ active: activeFilter() === "failed" }' @click='activeFilter.set("failed")' data-status='failed'>Failed</button>
+    <div class='flex flex-wrap gap-1 p-1 bg-[#141419] border border-zinc-800 rounded-md' ref='filter-bar' role='group' aria-label='Filter jobs by status'>
+      <button type='button' class='px-3 py-1.5 font-medium text-sm text-zinc-400 hover:text-zinc-50 hover:bg-[#1e1e26] border-none rounded duration-150 transition-all cursor-pointer filter-btn' :class='{ active: activeFilter() === "all" }' :aria-pressed='String(activeFilter() === "all")' @click='activeFilter.set("all")'>All</button>
+      <button type='button' class='px-3 py-1.5 font-medium text-sm text-zinc-400 hover:text-zinc-50 hover:bg-[#1e1e26] border-none rounded duration-150 transition-all cursor-pointer filter-btn' :class='{ active: activeFilter() === "waiting" }' :aria-pressed='String(activeFilter() === "waiting")' @click='activeFilter.set("waiting")'>Waiting</button>
+      <button type='button' class='px-3 py-1.5 font-medium text-sm text-zinc-400 hover:text-zinc-50 hover:bg-[#1e1e26] border-none rounded duration-150 transition-all cursor-pointer filter-btn' :class='{ active: activeFilter() === "active" }' :aria-pressed='String(activeFilter() === "active")' @click='activeFilter.set("active")'>Active</button>
+      <button type='button' class='px-3 py-1.5 font-medium text-sm text-zinc-400 hover:text-zinc-50 hover:bg-[#1e1e26] border-none rounded duration-150 transition-all cursor-pointer filter-btn' :class='{ active: activeFilter() === "completed" }' :aria-pressed='String(activeFilter() === "completed")' @click='activeFilter.set("completed")'>Completed</button>
+      <button type='button' class='px-3 py-1.5 font-medium text-sm text-zinc-400 hover:text-zinc-50 hover:bg-[#1e1e26] border-none rounded duration-150 transition-all cursor-pointer filter-btn' :class='{ active: activeFilter() === "failed" }' :aria-pressed='String(activeFilter() === "failed")' @click='activeFilter.set("failed")'>Failed</button>
+      <button type='button' class='px-3 py-1.5 font-medium text-sm text-zinc-400 hover:text-zinc-50 hover:bg-[#1e1e26] border-none rounded duration-150 transition-all cursor-pointer filter-btn' :class='{ active: activeFilter() === "delayed" }' :aria-pressed='String(activeFilter() === "delayed")' @click='activeFilter.set("delayed")'>Delayed</button>
+      <button type='button' class='px-3 py-1.5 font-medium text-sm text-zinc-400 hover:text-zinc-50 hover:bg-[#1e1e26] border-none rounded duration-150 transition-all cursor-pointer filter-btn' :class='{ active: activeFilter() === "paused" }' :aria-pressed='String(activeFilter() === "paused")' @click='activeFilter.set("paused")'>Paused</button>
     </div>
-    <div class='relative flex-1 max-w-[280px]'>
-      <svg class='absolute left-3 top-1/2 text-zinc-500 pointer-events-none -translate-y-1/2' width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><circle cx='11' cy='11' r='8'/><line x1='21' y1='21' x2='16.65' y2='16.65'/></svg>
-      <input type='text' class='pl-9 pr-3 py-2 w-full text-sm text-zinc-50 bg-[#141419] border border-zinc-800 outline-none rounded-md focus:border-indigo-500 duration-150 transition-colors search-input' @model='searchQuery' placeholder='Search jobs...'>
+    <div class='relative flex-1 min-w-[200px] max-w-[280px]'>
+      <svg class='absolute left-3 top-1/2 text-zinc-400 pointer-events-none -translate-y-1/2' aria-hidden='true' width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><circle cx='11' cy='11' r='8'/><line x1='21' y1='21' x2='16.65' y2='16.65'/></svg>
+      <input type='text' aria-label='Search jobs' class='pl-9 pr-3 py-2 w-full text-sm text-zinc-50 bg-[#141419] border border-zinc-800 outline-none rounded-md focus:border-indigo-500 duration-150 transition-colors search-input' @model='searchQuery' placeholder='Search jobs...'>
+    </div>
+
+    <!-- Bulk actions -->
+    <div :if='selectedKeys().length > 0' class='flex gap-2 items-center ml-auto'>
+      <span class='text-xs text-zinc-400'>{{ selectedKeys().length }} selected</span>
+      <button type='button' @click='bulkRetry()' class='px-3 py-1.5 font-medium text-xs text-amber-300 bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/30 rounded-md cursor-pointer'>Bulk Retry</button>
+      <button type='button' @click='bulkDelete()' class='px-3 py-1.5 font-medium text-xs text-red-300 bg-red-500/15 hover:bg-red-500/25 border border-red-500/30 rounded-md cursor-pointer'>Bulk Delete</button>
     </div>
   </div>
 
   <!-- Jobs Table -->
   <div class='overflow-hidden bg-[#141419] border border-zinc-800 rounded-lg' ref='table-container'>
-    <!-- Loading state -->
-    <div :if='loading()' class='py-12 text-center text-sm text-zinc-500'>Loading jobs...</div>
+    <div :if='loading()' class='py-12 text-center text-sm text-zinc-400'>Loading jobs...</div>
 
-    <!-- Empty state -->
     <div :if='!loading() && filteredJobs().length === 0'>
       <EmptyState icon='search' title='No jobs found' message='Try adjusting your search or filters.' />
     </div>
 
-    <!-- Table -->
-    <table :if='!loading() && filteredJobs().length > 0' class='w-full border-collapse'>
-      <thead>
-        <tr>
-          <th class='px-4 py-2.5 font-medium text-[0.6875rem] text-left text-zinc-500 tracking-wide uppercase bg-[#141419] border-b border-zinc-800'>Name</th>
-          <th class='px-4 py-2.5 font-medium text-[0.6875rem] text-left text-zinc-500 tracking-wide uppercase bg-[#141419] border-b border-zinc-800'>ID</th>
-          <th class='px-4 py-2.5 font-medium text-[0.6875rem] text-left text-zinc-500 tracking-wide uppercase bg-[#141419] border-b border-zinc-800'>Queue</th>
-          <th class='px-4 py-2.5 font-medium text-[0.6875rem] text-left text-zinc-500 tracking-wide uppercase bg-[#141419] border-b border-zinc-800'>Status</th>
-          <th class='px-4 py-2.5 font-medium text-[0.6875rem] text-left text-zinc-500 tracking-wide uppercase bg-[#141419] border-b border-zinc-800'>Created</th>
-          <th class='px-4 py-2.5 font-medium text-[0.6875rem] text-left text-zinc-500 tracking-wide uppercase bg-[#141419] border-b border-zinc-800'>Updated</th>
-          <th class='px-4 py-2.5 font-medium text-[0.6875rem] text-right text-zinc-500 tracking-wide uppercase bg-[#141419] border-b border-zinc-800'>Actions</th>
-        </tr>
-      </thead>
-      <tbody>
-        <template @for='job in filteredJobs()'>
-          <tr class='hover:bg-[#1e1e26]'>
-            <td class='px-4 py-2.5 font-medium text-sm text-zinc-50 border-b border-zinc-800'>{{ job.name }}</td>
-            <td class='px-4 py-2.5 font-mono text-xs text-zinc-400 border-b border-zinc-800'>{{ job.id }}</td>
-            <td class='px-4 py-2.5 text-sm text-zinc-400 border-b border-zinc-800'>{{ job.queue }}</td>
-            <td class='px-4 py-2.5 border-b border-zinc-800'>
-              <span class='inline-flex items-center px-2 py-0.5 font-medium text-[0.6875rem] rounded-full' :class='badgeClass(job.status)'>{{ job.status }}</span>
-            </td>
-            <td class='px-4 py-2.5 text-xs text-zinc-400 border-b border-zinc-800'>{{ job.createdAt }}</td>
-            <td class='px-4 py-2.5 text-xs text-zinc-400 border-b border-zinc-800'>{{ job.completedAt || job.failedAt || job.processedAt || job.createdAt }}</td>
-            <td class='px-4 py-2.5 text-right whitespace-nowrap border-b border-zinc-800'>
-              <button :if='job.status === "failed"' @click='retryJob(job.id)' class='mr-3 font-medium text-amber-400 text-xs hover:text-amber-300 bg-transparent border-none duration-150 transition-colors cursor-pointer'>Retry</button>
-              <StxLink :to='"/jobs/" + encodeURIComponent(job.id)' class='font-medium no-underline text-indigo-400 text-xs hover:text-indigo-500 hover:underline duration-150 transition-colors'>View Details</StxLink>
-            </td>
+    <div :if='!loading() && filteredJobs().length > 0' class='overflow-x-auto'>
+      <table class='w-full border-collapse'>
+        <thead>
+          <tr>
+            <th class='px-3 py-2.5 w-8 bg-[#141419] border-b border-zinc-800'>
+              <input type='checkbox' aria-label='Select all visible jobs' :checked='selectedKeys().length > 0 && selectedKeys().length === filteredJobs().length' @change='toggleSelectAll()'>
+            </th>
+            <th class='px-4 py-2.5 font-medium text-[0.6875rem] text-left text-zinc-400 tracking-wide uppercase bg-[#141419] border-b border-zinc-800'>Name</th>
+            <th class='px-4 py-2.5 font-medium text-[0.6875rem] text-left text-zinc-400 tracking-wide uppercase bg-[#141419] border-b border-zinc-800'>ID</th>
+            <th class='px-4 py-2.5 font-medium text-[0.6875rem] text-left text-zinc-400 tracking-wide uppercase bg-[#141419] border-b border-zinc-800'>Queue</th>
+            <th class='px-4 py-2.5 font-medium text-[0.6875rem] text-left text-zinc-400 tracking-wide uppercase bg-[#141419] border-b border-zinc-800'>Status</th>
+            <th class='px-4 py-2.5 font-medium text-[0.6875rem] text-left text-zinc-400 tracking-wide uppercase bg-[#141419] border-b border-zinc-800'>Created</th>
+            <th class='px-4 py-2.5 font-medium text-[0.6875rem] text-left text-zinc-400 tracking-wide uppercase bg-[#141419] border-b border-zinc-800'>Updated</th>
+            <th class='px-4 py-2.5 font-medium text-[0.6875rem] text-right text-zinc-400 tracking-wide uppercase bg-[#141419] border-b border-zinc-800'>Actions</th>
           </tr>
-        </template>
-      </tbody>
-    </table>
+        </thead>
+        <tbody>
+          <template @for='job in filteredJobs()'>
+            <tr class='hover:bg-[#1e1e26]'>
+              <td class='px-3 py-2.5 border-b border-zinc-800'>
+                <input type='checkbox' :aria-label='"Select job " + job.id' :checked='isSelected(job)' @change='toggleSelect(job)'>
+              </td>
+              <td class='px-4 py-2.5 font-medium text-sm text-zinc-50 border-b border-zinc-800'>{{ job.name }}</td>
+              <td class='px-4 py-2.5 font-mono text-xs text-zinc-400 border-b border-zinc-800'>{{ job.id }}</td>
+              <td class='px-4 py-2.5 text-sm text-zinc-400 border-b border-zinc-800'>{{ job.queue }}</td>
+              <td class='px-4 py-2.5 border-b border-zinc-800'>
+                <span class='inline-flex items-center px-2 py-0.5 font-medium text-[0.6875rem] rounded-full' :class='badgeClass(job.status)'>{{ job.status }}</span>
+              </td>
+              <td class='px-4 py-2.5 text-xs text-zinc-400 border-b border-zinc-800'>{{ formatTime(job.createdAt) }}</td>
+              <td class='px-4 py-2.5 text-xs text-zinc-400 border-b border-zinc-800'>{{ formatTime(job.completedAt || job.failedAt || job.processedAt || job.createdAt) }}</td>
+              <td class='px-4 py-2.5 text-right whitespace-nowrap border-b border-zinc-800'>
+                <button :if='job.status === "failed" || job.status === "stalled"' type='button' @click='retryJob(job)' class='mr-3 font-medium text-amber-400 text-xs hover:text-amber-300 bg-transparent border-none duration-150 transition-colors cursor-pointer'>Retry</button>
+                <StxLink :to='"/jobs/" + encodeURIComponent(job.id)' class='font-medium no-underline text-indigo-400 text-xs hover:text-indigo-300 hover:underline duration-150 transition-colors'>View Details</StxLink>
+              </td>
+            </tr>
+          </template>
+        </tbody>
+      </table>
+    </div>
   </div>
 </div>
 @endsection

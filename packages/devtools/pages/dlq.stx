@@ -1,0 +1,177 @@
+@extends('layouts/default')
+
+@section('title')Dead Letter Queue — bun-queue@endsection
+
+@section('content')
+<script client>
+  useHead({ title: 'Dead Letter Queue — bun-queue' })
+  import { useQueues } from '@/stores/queues'
+
+  interface DlqJob {
+    id: string
+    queue: string
+    name: string
+    failedReason?: string
+    attemptsMade: number
+    movedAt: string
+  }
+
+  const queuesStore = useQueues()
+  const selectedQueue = state<string>('')
+  const jobs = state<DlqJob[]>([])
+  const loading = state<boolean>(true)
+  const errorMessage = state<string>('')
+  const actionMessage = state<string>('')
+  const confirmingClear = state<boolean>(false)
+
+  function loadDlq(): void {
+    loading.set(true)
+    errorMessage.set('')
+    const q = selectedQueue()
+    const url = q ? '/api/queues/' + encodeURIComponent(q) + '/dlq' : '/api/dlq'
+    fetch(url)
+      .then((res: Response) => {
+        if (!res.ok) throw new Error('HTTP ' + res.status)
+        return res.json()
+      })
+      .then((data: DlqJob[]) => { jobs.set(data || []) })
+      .catch((err: unknown) => {
+        errorMessage.set(err instanceof Error ? err.message : 'Failed to load DLQ')
+      })
+      .finally(() => { loading.set(false) })
+  }
+
+  function republish(job: DlqJob): void {
+    errorMessage.set('')
+    actionMessage.set('')
+    fetch('/api/queues/' + encodeURIComponent(job.queue) + '/dlq/' + encodeURIComponent(job.id) + '/republish', {
+      method: 'POST',
+      headers: { 'X-Requested-With': 'fetch' },
+    })
+      .then((res: Response) => {
+        if (!res.ok) throw new Error('Republish failed (HTTP ' + res.status + ')')
+        actionMessage.set('Republished job ' + job.id + ' back to ' + job.queue)
+        loadDlq()
+      })
+      .catch((err: unknown) => {
+        errorMessage.set(err instanceof Error ? err.message : 'Republish failed')
+      })
+  }
+
+  function removeJob(job: DlqJob): void {
+    errorMessage.set('')
+    actionMessage.set('')
+    fetch('/api/queues/' + encodeURIComponent(job.queue) + '/dlq/' + encodeURIComponent(job.id), {
+      method: 'DELETE',
+      headers: { 'X-Requested-With': 'fetch' },
+    })
+      .then((res: Response) => {
+        if (!res.ok) throw new Error('Delete failed (HTTP ' + res.status + ')')
+        actionMessage.set('Removed DLQ job ' + job.id)
+        loadDlq()
+      })
+      .catch((err: unknown) => {
+        errorMessage.set(err instanceof Error ? err.message : 'Delete failed')
+      })
+  }
+
+  function clearSelectedDlq(): void {
+    const q = selectedQueue()
+    if (!q) return
+    errorMessage.set('')
+    fetch('/api/queues/' + encodeURIComponent(q) + '/dlq', {
+      method: 'DELETE',
+      headers: { 'X-Requested-With': 'fetch' },
+    })
+      .then((res: Response) => {
+        if (!res.ok) throw new Error('Clear failed (HTTP ' + res.status + ')')
+        confirmingClear.set(false)
+        actionMessage.set('Cleared DLQ for queue "' + q + '"')
+        loadDlq()
+      })
+      .catch((err: unknown) => {
+        confirmingClear.set(false)
+        errorMessage.set(err instanceof Error ? err.message : 'Clear failed')
+      })
+  }
+
+  function onQueueChange(val: string): void {
+    selectedQueue.set(val)
+    confirmingClear.set(false)
+    loadDlq()
+  }
+
+  onMount((): void => { loadDlq() })
+</script>
+
+<div class='mx-auto p-6 max-w-[1200px]'>
+  <div class='flex flex-wrap gap-3 items-center justify-between mb-6'>
+    <div>
+      <h1 class='font-semibold text-lg text-zinc-50'>Dead Letter Queue</h1>
+      <p class='mt-1 text-sm text-zinc-400'>Inspect, republish, or remove permanently failed jobs</p>
+    </div>
+    <div class='flex flex-wrap gap-2 items-center'>
+      <select
+        aria-label='Filter dead letter jobs by queue'
+        class='px-3 py-2 text-sm text-zinc-100 bg-[#141419] border border-zinc-800 rounded-md outline-none focus:border-indigo-500'
+        @change='onQueueChange($event.target.value)'
+      >
+        <option value=''>All Queues</option>
+        <template @for='q in queuesStore.data()'>
+          <option :value='q.name'>{{ q.name }}</option>
+        </template>
+      </select>
+      <button type='button' @click='loadDlq()' class='px-3 py-2 text-sm text-zinc-300 hover:text-zinc-50 bg-[#1e1e26] border border-zinc-800 rounded-md hover:border-indigo-500 cursor-pointer'>
+        Refresh
+      </button>
+      <button :if='selectedQueue() && !confirmingClear()' type='button' @click='confirmingClear.set(true)' class='px-3 py-2 text-sm text-red-400 bg-red-500/10 border border-red-500/30 rounded-md hover:bg-red-500/20 cursor-pointer'>
+        Clear DLQ
+      </button>
+      <div :if='confirmingClear()' class='inline-flex gap-2 items-center px-3 py-1.5 text-red-300 text-xs bg-red-500/10 border border-red-500/30 rounded-md'>
+        <span>Clear DLQ for {{ selectedQueue() }}?</span>
+        <button type='button' @click='clearSelectedDlq()' class='px-2 py-0.5 text-white bg-red-600 border-none rounded cursor-pointer'>Confirm</button>
+        <button type='button' @click='confirmingClear.set(false)' class='px-2 py-0.5 text-zinc-300 bg-zinc-800 border-none rounded cursor-pointer'>Cancel</button>
+      </div>
+    </div>
+  </div>
+
+  <div :if='errorMessage()' role='alert' class='mb-4 px-4 py-2.5 text-red-300 text-sm bg-red-500/10 border border-red-500/30 rounded-lg'>{{ errorMessage() }}</div>
+  <div :if='actionMessage()' aria-live='polite' class='mb-4 px-4 py-2.5 text-emerald-300 text-sm bg-emerald-500/10 border border-emerald-500/30 rounded-lg'>{{ actionMessage() }}</div>
+
+  <div class='overflow-hidden bg-[#141419] border border-zinc-800 rounded-lg'>
+    <div :if='loading()' class='py-12 text-center text-sm text-zinc-400'>Loading dead letter jobs...</div>
+    <div :if='!loading() && jobs().length === 0'>
+      <EmptyState icon='inbox' title='Dead letter queue is empty' message='No failed jobs have been routed to the DLQ.' />
+    </div>
+    <div :if='!loading() && jobs().length > 0' class='overflow-x-auto'>
+      <table class='w-full border-collapse'>
+        <thead>
+          <tr>
+            <th class='px-4 py-2.5 font-medium text-[0.6875rem] text-left text-zinc-400 tracking-wide uppercase border-b border-zinc-800'>ID</th>
+            <th class='px-4 py-2.5 font-medium text-[0.6875rem] text-left text-zinc-400 tracking-wide uppercase border-b border-zinc-800'>Queue</th>
+            <th class='px-4 py-2.5 font-medium text-[0.6875rem] text-left text-zinc-400 tracking-wide uppercase border-b border-zinc-800'>Reason</th>
+            <th class='px-4 py-2.5 font-medium text-[0.6875rem] text-right text-zinc-400 tracking-wide uppercase border-b border-zinc-800'>Attempts</th>
+            <th class='px-4 py-2.5 font-medium text-[0.6875rem] text-left text-zinc-400 tracking-wide uppercase border-b border-zinc-800'>Moved At</th>
+            <th class='px-4 py-2.5 font-medium text-[0.6875rem] text-right text-zinc-400 tracking-wide uppercase border-b border-zinc-800'>Actions</th>
+          </tr>
+        </thead>
+        <tbody>
+          <template @for='job in jobs()'>
+            <tr class='hover:bg-[#1e1e26]'>
+              <td class='px-4 py-2.5 font-mono text-xs text-zinc-200 border-b border-zinc-800'>{{ job.id }}</td>
+              <td class='px-4 py-2.5 text-sm text-zinc-300 border-b border-zinc-800'>{{ job.queue }}</td>
+              <td class='px-4 py-2.5 text-xs text-red-300 max-w-[320px] truncate border-b border-zinc-800'>{{ job.failedReason || 'Unknown failure' }}</td>
+              <td class='px-4 py-2.5 tabular-nums text-right text-xs text-zinc-400 border-b border-zinc-800'>{{ job.attemptsMade }}</td>
+              <td class='px-4 py-2.5 text-xs text-zinc-400 border-b border-zinc-800'>{{ formatTime(job.movedAt) }}</td>
+              <td class='px-4 py-2.5 text-right whitespace-nowrap border-b border-zinc-800'>
+                <button type='button' @click='republish(job)' class='mr-3 font-medium text-emerald-400 text-xs hover:text-emerald-300 bg-transparent border-none cursor-pointer'>Republish</button>
+                <button type='button' @click='removeJob(job)' class='font-medium text-red-400 text-xs hover:text-red-300 bg-transparent border-none cursor-pointer'>Delete</button>
+              </td>
+            </tr>
+          </template>
+        </tbody>
+      </table>
+    </div>
+  </div>
+</div>
+@endsection

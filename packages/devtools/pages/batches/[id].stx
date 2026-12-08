@@ -13,7 +13,8 @@
 @section('content')
 <script client>
   useHead({ title: 'Batch Details — bun-queue' })
-  const { formatTime } = stx.helpers
+  const { formatTime, formatDuration, safeDecodeParam } = stx.helpers
+
   interface BatchData {
     id: string
     name?: string
@@ -40,7 +41,9 @@
   }
 
   const route = useRoute()
-  const batchId: string = route.params.id ? decodeURIComponent(route.params.id) : decodeURIComponent(route.path.split('/').pop() || '')
+  const activeBatchId = derived<string>(() =>
+    safeDecodeParam(route.params.id || route.path.split('/').pop() || '')
+  )
 
   const batchName = state<string>('Batch')
   const batchStatus = state<string>('pending')
@@ -52,6 +55,7 @@
   const finishedAt = state<string>('—')
   const jobs = state<BatchJob[]>([])
   const loading = state<boolean>(true)
+  const errorMessage = state<string>('')
 
   const pendingJobs = derived<number>(() =>
     Math.max(0, totalJobs() - processedJobs() - failedJobs())
@@ -68,16 +72,15 @@
     return circumference - (progressPct() / 100) * circumference
   })
 
-  function loadBatch(): Promise<void> {
-    return fetch('/api/batches/' + encodeURIComponent(batchId))
+  function loadBatch(id: string): void {
+    fetch('/api/batches/' + encodeURIComponent(id))
       .then((res: Response) => {
-        if (!res.ok) throw new Error('HTTP ' + res.status)
+        if (!res.ok) throw new Error(res.status === 404 ? 'Batch not found' : 'HTTP ' + res.status)
         return res.json()
       })
       .then((batch: BatchData) => {
         batchName.set(batch.name || 'Batch ' + batch.id)
         batchStatus.set(batch.status || 'pending')
-
         useTitle((batch.name || 'Batch ' + batch.id) + ' — bun-queue')
 
         totalJobs.set(batch.totalJobs || batch.total || 0)
@@ -87,13 +90,16 @@
         createdAt.set(formatTime(batch.createdAt))
         startedAt.set(formatTime(batch.startedAt))
         finishedAt.set(formatTime(batch.finishedAt))
+        errorMessage.set('')
       })
-      .catch((e: unknown) => { console.error('Failed to load batch:', e) })
+      .catch((e: unknown) => {
+        errorMessage.set(e instanceof Error ? e.message : 'Failed to load batch')
+      })
   }
 
-  function loadJobs(): Promise<void> {
+  function loadJobs(id: string): void {
     loading.set(true)
-    return fetch('/api/batches/' + encodeURIComponent(batchId) + '/jobs')
+    fetch('/api/batches/' + encodeURIComponent(id) + '/jobs')
       .then((res: Response) => {
         if (!res.ok) throw new Error('HTTP ' + res.status)
         return res.json()
@@ -103,17 +109,23 @@
       .finally(() => { loading.set(false) })
   }
 
-  onMount((): void => {
-    loadBatch()
-    loadJobs()
+  effect(() => {
+    const id = activeBatchId()
+    if (!id) return
+    loadBatch(id)
+    loadJobs(id)
   })
 </script>
 
 <div class='mx-auto p-6 max-w-[1200px]'>
-  <StxLink to='/batches' class='inline-flex gap-1.5 items-center mb-4 no-underline text-[0.8125rem] text-zinc-500 hover:text-indigo-500 duration-150 transition-colors'>
-    <svg width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><polyline points='15 18 9 12 15 6'/></svg>
+  <StxLink to='/batches' class='inline-flex gap-1.5 items-center mb-4 no-underline text-[0.8125rem] text-zinc-400 hover:text-indigo-400 duration-150 transition-colors'>
+    <svg aria-hidden='true' width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><polyline points='15 18 9 12 15 6'/></svg>
     Back to Batches
   </StxLink>
+
+  <div :if='errorMessage()' role='alert' class='mb-6 px-4 py-3 text-red-300 text-sm bg-red-500/10 border border-red-500/30 rounded-lg'>
+    {{ errorMessage() }}
+  </div>
 
   <div class='flex items-center justify-between mb-6'>
     <div>
@@ -121,21 +133,21 @@
         <span>{{ batchName() }}</span>
         <span class='inline-flex items-center px-2 py-0.5 font-medium text-[0.6875rem] rounded-full' :class='badgeClass(batchStatus())'>{{ batchStatus() }}</span>
       </h1>
-      <p class='mt-1 text-[0.8125rem] text-zinc-500'>Batch progress and job breakdown</p>
+      <p class='mt-1 text-[0.8125rem] text-zinc-400'>Batch progress and job breakdown</p>
     </div>
   </div>
 
   <!-- Large progress ring -->
   <div class='flex items-center justify-center mb-6'>
     <div class='relative h-40 w-40 progress-ring-container'>
-      <svg width='160' height='160' viewBox='0 0 160 160'>
+      <svg width='160' height='160' viewBox='0 0 160 160' role='img' :aria-label='"Batch completion " + progressPct() + " percent"'>
         <circle class='progress-ring-bg' cx='80' cy='80' r='65'/>
         <circle class='progress-ring-fill' cx='80' cy='80' r='65'
           stroke-dasharray='408.4' :style='"stroke-dashoffset: " + ringOffset()'/>
       </svg>
       <div class='absolute left-1/2 top-1/2 text-center -translate-x-1/2 -translate-y-1/2'>
         <div class='font-bold leading-none tabular-nums text-[2rem] text-zinc-50'>{{ progressPct() }}%</div>
-        <div class='mt-1 text-xs text-zinc-500'>complete</div>
+        <div class='mt-1 text-xs text-zinc-400'>complete</div>
       </div>
     </div>
   </div>
@@ -143,20 +155,20 @@
   <!-- Stats -->
   <div class='grid gap-4 grid-cols-2 md:grid-cols-4 mb-6'>
     <div class='p-4 bg-[#141419] border border-zinc-800 rounded-lg hover:border-indigo-500 duration-150 transition-colors'>
-      <div class='font-medium text-xs text-zinc-500 tracking-wider uppercase'>Total Jobs</div>
+      <div class='font-medium text-xs text-zinc-400 tracking-wider uppercase'>Total Jobs</div>
       <div class='mt-1 font-bold tabular-nums text-[1.75rem] text-zinc-50'>{{ totalJobs() }}</div>
     </div>
     <div class='p-4 bg-[#141419] border border-zinc-800 rounded-lg hover:border-indigo-500 duration-150 transition-colors'>
-      <div class='font-medium text-xs text-zinc-500 tracking-wider uppercase'>Processed</div>
-      <div class='mt-1 font-bold tabular-nums text-[1.75rem] text-emerald-500'>{{ processedJobs() }}</div>
+      <div class='font-medium text-xs text-zinc-400 tracking-wider uppercase'>Processed</div>
+      <div class='mt-1 font-bold tabular-nums text-[1.75rem] text-emerald-400'>{{ processedJobs() }}</div>
     </div>
     <div class='p-4 bg-[#141419] border border-zinc-800 rounded-lg hover:border-indigo-500 duration-150 transition-colors'>
-      <div class='font-medium text-xs text-zinc-500 tracking-wider uppercase'>Failed</div>
-      <div class='mt-1 font-bold tabular-nums text-[1.75rem] text-red-500'>{{ failedJobs() }}</div>
+      <div class='font-medium text-xs text-zinc-400 tracking-wider uppercase'>Failed</div>
+      <div class='mt-1 font-bold tabular-nums text-[1.75rem] text-red-400'>{{ failedJobs() }}</div>
     </div>
     <div class='p-4 bg-[#141419] border border-zinc-800 rounded-lg hover:border-indigo-500 duration-150 transition-colors'>
-      <div class='font-medium text-xs text-zinc-500 tracking-wider uppercase'>Pending</div>
-      <div class='mt-1 font-bold tabular-nums text-[1.75rem] text-amber-500'>{{ pendingJobs() }}</div>
+      <div class='font-medium text-xs text-zinc-400 tracking-wider uppercase'>Pending</div>
+      <div class='mt-1 font-bold tabular-nums text-[1.75rem] text-amber-400'>{{ pendingJobs() }}</div>
     </div>
   </div>
 
@@ -166,18 +178,18 @@
     <div class='flex flex-col gap-3'>
       <div class='flex gap-3 items-center'>
         <div class='shrink-0 h-2 w-2 bg-indigo-500 rounded-full'></div>
-        <div class='shrink-0 w-[100px] text-[0.8125rem] text-zinc-500'>Created</div>
-        <div class='text-[0.8125rem] text-zinc-400'>{{ createdAt() }}</div>
+        <div class='shrink-0 w-[100px] text-[0.8125rem] text-zinc-400'>Created</div>
+        <div class='text-[0.8125rem] text-zinc-300'>{{ createdAt() }}</div>
       </div>
       <div class='flex gap-3 items-center'>
         <div class='shrink-0 h-2 w-2 bg-emerald-500 rounded-full'></div>
-        <div class='shrink-0 w-[100px] text-[0.8125rem] text-zinc-500'>Started</div>
-        <div class='text-[0.8125rem] text-zinc-400'>{{ startedAt() }}</div>
+        <div class='shrink-0 w-[100px] text-[0.8125rem] text-zinc-400'>Started</div>
+        <div class='text-[0.8125rem] text-zinc-300'>{{ startedAt() }}</div>
       </div>
       <div class='flex gap-3 items-center'>
-        <div class='shrink-0 h-2 w-2 bg-zinc-500 rounded-full'></div>
-        <div class='shrink-0 w-[100px] text-[0.8125rem] text-zinc-500'>Finished</div>
-        <div class='text-[0.8125rem] text-zinc-400'>{{ finishedAt() }}</div>
+        <div class='shrink-0 h-2 w-2 bg-zinc-400 rounded-full'></div>
+        <div class='shrink-0 w-[100px] text-[0.8125rem] text-zinc-400'>Finished</div>
+        <div class='text-[0.8125rem] text-zinc-300'>{{ finishedAt() }}</div>
       </div>
     </div>
   </div>
@@ -188,43 +200,41 @@
       <span class='font-semibold text-sm text-zinc-50'>Jobs in this Batch</span>
     </div>
 
-    <!-- Loading state -->
-    <div :show='loading()' class='py-8 text-[0.8125rem] text-center text-zinc-500'>Loading jobs...</div>
+    <div :show='loading()' class='py-8 text-[0.8125rem] text-center text-zinc-400'>Loading jobs...</div>
+    <div :show='!loading() && jobs().length === 0' class='py-8 text-[0.8125rem] text-center text-zinc-400'>No jobs found in this batch.</div>
 
-    <!-- Empty state -->
-    <div :show='!loading() && jobs().length === 0' class='py-8 text-[0.8125rem] text-center text-zinc-500'>No jobs found in this batch.</div>
-
-    <!-- Table -->
-    <table :show='!loading() && jobs().length > 0' class='w-full border-collapse'>
-      <thead>
-        <tr>
-          <th class='px-3 py-2 font-medium text-[0.6875rem] text-left text-zinc-500 tracking-wider uppercase border-b border-zinc-800'>ID</th>
-          <th class='px-3 py-2 font-medium text-[0.6875rem] text-left text-zinc-500 tracking-wider uppercase border-b border-zinc-800'>Name</th>
-          <th class='px-3 py-2 font-medium text-[0.6875rem] text-left text-zinc-500 tracking-wider uppercase border-b border-zinc-800'>Status</th>
-          <th class='px-3 py-2 font-medium text-[0.6875rem] text-right text-zinc-500 tracking-wider uppercase border-b border-zinc-800'>Attempts</th>
-          <th class='px-3 py-2 font-medium text-[0.6875rem] text-left text-zinc-500 tracking-wider uppercase border-b border-zinc-800'>Created</th>
-          <th class='px-3 py-2 font-medium text-[0.6875rem] text-right text-zinc-500 tracking-wider uppercase border-b border-zinc-800'>Duration</th>
-          <th class='px-3 py-2 font-medium text-[0.6875rem] text-left text-zinc-500 tracking-wider uppercase border-b border-zinc-800'></th>
-        </tr>
-      </thead>
-      <tbody>
-        <template @for='job in jobs()'>
-          <tr class='hover:bg-[#1e1e26]'>
-            <td class='px-3 py-2.5 font-mono text-[0.8125rem] text-xs text-zinc-400 border-b border-zinc-800'>{{ job.id }}</td>
-            <td class='px-3 py-2.5 font-medium text-[0.8125rem] text-zinc-50 border-b border-zinc-800'>{{ job.name || '—' }}</td>
-            <td class='px-3 py-2.5 text-[0.8125rem] text-zinc-400 border-b border-zinc-800'>
-              <span class='inline-flex items-center px-2 py-0.5 font-medium text-[0.6875rem] rounded-full' :class='badgeClass(job.status)'>{{ job.status }}</span>
-            </td>
-            <td class='px-3 py-2.5 tabular-nums text-[0.8125rem] text-right text-zinc-400 border-b border-zinc-800'>{{ (job.attempts || 0) + '/' + (job.maxAttempts || 3) }}</td>
-            <td class='px-3 py-2.5 text-xs text-zinc-400 border-b border-zinc-800'>{{ formatTime(job.createdAt) }}</td>
-            <td class='px-3 py-2.5 font-mono tabular-nums text-right text-xs text-zinc-400 border-b border-zinc-800'>{{ job.duration ? job.duration + 'ms' : '—' }}</td>
-            <td class='px-3 py-2.5 text-[0.8125rem] border-b border-zinc-800'>
-              <StxLink :to='"/jobs/" + encodeURIComponent(job.id)' class='no-underline text-indigo-500 hover:underline'>View</StxLink>
-            </td>
+    <div :show='!loading() && jobs().length > 0' class='overflow-x-auto'>
+      <table class='w-full border-collapse'>
+        <thead>
+          <tr>
+            <th class='px-3 py-2 font-medium text-[0.6875rem] text-left text-zinc-400 tracking-wider uppercase border-b border-zinc-800'>ID</th>
+            <th class='px-3 py-2 font-medium text-[0.6875rem] text-left text-zinc-400 tracking-wider uppercase border-b border-zinc-800'>Name</th>
+            <th class='px-3 py-2 font-medium text-[0.6875rem] text-left text-zinc-400 tracking-wider uppercase border-b border-zinc-800'>Status</th>
+            <th class='px-3 py-2 font-medium text-[0.6875rem] text-right text-zinc-400 tracking-wider uppercase border-b border-zinc-800'>Attempts</th>
+            <th class='px-3 py-2 font-medium text-[0.6875rem] text-left text-zinc-400 tracking-wider uppercase border-b border-zinc-800'>Created</th>
+            <th class='px-3 py-2 font-medium text-[0.6875rem] text-right text-zinc-400 tracking-wider uppercase border-b border-zinc-800'>Duration</th>
+            <th class='px-3 py-2 font-medium text-[0.6875rem] text-left text-zinc-400 tracking-wider uppercase border-b border-zinc-800'></th>
           </tr>
-        </template>
-      </tbody>
-    </table>
+        </thead>
+        <tbody>
+          <template @for='job in jobs()'>
+            <tr class='hover:bg-[#1e1e26]'>
+              <td class='px-3 py-2.5 font-mono text-xs text-zinc-400 border-b border-zinc-800'>{{ job.id }}</td>
+              <td class='px-3 py-2.5 font-medium text-[0.8125rem] text-zinc-50 border-b border-zinc-800'>{{ job.name || '—' }}</td>
+              <td class='px-3 py-2.5 text-[0.8125rem] text-zinc-400 border-b border-zinc-800'>
+                <span class='inline-flex items-center px-2 py-0.5 font-medium text-[0.6875rem] rounded-full' :class='badgeClass(job.status)'>{{ job.status }}</span>
+              </td>
+              <td class='px-3 py-2.5 tabular-nums text-[0.8125rem] text-right text-zinc-400 border-b border-zinc-800'>{{ (job.attempts || 0) + '/' + (job.maxAttempts || 3) }}</td>
+              <td class='px-3 py-2.5 text-xs text-zinc-400 border-b border-zinc-800'>{{ formatTime(job.createdAt) }}</td>
+              <td class='px-3 py-2.5 font-mono tabular-nums text-right text-xs text-zinc-400 border-b border-zinc-800'>{{ formatDuration(job.duration) }}</td>
+              <td class='px-3 py-2.5 text-[0.8125rem] border-b border-zinc-800'>
+                <StxLink :to='"/jobs/" + encodeURIComponent(job.id)' class='no-underline text-indigo-400 hover:underline'>View</StxLink>
+              </td>
+            </tr>
+          </template>
+        </tbody>
+      </table>
+    </div>
   </div>
 </div>
 @endsection

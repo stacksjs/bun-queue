@@ -1,47 +1,79 @@
 <!-- Sidebar -->
-<aside class='flex bottom-0 fixed left-0 overflow-hidden top-0 z-[100] flex-col bg-[#141419] border-r border-zinc-800 duration-200 ease-in-out transition-all sidebar' :class='{ collapsed: collapsed() }' id='sidebar' ref='sidebar' style='width: 240px;'>
+<aside
+  class='flex bottom-0 fixed left-0 overflow-hidden top-0 z-[100] flex-col bg-[#141419] border-r border-zinc-800 duration-200 ease-in-out transition-all sidebar'
+  :class='{ collapsed: collapsed(), "mobile-open": mobileOpen() }'
+  id='sidebar'
+  ref='sidebar'
+  style='width: 240px;'
+  aria-label='Primary navigation'
+>
   <div class='flex items-center justify-between p-4 min-h-[56px] border-b border-zinc-800'>
-    <StxLink to='/' class='flex overflow-hidden gap-2.5 items-center font-bold no-underline text-[0.9375rem] text-zinc-50 whitespace-nowrap'>
+    <StxLink to='/' @click='closeMobile()' class='flex overflow-hidden gap-2.5 items-center font-bold no-underline text-[0.9375rem] text-zinc-50 whitespace-nowrap'>
       <div class='flex items-center justify-center shrink-0 h-6 w-6 font-extrabold text-white text-xs bg-indigo-500 rounded-md'>Q</div>
       <span class='sidebar-brand-text'>bun-queue</span>
     </StxLink>
-    <button class='flex items-center justify-center shrink-0 p-1 text-zinc-500 hover:text-zinc-50 bg-transparent border-none rounded duration-150 transition-colors cursor-pointer sidebar-toggle-btn' @click='toggle()' ref='sidebar-toggle' title='Toggle sidebar'>
+    <button
+      type='button'
+      class='flex items-center justify-center shrink-0 p-1 text-zinc-400 hover:text-zinc-50 bg-transparent border-none rounded duration-150 transition-colors cursor-pointer sidebar-toggle-btn max-md:hidden'
+      @click='toggle()'
+      ref='sidebar-toggle'
+      title='Toggle sidebar'
+      aria-label='Collapse sidebar'
+      :aria-expanded='String(!collapsed())'
+    >
       <svg width='16' height='16' viewBox='0 0 16 16' fill='none' stroke='currentColor' stroke-width='1.5' stroke-linecap='round'><path d='M3 4h10M3 8h10M3 12h10'/></svg>
     </button>
+    <button
+      type='button'
+      class='hidden max-md:flex items-center justify-center shrink-0 p-1 text-zinc-400 hover:text-zinc-50 bg-transparent border-none rounded cursor-pointer'
+      @click='closeMobile()'
+      aria-label='Close navigation menu'
+    >
+      <svg width='16' height='16' viewBox='0 0 16 16' fill='none' stroke='currentColor' stroke-width='1.5' stroke-linecap='round'><path d='M4 4l8 8M12 4l-8 8'/></svg>
+    </button>
   </div>
-  <nav class='overflow-x-hidden overflow-y-auto flex-1 p-2' id='sidebar-nav' ref='sidebar-nav'>
-    <div class='overflow-hidden pb-1.5 pt-3 px-3 font-semibold text-[0.625rem] text-zinc-500 tracking-wider uppercase whitespace-nowrap nav-label'>Navigation</div>
-    <StxLink to='/' class='flex overflow-hidden gap-3 items-center mb-px px-3 py-2 font-medium no-underline text-sm text-zinc-400 whitespace-nowrap hover:text-zinc-50 hover:bg-[#1e1e26] rounded-md duration-150 transition-all nav-item' activeClass='active' prefetch>
-      <svg class='shrink-0 h-[18px] w-[18px] opacity-70' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><rect x='3' y='3' width='7' height='7'/><rect x='14' y='3' width='7' height='7'/><rect x='3' y='14' width='7' height='7'/><rect x='14' y='14' width='7' height='7'/></svg>
+  <nav class='overflow-x-hidden overflow-y-auto flex-1 p-2' id='sidebar-nav' ref='sidebar-nav' role='navigation' aria-label='Dashboard pages'>
+    <div class='overflow-hidden pb-1.5 pt-3 px-3 font-semibold text-[0.625rem] text-zinc-400 tracking-wider uppercase whitespace-nowrap nav-label'>Overview</div>
+    <StxLink to='/' @click='closeMobile()' class='flex overflow-hidden gap-3 items-center mb-px px-3 py-2 font-medium no-underline text-sm text-zinc-400 whitespace-nowrap hover:text-zinc-50 hover:bg-[#1e1e26] rounded-md duration-150 transition-all nav-item' activeClass='active' prefetch>
+      <svg class='shrink-0 h-[18px] w-[18px] opacity-70' aria-hidden='true' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><rect x='3' y='3' width='7' height='7'/><rect x='14' y='3' width='7' height='7'/><rect x='3' y='14' width='7' height='7'/><rect x='14' y='14' width='7' height='7'/></svg>
       <span class='nav-item-text'>Dashboard</span>
     </StxLink>
-    <StxLink to='/monitoring' class='flex overflow-hidden gap-3 items-center mb-px px-3 py-2 font-medium no-underline text-sm text-zinc-400 whitespace-nowrap hover:text-zinc-50 hover:bg-[#1e1e26] rounded-md duration-150 transition-all nav-item' activeClass='active' prefetch>
-      <svg class='shrink-0 h-[18px] w-[18px] opacity-70' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><path d='M22 12h-4l-3 9L9 3l-3 9H2'/></svg>
+    <StxLink to='/monitoring' @click='closeMobile()' class='flex overflow-hidden gap-3 items-center mb-px px-3 py-2 font-medium no-underline text-sm text-zinc-400 whitespace-nowrap hover:text-zinc-50 hover:bg-[#1e1e26] rounded-md duration-150 transition-all nav-item' activeClass='active' prefetch>
+      <svg class='shrink-0 h-[18px] w-[18px] opacity-70' aria-hidden='true' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><path d='M22 12h-4l-3 9L9 3l-3 9H2'/></svg>
       <span class='nav-item-text'>Monitoring</span>
     </StxLink>
-    <StxLink to='/metrics' class='flex overflow-hidden gap-3 items-center mb-px px-3 py-2 font-medium no-underline text-sm text-zinc-400 whitespace-nowrap hover:text-zinc-50 hover:bg-[#1e1e26] rounded-md duration-150 transition-all nav-item' activeClass='active' prefetch>
-      <svg class='shrink-0 h-[18px] w-[18px] opacity-70' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><line x1='18' y1='20' x2='18' y2='10'/><line x1='12' y1='20' x2='12' y2='4'/><line x1='6' y1='20' x2='6' y2='14'/></svg>
+    <StxLink to='/metrics' @click='closeMobile()' class='flex overflow-hidden gap-3 items-center mb-px px-3 py-2 font-medium no-underline text-sm text-zinc-400 whitespace-nowrap hover:text-zinc-50 hover:bg-[#1e1e26] rounded-md duration-150 transition-all nav-item' activeClass='active' prefetch>
+      <svg class='shrink-0 h-[18px] w-[18px] opacity-70' aria-hidden='true' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><line x1='18' y1='20' x2='18' y2='10'/><line x1='12' y1='20' x2='12' y2='4'/><line x1='6' y1='20' x2='6' y2='14'/></svg>
       <span class='nav-item-text'>Metrics</span>
     </StxLink>
-    <div class='overflow-hidden pb-1.5 pt-3 px-3 font-semibold text-[0.625rem] text-zinc-500 tracking-wider uppercase whitespace-nowrap nav-label'>Management</div>
-    <StxLink to='/queues' class='flex overflow-hidden gap-3 items-center mb-px px-3 py-2 font-medium no-underline text-sm text-zinc-400 whitespace-nowrap hover:text-zinc-50 hover:bg-[#1e1e26] rounded-md duration-150 transition-all nav-item' activeClass='active' prefetch>
-      <svg class='shrink-0 h-[18px] w-[18px] opacity-70' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><line x1='8' y1='6' x2='21' y2='6'/><line x1='8' y1='12' x2='21' y2='12'/><line x1='8' y1='18' x2='21' y2='18'/><line x1='3' y1='6' x2='3.01' y2='6'/><line x1='3' y1='12' x2='3.01' y2='12'/><line x1='3' y1='18' x2='3.01' y2='18'/></svg>
+
+    <div class='overflow-hidden pb-1.5 pt-3 px-3 font-semibold text-[0.625rem] text-zinc-400 tracking-wider uppercase whitespace-nowrap nav-label'>Management</div>
+    <StxLink to='/queues' @click='closeMobile()' class='flex overflow-hidden gap-3 items-center mb-px px-3 py-2 font-medium no-underline text-sm text-zinc-400 whitespace-nowrap hover:text-zinc-50 hover:bg-[#1e1e26] rounded-md duration-150 transition-all nav-item' activeClass='active' prefetch>
+      <svg class='shrink-0 h-[18px] w-[18px] opacity-70' aria-hidden='true' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><line x1='8' y1='6' x2='21' y2='6'/><line x1='8' y1='12' x2='21' y2='12'/><line x1='8' y1='18' x2='21' y2='18'/><line x1='3' y1='6' x2='3.01' y2='6'/><line x1='3' y1='12' x2='3.01' y2='12'/><line x1='3' y1='18' x2='3.01' y2='18'/></svg>
       <span class='nav-item-text'>Queues</span>
     </StxLink>
-    <StxLink to='/groups' class='flex overflow-hidden gap-3 items-center mb-px px-3 py-2 font-medium no-underline text-sm text-zinc-400 whitespace-nowrap hover:text-zinc-50 hover:bg-[#1e1e26] rounded-md duration-150 transition-all nav-item' activeClass='active' prefetch>
-      <svg class='shrink-0 h-[18px] w-[18px] opacity-70' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><path d='M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2'/><circle cx='9' cy='7' r='4'/><path d='M23 21v-2a4 4 0 0 0-3-3.87'/><path d='M16 3.13a4 4 0 0 1 0 7.75'/></svg>
-      <span class='nav-item-text'>Groups</span>
-    </StxLink>
-    <StxLink to='/batches' class='flex overflow-hidden gap-3 items-center mb-px px-3 py-2 font-medium no-underline text-sm text-zinc-400 whitespace-nowrap hover:text-zinc-50 hover:bg-[#1e1e26] rounded-md duration-150 transition-all nav-item' activeClass='active' prefetch>
-      <svg class='shrink-0 h-[18px] w-[18px] opacity-70' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><rect x='2' y='7' width='20' height='14' rx='2' ry='2'/><path d='M16 3H8l-2 4h12l-2-4z'/></svg>
-      <span class='nav-item-text'>Batches</span>
-    </StxLink>
-    <StxLink to='/jobs' class='flex overflow-hidden gap-3 items-center mb-px px-3 py-2 font-medium no-underline text-sm text-zinc-400 whitespace-nowrap hover:text-zinc-50 hover:bg-[#1e1e26] rounded-md duration-150 transition-all nav-item' activeClass='active' prefetch>
-      <svg class='shrink-0 h-[18px] w-[18px] opacity-70' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><path d='M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z'/><polyline points='14 2 14 8 20 8'/><line x1='16' y1='13' x2='8' y2='13'/><line x1='16' y1='17' x2='8' y2='17'/></svg>
+    <StxLink to='/jobs' @click='closeMobile()' class='flex overflow-hidden gap-3 items-center mb-px px-3 py-2 font-medium no-underline text-sm text-zinc-400 whitespace-nowrap hover:text-zinc-50 hover:bg-[#1e1e26] rounded-md duration-150 transition-all nav-item' activeClass='active' prefetch>
+      <svg class='shrink-0 h-[18px] w-[18px] opacity-70' aria-hidden='true' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><path d='M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z'/><polyline points='14 2 14 8 20 8'/><line x1='16' y1='13' x2='8' y2='13'/><line x1='16' y1='17' x2='8' y2='17'/></svg>
       <span class='nav-item-text'>Jobs</span>
     </StxLink>
-    <StxLink to='/dependencies' class='flex overflow-hidden gap-3 items-center mb-px px-3 py-2 font-medium no-underline text-sm text-zinc-400 whitespace-nowrap hover:text-zinc-50 hover:bg-[#1e1e26] rounded-md duration-150 transition-all nav-item' activeClass='active' prefetch>
-      <svg class='shrink-0 h-[18px] w-[18px] opacity-70' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><circle cx='6' cy='6' r='3'/><circle cx='18' cy='18' r='3'/><circle cx='18' cy='6' r='3'/><path d='M8.5 7.5 15.5 16.5'/><path d='M9 6h6'/></svg>
+    <StxLink to='/dlq' @click='closeMobile()' class='flex overflow-hidden gap-3 items-center mb-px px-3 py-2 font-medium no-underline text-sm text-zinc-400 whitespace-nowrap hover:text-zinc-50 hover:bg-[#1e1e26] rounded-md duration-150 transition-all nav-item' activeClass='active' prefetch>
+      <svg class='shrink-0 h-[18px] w-[18px] opacity-70' aria-hidden='true' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><path d='M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z'/><line x1='12' y1='9' x2='12' y2='13'/><line x1='12' y1='17' x2='12.01' y2='17'/></svg>
+      <span class='nav-item-text'>Dead Letter</span>
+    </StxLink>
+    <StxLink to='/schedules' @click='closeMobile()' class='flex overflow-hidden gap-3 items-center mb-px px-3 py-2 font-medium no-underline text-sm text-zinc-400 whitespace-nowrap hover:text-zinc-50 hover:bg-[#1e1e26] rounded-md duration-150 transition-all nav-item' activeClass='active' prefetch>
+      <svg class='shrink-0 h-[18px] w-[18px] opacity-70' aria-hidden='true' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><circle cx='12' cy='12' r='10'/><polyline points='12 6 12 12 16 14'/></svg>
+      <span class='nav-item-text'>Schedules</span>
+    </StxLink>
+    <StxLink to='/groups' @click='closeMobile()' class='flex overflow-hidden gap-3 items-center mb-px px-3 py-2 font-medium no-underline text-sm text-zinc-400 whitespace-nowrap hover:text-zinc-50 hover:bg-[#1e1e26] rounded-md duration-150 transition-all nav-item' activeClass='active' prefetch>
+      <svg class='shrink-0 h-[18px] w-[18px] opacity-70' aria-hidden='true' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><path d='M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2'/><circle cx='9' cy='7' r='4'/><path d='M23 21v-2a4 4 0 0 0-3-3.87'/><path d='M16 3.13a4 4 0 0 1 0 7.75'/></svg>
+      <span class='nav-item-text'>Groups</span>
+    </StxLink>
+    <StxLink to='/batches' @click='closeMobile()' class='flex overflow-hidden gap-3 items-center mb-px px-3 py-2 font-medium no-underline text-sm text-zinc-400 whitespace-nowrap hover:text-zinc-50 hover:bg-[#1e1e26] rounded-md duration-150 transition-all nav-item' activeClass='active' prefetch>
+      <svg class='shrink-0 h-[18px] w-[18px] opacity-70' aria-hidden='true' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><rect x='2' y='7' width='20' height='14' rx='2' ry='2'/><path d='M16 3H8l-2 4h12l-2-4z'/></svg>
+      <span class='nav-item-text'>Batches</span>
+    </StxLink>
+    <StxLink to='/dependencies' @click='closeMobile()' class='flex overflow-hidden gap-3 items-center mb-px px-3 py-2 font-medium no-underline text-sm text-zinc-400 whitespace-nowrap hover:text-zinc-50 hover:bg-[#1e1e26] rounded-md duration-150 transition-all nav-item' activeClass='active' prefetch>
+      <svg class='shrink-0 h-[18px] w-[18px] opacity-70' aria-hidden='true' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><circle cx='6' cy='6' r='3'/><circle cx='18' cy='18' r='3'/><circle cx='18' cy='6' r='3'/><path d='M8.5 7.5 15.5 16.5'/><path d='M9 6h6'/></svg>
       <span class='nav-item-text'>Dependencies</span>
     </StxLink>
   </nav>

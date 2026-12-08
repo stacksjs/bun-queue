@@ -2,11 +2,10 @@
 
 @section('title')bun-queue Dashboard@endsection
 
-
 @push('styles')
 <style>
   .chart-container { position: relative; height: 220px; width: 100%; }
-  .chart-container-sm { position: relative; height: 180px; width: 100%; }
+  .recent-jobs-table tbody tr:last-child td { border-bottom: 0; }
 </style>
 @endpush
 
@@ -16,6 +15,8 @@
   import { useStats } from '@/stores/stats'
   import { useJobs } from '@/stores/jobs'
   import { useQueues } from '@/stores/queues'
+
+  const { upsertChart, connectDashboardSocket } = stx.helpers
 
   interface DashboardStats {
     totalQueues: number
@@ -52,29 +53,30 @@
   const queuesStore = useQueues()
 
   const loading = derived<boolean>(() => statsStore.loading() || jobsStore.loading() || queuesStore.loading())
+  const errorMessage = derived<string>(() => statsStore.error() || jobsStore.error() || queuesStore.error() || '')
 
   const activeQueues = derived<string | number>(() => {
-    const s: DashboardStats = statsStore.data()
+    const s: DashboardStats = statsStore.data() as any
     return s.totalQueues ?? '--'
   })
   const waitingJobs = derived<string | number>(() => {
-    const s: DashboardStats = statsStore.data()
-    return s.totalJobs != null ? s.totalJobs - (s.activeJobs || 0) - (s.completedJobs || 0) - (s.failedJobs || 0) : '--'
+    const s: DashboardStats = statsStore.data() as any
+    return s.totalJobs != null ? Math.max(0, s.totalJobs - (s.activeJobs || 0) - (s.completedJobs || 0) - (s.failedJobs || 0)) : '--'
   })
   const activeJobs = derived<string | number>(() => {
-    const s: DashboardStats = statsStore.data()
+    const s: DashboardStats = statsStore.data() as any
     return s.activeJobs ?? '--'
   })
   const completedJobs = derived<string | number>(() => {
-    const s: DashboardStats = statsStore.data()
+    const s: DashboardStats = statsStore.data() as any
     return s.completedJobs ?? '--'
   })
   const failedJobs = derived<string | number>(() => {
-    const s: DashboardStats = statsStore.data()
+    const s: DashboardStats = statsStore.data() as any
     return s.failedJobs ?? '--'
   })
   const processingRate = derived<string | number>(() => {
-    const s: DashboardStats = statsStore.data()
+    const s: DashboardStats = statsStore.data() as any
     return s.throughputPerMinute ?? '--'
   })
   const recentJobs = derived<DashboardJob[]>(() => {
@@ -83,8 +85,8 @@
   })
   const queues = derived<DashboardQueue[]>(() => queuesStore.data())
 
-  let throughputChart: Chart | null = null
-  let queueStatusChart: Chart | null = null
+  let throughputChart: any = null
+  let queueStatusChart: any = null
 
   const throughputCanvas = useRef<HTMLCanvasElement>('throughput-chart')
   const queueStatusCanvas = useRef<HTMLCanvasElement>('queue-status-chart')
@@ -98,10 +100,8 @@
 
   function renderQueueStatusChart(stats: DashboardStats): void {
     if (!queueStatusCanvas.current || stats.totalJobs == null) return
-    if (queueStatusChart) queueStatusChart.destroy()
-    const ctx2 = queueStatusCanvas.current.getContext('2d')
     const waiting = Math.max(0, (stats.totalJobs || 0) - (stats.activeJobs || 0) - (stats.completedJobs || 0) - (stats.failedJobs || 0))
-    queueStatusChart = new Chart(ctx2, {
+    queueStatusChart = upsertChart(queueStatusChart, queueStatusCanvas.current, {
       type: 'doughnut',
       data: {
         labels: ['Completed', 'Active', 'Waiting', 'Failed'],
@@ -127,7 +127,7 @@
   }
 
   effect(() => {
-    const stats: DashboardStats = statsStore.data()
+    const stats: DashboardStats = statsStore.data() as any
     renderQueueStatusChart(stats)
   })
 
@@ -139,9 +139,7 @@
       })
       .then((metrics: MetricsData) => {
         if (!throughputCanvas.current) return
-        if (throughputChart) throughputChart.destroy()
-        const ctx1 = throughputCanvas.current.getContext('2d')
-        throughputChart = new Chart(ctx1, {
+        throughputChart = upsertChart(throughputChart, throughputCanvas.current, {
           type: 'line',
           data: {
             labels: metrics.timestamps,
@@ -162,8 +160,8 @@
             maintainAspectRatio: false,
             plugins: { legend: { display: false } },
             scales: {
-              x: { grid: { color: 'rgba(39,39,42,0.5)' }, ticks: { color: '#71717a', font: { size: 10 }, maxRotation: 0, maxTicksLimit: 8 } },
-              y: { grid: { color: 'rgba(39,39,42,0.5)' }, ticks: { color: '#71717a', font: { size: 10 } }, beginAtZero: true },
+              x: { grid: { color: 'rgba(39,39,42,0.5)' }, ticks: { color: '#a1a1aa', font: { size: 10 }, maxRotation: 0, maxTicksLimit: 8 } },
+              y: { grid: { color: 'rgba(39,39,42,0.5)' }, ticks: { color: '#a1a1aa', font: { size: 10 } }, beginAtZero: true },
             },
           },
         })
@@ -179,33 +177,21 @@
   onMount((): (() => void) => {
     loadCharts()
 
-    let ws: ReturnType<typeof useWebSocket> | null = null
-    let disposed = false
-
-    fetch('/api/config')
-      .then((res: Response) => (res.ok ? res.json() : null))
-      .then((cfg: { wsUrl?: string | null } | null) => {
-        if (disposed || !cfg?.wsUrl) return
-
-        ws = useWebSocket(cfg.wsUrl, {
-          immediate: true,
-          onOpen: () => {
-            wsStatus.set('OPEN')
-            ws!.subscribe('dashboard')
-              .listen('job.added', scheduleReload)
-              .listen('job.completed', scheduleReload)
-              .listen('job.failed', scheduleReload)
-              .listen('job.active', scheduleReload)
-          },
-          onClose: () => { wsStatus.set('CLOSED') },
-          onError: () => { wsStatus.set('CLOSED') },
-        })
-      })
-      .catch(() => {})
+    const disconnect = connectDashboardSocket({
+      channel: 'dashboard',
+      onStatusChange: (s: 'OPEN' | 'CLOSED') => { wsStatus.set(s) },
+      events: {
+        'job.added': scheduleReload,
+        'job.completed': scheduleReload,
+        'job.failed': scheduleReload,
+        'job.active': scheduleReload,
+        'queue.paused': scheduleReload,
+        'queue.resumed': scheduleReload,
+      },
+    })
 
     return () => {
-      disposed = true
-      if (ws) ws.close()
+      disconnect()
       if (throughputChart) { throughputChart.destroy(); throughputChart = null }
       if (queueStatusChart) { queueStatusChart.destroy(); queueStatusChart = null }
     }
@@ -213,45 +199,50 @@
 </script>
 
 <div class='mx-auto p-6 max-w-[1200px]'>
-  <div class='flex items-center justify-between mb-6'>
+  <div class='flex flex-wrap gap-3 items-center justify-between mb-6'>
     <div>
       <h1 class='font-semibold text-lg text-zinc-50'>Dashboard Overview</h1>
-      <p class='mt-1 text-sm text-zinc-500'>Real-time job queue monitoring</p>
+      <p class='mt-1 text-sm text-zinc-400'>Real-time job queue monitoring</p>
     </div>
     <div class='flex gap-3 items-center'>
-      <div :if='wsStatus() === "OPEN"' class='flex gap-1.5 items-center'>
+      <div :if='wsStatus() === "OPEN"' class='flex gap-1.5 items-center' aria-live='polite'>
         <span class='h-1.5 w-1.5 bg-emerald-500 rounded-full animate-pulse'></span>
-        <span class='text-xs text-zinc-500'>Live</span>
+        <span class='text-xs text-zinc-400'>Live</span>
       </div>
-      <button class='inline-flex items-center px-3 py-1.5 font-medium text-sm text-zinc-400 hover:text-zinc-50 bg-[#1e1e26] border border-zinc-800 rounded-md hover:border-indigo-500 duration-150 transition-all cursor-pointer' @click='loadDashboard()'>Refresh</button>
+      <button type='button' class='inline-flex items-center px-3 py-1.5 font-medium text-sm text-zinc-300 hover:text-zinc-50 bg-[#1e1e26] border border-zinc-800 rounded-md hover:border-indigo-500 duration-150 transition-all cursor-pointer' @click='loadDashboard()'>Refresh</button>
     </div>
+  </div>
+
+  <!-- Error banner -->
+  <div :if='errorMessage()' role='alert' class='mb-6 px-4 py-3 text-red-300 text-sm bg-red-500/10 border border-red-500/30 rounded-lg'>
+    Failed to load dashboard data: {{ errorMessage() }}
   </div>
 
   <!-- Stat Cards -->
   <div class='grid gap-4 grid-cols-6 max-lg:grid-cols-3 max-sm:grid-cols-2 mb-6'>
     <div class='p-4 bg-[#141419] border border-zinc-800 rounded-lg hover:border-indigo-500 duration-150 transition-colors'>
-      <div class='font-medium text-xs text-zinc-500 tracking-wide uppercase'>Active Queues</div>
-      <div class='mt-1 font-bold tabular-nums text-[1.75rem] text-indigo-500'>{{ activeQueues() }}</div>
+      <div class='font-medium text-xs text-zinc-400 tracking-wide uppercase'>Active Queues</div>
+      <div class='mt-1 font-bold tabular-nums text-[1.75rem] text-indigo-400'>{{ activeQueues() }}</div>
     </div>
     <div class='p-4 bg-[#141419] border border-zinc-800 rounded-lg hover:border-indigo-500 duration-150 transition-colors'>
-      <div class='font-medium text-xs text-zinc-500 tracking-wide uppercase'>Waiting Jobs</div>
-      <div class='mt-1 font-bold tabular-nums text-[1.75rem] text-amber-500'>{{ waitingJobs() }}</div>
+      <div class='font-medium text-xs text-zinc-400 tracking-wide uppercase'>Waiting Jobs</div>
+      <div class='mt-1 font-bold tabular-nums text-[1.75rem] text-amber-400'>{{ waitingJobs() }}</div>
     </div>
     <div class='p-4 bg-[#141419] border border-zinc-800 rounded-lg hover:border-indigo-500 duration-150 transition-colors'>
-      <div class='font-medium text-xs text-zinc-500 tracking-wide uppercase'>Active Jobs</div>
-      <div class='mt-1 font-bold tabular-nums text-[1.75rem] text-indigo-500'>{{ activeJobs() }}</div>
+      <div class='font-medium text-xs text-zinc-400 tracking-wide uppercase'>Active Jobs</div>
+      <div class='mt-1 font-bold tabular-nums text-[1.75rem] text-indigo-400'>{{ activeJobs() }}</div>
     </div>
     <div class='p-4 bg-[#141419] border border-zinc-800 rounded-lg hover:border-indigo-500 duration-150 transition-colors'>
-      <div class='font-medium text-xs text-zinc-500 tracking-wide uppercase'>Completed Jobs</div>
-      <div class='mt-1 font-bold tabular-nums text-[1.75rem] text-emerald-500'>{{ completedJobs() }}</div>
+      <div class='font-medium text-xs text-zinc-400 tracking-wide uppercase'>Completed Jobs</div>
+      <div class='mt-1 font-bold tabular-nums text-[1.75rem] text-emerald-400'>{{ completedJobs() }}</div>
     </div>
     <div class='p-4 bg-[#141419] border border-zinc-800 rounded-lg hover:border-indigo-500 duration-150 transition-colors'>
-      <div class='font-medium text-xs text-zinc-500 tracking-wide uppercase'>Failed Jobs</div>
-      <div class='mt-1 font-bold tabular-nums text-[1.75rem] text-red-500'>{{ failedJobs() }}</div>
+      <div class='font-medium text-xs text-zinc-400 tracking-wide uppercase'>Failed Jobs</div>
+      <div class='mt-1 font-bold tabular-nums text-[1.75rem] text-red-400'>{{ failedJobs() }}</div>
     </div>
     <div class='p-4 bg-[#141419] border border-zinc-800 rounded-lg hover:border-indigo-500 duration-150 transition-colors'>
-      <div class='font-medium text-xs text-zinc-500 tracking-wide uppercase'>Processing Rate</div>
-      <div class='mt-1 font-bold tabular-nums text-[1.75rem] text-zinc-50'>{{ processingRate() }}<span class='font-normal text-xs text-zinc-500'> /min</span></div>
+      <div class='font-medium text-xs text-zinc-400 tracking-wide uppercase'>Processing Rate</div>
+      <div class='mt-1 font-bold tabular-nums text-[1.75rem] text-zinc-50'>{{ processingRate() }}<span class='font-normal text-xs text-zinc-400'> /min</span></div>
     </div>
   </div>
 
@@ -262,7 +253,7 @@
         <span class='font-semibold text-sm text-zinc-50'>Job Throughput</span>
       </div>
       <div class='chart-container'>
-        <canvas ref='throughput-chart'></canvas>
+        <canvas ref='throughput-chart' role='img' aria-label='Job throughput over time'></canvas>
       </div>
     </div>
     <div class='p-6 bg-[#141419] border border-zinc-800 rounded-lg'>
@@ -270,7 +261,7 @@
         <span class='font-semibold text-sm text-zinc-50'>Queue Status</span>
       </div>
       <div class='chart-container'>
-        <canvas ref='queue-status-chart'></canvas>
+        <canvas ref='queue-status-chart' role='img' aria-label='Job status distribution'></canvas>
       </div>
     </div>
   </div>
@@ -281,70 +272,64 @@
     <div class='p-6 bg-[#141419] border border-zinc-800 rounded-lg'>
       <div class='flex items-center justify-between mb-4'>
         <span class='font-semibold text-sm text-zinc-50'>Recent Jobs</span>
-        <StxLink to='/jobs' class='inline-flex items-center px-3 py-1.5 font-medium no-underline text-sm text-zinc-400 hover:text-zinc-50 bg-[#1e1e26] border border-zinc-800 rounded-md hover:border-indigo-500 duration-150 transition-all cursor-pointer'>View All</StxLink>
+        <StxLink to='/jobs' class='inline-flex items-center px-3 py-1.5 font-medium no-underline text-sm text-zinc-300 hover:text-zinc-50 bg-[#1e1e26] border border-zinc-800 rounded-md hover:border-indigo-500 duration-150 transition-all cursor-pointer'>View All</StxLink>
       </div>
 
-      <!-- Loading state -->
-      <div :show='loading()' class='py-8 text-center text-sm text-zinc-500'>Loading recent jobs...</div>
+      <div :show='loading()' class='py-8 text-center text-sm text-zinc-400'>Loading recent jobs...</div>
 
-      <!-- Empty state -->
       <div :show='!loading() && recentJobs().length === 0'>
         <EmptyState icon='inbox' title='No recent jobs' message='Jobs will appear here once dispatched.' />
       </div>
 
-      <!-- Jobs table -->
-      <table :show='!loading() && recentJobs().length > 0' class='w-full border-collapse'>
-        <thead>
-          <tr>
-            <th class='px-3 py-2 font-medium text-[0.6875rem] text-left text-zinc-500 tracking-wide uppercase border-b border-zinc-800'>Name</th>
-            <th class='px-3 py-2 font-medium text-[0.6875rem] text-left text-zinc-500 tracking-wide uppercase border-b border-zinc-800'>Queue</th>
-            <th class='px-3 py-2 font-medium text-[0.6875rem] text-left text-zinc-500 tracking-wide uppercase border-b border-zinc-800'>Status</th>
-            <th class='px-3 py-2 font-medium text-[0.6875rem] text-right text-zinc-500 tracking-wide uppercase border-b border-zinc-800'>Duration</th>
-          </tr>
-        </thead>
-        <tbody>
-          <template @for='job in recentJobs()'>
-            <tr class='hover:bg-[#1e1e26]'>
-              <td class='px-3 py-2.5 font-medium text-sm text-zinc-50 border-b border-zinc-800 last:border-b-0'>
-                <StxLink :to='"/jobs/" + encodeURIComponent(job.id)' class='no-underline text-zinc-50 hover:text-indigo-400'>{{ job.name }}</StxLink>
-              </td>
-              <td class='px-3 py-2.5 text-xs text-zinc-400 border-b border-zinc-800 last:border-b-0'>{{ job.queue }}</td>
-              <td class='px-3 py-2.5 border-b border-zinc-800 last:border-b-0'>
-                <span class='inline-flex items-center px-2 py-0.5 font-medium text-[0.6875rem] rounded-full' :class='badgeClass(job.status)'>{{ job.status }}</span>
-              </td>
-              <td class='px-3 py-2.5 font-mono tabular-nums text-right text-xs text-zinc-400 border-b border-zinc-800 last:border-b-0'>{{ formatDuration(job.duration) }}</td>
+      <div :show='!loading() && recentJobs().length > 0' class='overflow-x-auto'>
+        <table class='w-full border-collapse recent-jobs-table'>
+          <thead>
+            <tr>
+              <th class='px-3 py-2 font-medium text-[0.6875rem] text-left text-zinc-400 tracking-wide uppercase border-b border-zinc-800'>Name</th>
+              <th class='px-3 py-2 font-medium text-[0.6875rem] text-left text-zinc-400 tracking-wide uppercase border-b border-zinc-800'>Queue</th>
+              <th class='px-3 py-2 font-medium text-[0.6875rem] text-left text-zinc-400 tracking-wide uppercase border-b border-zinc-800'>Status</th>
+              <th class='px-3 py-2 font-medium text-[0.6875rem] text-right text-zinc-400 tracking-wide uppercase border-b border-zinc-800'>Duration</th>
             </tr>
-          </template>
-        </tbody>
-      </table>
+          </thead>
+          <tbody>
+            <template @for='job in recentJobs()'>
+              <tr class='hover:bg-[#1e1e26]'>
+                <td class='px-3 py-2.5 font-medium text-sm text-zinc-50 border-b border-zinc-800'>
+                  <StxLink :to='"/jobs/" + encodeURIComponent(job.id)' class='no-underline text-zinc-50 hover:text-indigo-400'>{{ job.name }}</StxLink>
+                </td>
+                <td class='px-3 py-2.5 text-xs text-zinc-400 border-b border-zinc-800'>{{ job.queue }}</td>
+                <td class='px-3 py-2.5 border-b border-zinc-800'>
+                  <span class='inline-flex items-center px-2 py-0.5 font-medium text-[0.6875rem] rounded-full' :class='badgeClass(job.status)'>{{ job.status }}</span>
+                </td>
+                <td class='px-3 py-2.5 font-mono tabular-nums text-right text-xs text-zinc-400 border-b border-zinc-800'>{{ formatDuration(job.duration) }}</td>
+              </tr>
+            </template>
+          </tbody>
+        </table>
+      </div>
     </div>
 
     <!-- Queue List -->
     <div class='p-6 bg-[#141419] border border-zinc-800 rounded-lg'>
       <div class='flex items-center justify-between mb-4'>
         <span class='font-semibold text-sm text-zinc-50'>Queue List</span>
-        <StxLink to='/queues' class='inline-flex items-center px-3 py-1.5 font-medium no-underline text-sm text-zinc-400 hover:text-zinc-50 bg-[#1e1e26] border border-zinc-800 rounded-md hover:border-indigo-500 duration-150 transition-all cursor-pointer'>View All</StxLink>
+        <StxLink to='/queues' class='inline-flex items-center px-3 py-1.5 font-medium no-underline text-sm text-zinc-300 hover:text-zinc-50 bg-[#1e1e26] border border-zinc-800 rounded-md hover:border-indigo-500 duration-150 transition-all cursor-pointer'>View All</StxLink>
       </div>
 
-      <!-- Loading state -->
-      <div :show='loading()' class='py-8 text-center text-sm text-zinc-500'>Loading queues...</div>
+      <div :show='loading()' class='py-8 text-center text-sm text-zinc-400'>Loading queues...</div>
 
-      <!-- Empty state -->
       <div :show='!loading() && queues().length === 0'>
         <EmptyState icon='layers' title='No queues found' message='Start a queue worker to see queues here.' />
       </div>
 
-      <!-- Queue cards -->
       <div :show='!loading() && queues().length > 0' class='flex flex-col gap-3'>
         <template @for='q in queues()'>
-          <StxLink :to='"/queues/" + encodeURIComponent(q.id)' class='flex items-center justify-between px-4 py-3 no-underline bg-[#1e1e26] hover:bg-indigo-500/[0.08] rounded-md duration-150 transition-colors'>
-            <div>
-              <div class='font-medium text-sm text-zinc-50'>{{ q.name }}</div>
-            </div>
-            <div class='flex gap-4 tabular-nums text-xs text-zinc-500'>
-              <span>Active <strong class='text-zinc-400'>{{ q.activeJobs }}</strong></span>
-              <span>Pending <strong class='text-zinc-400'>{{ q.pendingJobs }}</strong></span>
-              <span>Failed <strong class='text-zinc-400'>{{ q.failedJobs }}</strong></span>
+          <StxLink :to='"/queues/" + encodeURIComponent(q.id)' class='flex flex-wrap gap-2 items-center justify-between px-4 py-3 no-underline bg-[#1e1e26] hover:bg-indigo-500/[0.08] rounded-md duration-150 transition-colors'>
+            <div class='font-medium text-sm text-zinc-50'>{{ q.name }}</div>
+            <div class='flex gap-4 tabular-nums text-xs text-zinc-400'>
+              <span>Active <strong class='text-zinc-200'>{{ q.activeJobs }}</strong></span>
+              <span>Pending <strong class='text-zinc-200'>{{ q.pendingJobs }}</strong></span>
+              <span>Failed <strong class='text-zinc-200'>{{ q.failedJobs }}</strong></span>
             </div>
           </StxLink>
         </template>

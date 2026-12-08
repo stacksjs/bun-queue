@@ -5,7 +5,8 @@
 @section('content')
 <script client>
   useHead({ title: 'Group Details — bun-queue' })
-  const { formatTime } = stx.helpers
+  const { formatTime, safeDecodeParam } = stx.helpers
+
   interface GroupData {
     name?: string
     totalJobs?: number
@@ -28,9 +29,11 @@
   }
 
   const route = useRoute()
-  const groupId: string = route.params.id ? decodeURIComponent(route.params.id) : decodeURIComponent(route.path.split('/').pop() || '')
+  const activeGroupId = derived<string>(() =>
+    safeDecodeParam(route.params.id || route.path.split('/').pop() || '')
+  )
 
-  const groupName = state<string>(groupId)
+  const groupName = state<string>('')
   const statTotal = state<number>(0)
   const statActive = state<number>(0)
   const statWaiting = state<number>(0)
@@ -40,16 +43,17 @@
   const metaUpdated = state<string>('—')
   const jobs = state<GroupJob[]>([])
   const loading = state<boolean>(true)
+  const errorMessage = state<string>('')
 
-  function loadGroup(): Promise<void> {
-    return fetch('/api/groups/' + encodeURIComponent(groupId))
+  function loadGroup(id: string): void {
+    fetch('/api/groups/' + encodeURIComponent(id))
       .then((res: Response) => {
-        if (!res.ok) throw new Error('HTTP ' + res.status)
+        if (!res.ok) throw new Error(res.status === 404 ? 'Group not found' : 'HTTP ' + res.status)
         return res.json()
       })
       .then((group: GroupData) => {
-        groupName.set(group.name || groupId)
-        useTitle((group.name || groupId) + ' — bun-queue')
+        groupName.set(group.name || id)
+        useTitle((group.name || id) + ' — bun-queue')
 
         statTotal.set(group.totalJobs || group.jobCount || group.total || 0)
         statActive.set(group.activeJobs || 0)
@@ -59,12 +63,16 @@
 
         metaCreated.set(formatTime(group.createdAt))
         metaUpdated.set(formatTime(group.updatedAt))
+        errorMessage.set('')
       })
-      .catch((e: unknown) => { console.error('Failed to load group:', e) })
+      .catch((e: unknown) => {
+        errorMessage.set(e instanceof Error ? e.message : 'Failed to load group')
+      })
   }
 
-  function loadJobs(): Promise<void> {
-    return fetch('/api/groups/' + encodeURIComponent(groupId) + '/jobs')
+  function loadJobs(id: string): void {
+    loading.set(true)
+    fetch('/api/groups/' + encodeURIComponent(id) + '/jobs')
       .then((res: Response) => {
         if (!res.ok) throw new Error('HTTP ' + res.status)
         return res.json()
@@ -74,63 +82,67 @@
       .finally(() => { loading.set(false) })
   }
 
-  function loadAll(): Promise<void[]> {
-    return Promise.all([loadGroup(), loadJobs()])
-  }
-
-  onMount((): void => {
-    loadAll()
+  effect(() => {
+    const id = activeGroupId()
+    if (!id) return
+    groupName.set(id)
+    loadGroup(id)
+    loadJobs(id)
   })
 </script>
 
 <div class='mx-auto p-6 max-w-[1200px]'>
-  <StxLink to='/groups' class='inline-flex gap-1.5 items-center mb-4 no-underline text-[0.8125rem] text-zinc-500 hover:text-indigo-500 duration-150 transition-colors'>
-    <svg width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><polyline points='15 18 9 12 15 6'/></svg>
+  <StxLink to='/groups' class='inline-flex gap-1.5 items-center mb-4 no-underline text-[0.8125rem] text-zinc-400 hover:text-indigo-400 duration-150 transition-colors'>
+    <svg aria-hidden='true' width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><polyline points='15 18 9 12 15 6'/></svg>
     Back to Groups
   </StxLink>
+
+  <div :if='errorMessage()' role='alert' class='mb-6 px-4 py-3 text-red-300 text-sm bg-red-500/10 border border-red-500/30 rounded-lg'>
+    {{ errorMessage() }}
+  </div>
 
   <div class='flex items-center justify-between mb-6'>
     <div>
       <h1 class='flex gap-3 items-center font-semibold text-xl text-zinc-50'>
         <span>{{ groupName() }}</span>
       </h1>
-      <p class='mt-1 text-[0.8125rem] text-zinc-500'>Group details and associated jobs</p>
+      <p class='mt-1 text-[0.8125rem] text-zinc-400'>Group details and associated jobs</p>
     </div>
   </div>
 
   <!-- Stats -->
   <div class='grid gap-4 grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 mb-6'>
     <div class='p-4 bg-[#141419] border border-zinc-800 rounded-lg hover:border-indigo-500 duration-150 transition-colors'>
-      <div class='font-medium text-xs text-zinc-500 tracking-wider uppercase'>Total Jobs</div>
+      <div class='font-medium text-xs text-zinc-400 tracking-wider uppercase'>Total Jobs</div>
       <div class='mt-1 font-bold tabular-nums text-[1.75rem] text-zinc-50'>{{ statTotal() }}</div>
     </div>
     <div class='p-4 bg-[#141419] border border-zinc-800 rounded-lg hover:border-indigo-500 duration-150 transition-colors'>
-      <div class='font-medium text-xs text-zinc-500 tracking-wider uppercase'>Active</div>
-      <div class='mt-1 font-bold tabular-nums text-[1.75rem] text-indigo-500'>{{ statActive() }}</div>
+      <div class='font-medium text-xs text-zinc-400 tracking-wider uppercase'>Active</div>
+      <div class='mt-1 font-bold tabular-nums text-[1.75rem] text-indigo-400'>{{ statActive() }}</div>
     </div>
     <div class='p-4 bg-[#141419] border border-zinc-800 rounded-lg hover:border-indigo-500 duration-150 transition-colors'>
-      <div class='font-medium text-xs text-zinc-500 tracking-wider uppercase'>Waiting</div>
-      <div class='mt-1 font-bold tabular-nums text-[1.75rem] text-amber-500'>{{ statWaiting() }}</div>
+      <div class='font-medium text-xs text-zinc-400 tracking-wider uppercase'>Waiting</div>
+      <div class='mt-1 font-bold tabular-nums text-[1.75rem] text-amber-400'>{{ statWaiting() }}</div>
     </div>
     <div class='p-4 bg-[#141419] border border-zinc-800 rounded-lg hover:border-indigo-500 duration-150 transition-colors'>
-      <div class='font-medium text-xs text-zinc-500 tracking-wider uppercase'>Completed</div>
-      <div class='mt-1 font-bold tabular-nums text-[1.75rem] text-emerald-500'>{{ statCompleted() }}</div>
+      <div class='font-medium text-xs text-zinc-400 tracking-wider uppercase'>Completed</div>
+      <div class='mt-1 font-bold tabular-nums text-[1.75rem] text-emerald-400'>{{ statCompleted() }}</div>
     </div>
     <div class='p-4 bg-[#141419] border border-zinc-800 rounded-lg hover:border-indigo-500 duration-150 transition-colors'>
-      <div class='font-medium text-xs text-zinc-500 tracking-wider uppercase'>Failed</div>
-      <div class='mt-1 font-bold tabular-nums text-[1.75rem] text-red-500'>{{ statFailed() }}</div>
+      <div class='font-medium text-xs text-zinc-400 tracking-wider uppercase'>Failed</div>
+      <div class='mt-1 font-bold tabular-nums text-[1.75rem] text-red-400'>{{ statFailed() }}</div>
     </div>
   </div>
 
   <!-- Metadata -->
   <div class='flex flex-wrap gap-8 mb-6'>
     <div class='flex flex-col gap-1'>
-      <div class='font-medium text-[0.6875rem] text-zinc-500 tracking-wider uppercase'>Created</div>
-      <div class='text-sm text-zinc-400'>{{ metaCreated() }}</div>
+      <div class='font-medium text-[0.6875rem] text-zinc-400 tracking-wider uppercase'>Created</div>
+      <div class='text-sm text-zinc-300'>{{ metaCreated() }}</div>
     </div>
     <div class='flex flex-col gap-1'>
-      <div class='font-medium text-[0.6875rem] text-zinc-500 tracking-wider uppercase'>Last Updated</div>
-      <div class='text-sm text-zinc-400'>{{ metaUpdated() }}</div>
+      <div class='font-medium text-[0.6875rem] text-zinc-400 tracking-wider uppercase'>Last Updated</div>
+      <div class='text-sm text-zinc-300'>{{ metaUpdated() }}</div>
     </div>
   </div>
 
@@ -140,37 +152,35 @@
       <span class='font-semibold text-sm text-zinc-50'>Jobs in this Group</span>
     </div>
 
-    <!-- Loading state -->
-    <div :show='loading()' class='py-8 text-[0.8125rem] text-center text-zinc-500'>Loading jobs...</div>
+    <div :show='loading()' class='py-8 text-[0.8125rem] text-center text-zinc-400'>Loading jobs...</div>
+    <div :show='!loading() && jobs().length === 0' class='py-8 text-[0.8125rem] text-center text-zinc-400'>No jobs found in this group.</div>
 
-    <!-- Empty state -->
-    <div :show='!loading() && jobs().length === 0' class='py-8 text-[0.8125rem] text-center text-zinc-500'>No jobs found in this group.</div>
-
-    <!-- Table -->
-    <table :show='!loading() && jobs().length > 0' class='w-full border-collapse'>
-      <thead>
-        <tr>
-          <th class='px-3 py-2 font-medium text-[0.6875rem] text-left text-zinc-500 tracking-wider uppercase border-b border-zinc-800'>Name</th>
-          <th class='px-3 py-2 font-medium text-[0.6875rem] text-left text-zinc-500 tracking-wider uppercase border-b border-zinc-800'>Status</th>
-          <th class='px-3 py-2 font-medium text-[0.6875rem] text-left text-zinc-500 tracking-wider uppercase border-b border-zinc-800'>Updated</th>
-          <th class='px-3 py-2 font-medium text-[0.6875rem] text-left text-zinc-500 tracking-wider uppercase border-b border-zinc-800'></th>
-        </tr>
-      </thead>
-      <tbody>
-        <template @for='job in jobs()'>
-          <tr class='hover:bg-[#1e1e26]'>
-            <td class='px-3 py-2.5 font-medium text-[0.8125rem] text-zinc-50 border-b border-zinc-800'>{{ job.name || job.id || '—' }}</td>
-            <td class='px-3 py-2.5 text-[0.8125rem] text-zinc-400 border-b border-zinc-800'>
-              <span class='inline-flex items-center px-2 py-0.5 font-medium text-[0.6875rem] rounded-full' :class='badgeClass(job.status)'>{{ job.status }}</span>
-            </td>
-            <td class='px-3 py-2.5 text-xs text-zinc-400 border-b border-zinc-800'>{{ formatTime(job.updatedAt || job.createdAt) }}</td>
-            <td class='px-3 py-2.5 text-[0.8125rem] border-b border-zinc-800'>
-              <StxLink :to='"/jobs/" + encodeURIComponent(job.id)' class='no-underline text-indigo-500 hover:underline'>View</StxLink>
-            </td>
+    <div :show='!loading() && jobs().length > 0' class='overflow-x-auto'>
+      <table class='w-full border-collapse'>
+        <thead>
+          <tr>
+            <th class='px-3 py-2 font-medium text-[0.6875rem] text-left text-zinc-400 tracking-wider uppercase border-b border-zinc-800'>Name</th>
+            <th class='px-3 py-2 font-medium text-[0.6875rem] text-left text-zinc-400 tracking-wider uppercase border-b border-zinc-800'>Status</th>
+            <th class='px-3 py-2 font-medium text-[0.6875rem] text-left text-zinc-400 tracking-wider uppercase border-b border-zinc-800'>Updated</th>
+            <th class='px-3 py-2 font-medium text-[0.6875rem] text-left text-zinc-400 tracking-wider uppercase border-b border-zinc-800'></th>
           </tr>
-        </template>
-      </tbody>
-    </table>
+        </thead>
+        <tbody>
+          <template @for='job in jobs()'>
+            <tr class='hover:bg-[#1e1e26]'>
+              <td class='px-3 py-2.5 font-medium text-[0.8125rem] text-zinc-50 border-b border-zinc-800'>{{ job.name || job.id || '—' }}</td>
+              <td class='px-3 py-2.5 text-[0.8125rem] text-zinc-400 border-b border-zinc-800'>
+                <span class='inline-flex items-center px-2 py-0.5 font-medium text-[0.6875rem] rounded-full' :class='badgeClass(job.status)'>{{ job.status }}</span>
+              </td>
+              <td class='px-3 py-2.5 text-xs text-zinc-400 border-b border-zinc-800'>{{ formatTime(job.updatedAt || job.createdAt) }}</td>
+              <td class='px-3 py-2.5 text-[0.8125rem] border-b border-zinc-800'>
+                <StxLink :to='"/jobs/" + encodeURIComponent(job.id)' class='no-underline text-indigo-400 hover:underline'>View</StxLink>
+              </td>
+            </tr>
+          </template>
+        </tbody>
+      </table>
+    </div>
   </div>
 </div>
 @endsection

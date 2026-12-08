@@ -4,7 +4,7 @@
 
 @push('styles')
 <style>
-  .search-input::placeholder { color: #71717a; }
+  .search-input::placeholder { color: #a1a1aa; }
 </style>
 @endpush
 
@@ -21,13 +21,25 @@
     pendingJobs: number
     activeJobs: number
     completedJobs: number
+    failedJobs: number
   }
 
   const queuesStore = useQueues()
   const allQueues = queuesStore.data
   const loading = queuesStore.loading
   const searchQuery = state<string>('')
+  const actionError = state<string>('')
+  const actionMessage = state<string>('')
   const errorMessage = derived<string>(() => queuesStore.error() || '')
+
+  // Add Job modal state
+  const showAddModal = state<boolean>(false)
+  const targetQueue = state<string>('')
+  const payloadJson = state<string>('{\n  "example": true\n}')
+  const jobDelay = state<string>('0')
+  const jobPriority = state<string>('')
+  const jobAttempts = state<string>('3')
+  const submittingJob = state<boolean>(false)
 
   const filteredQueues = derived<QueueItem[]>(() => {
     const query: string = searchQuery().toLowerCase().trim()
@@ -40,54 +52,126 @@
   function loadQueues(): void {
     queuesStore.refetch()
   }
+
+  function togglePause(q: QueueItem): void {
+    actionError.set('')
+    actionMessage.set('')
+    const action = q.status === 'paused' ? 'resume' : 'pause'
+    fetch('/api/queues/' + encodeURIComponent(q.id) + '/' + action, {
+      method: 'POST',
+      headers: { 'X-Requested-With': 'fetch' },
+    })
+      .then((res: Response) => {
+        if (!res.ok) throw new Error('HTTP ' + res.status)
+        actionMessage.set('Queue "' + q.name + '" ' + (action === 'pause' ? 'paused' : 'resumed'))
+        loadQueues()
+      })
+      .catch((err: unknown) => {
+        actionError.set(err instanceof Error ? err.message : 'Action failed')
+      })
+  }
+
+  function openAddModal(queueId: string): void {
+    targetQueue.set(queueId)
+    actionError.set('')
+    showAddModal.set(true)
+  }
+
+  function closeAddModal(): void {
+    showAddModal.set(false)
+  }
+
+  function submitAddJob(): void {
+    actionError.set('')
+    let parsedData: unknown
+    try {
+      parsedData = JSON.parse(payloadJson() || '{}')
+    }
+    catch {
+      actionError.set('Payload must be valid JSON')
+      return
+    }
+
+    const opts: Record<string, number> = {}
+    const delayNum = Number.parseInt(jobDelay(), 10)
+    if (Number.isFinite(delayNum) && delayNum > 0) opts.delay = delayNum
+    const prioNum = Number.parseInt(jobPriority(), 10)
+    if (jobPriority().trim() !== '' && Number.isFinite(prioNum)) opts.priority = prioNum
+    const attemptsNum = Number.parseInt(jobAttempts(), 10)
+    if (Number.isFinite(attemptsNum) && attemptsNum >= 1) opts.attempts = attemptsNum
+
+    submittingJob.set(true)
+    fetch('/api/queues/' + encodeURIComponent(targetQueue()) + '/jobs', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'fetch' },
+      body: JSON.stringify({ data: parsedData, opts }),
+    })
+      .then((res: Response) => {
+        if (!res.ok) throw new Error('Failed to add job (HTTP ' + res.status + ')')
+        return res.json()
+      })
+      .then((created: { id: string }) => {
+        showAddModal.set(false)
+        actionMessage.set('Enqueued job ' + created.id + ' to ' + targetQueue())
+        loadQueues()
+      })
+      .catch((err: unknown) => {
+        actionError.set(err instanceof Error ? err.message : 'Failed to add job')
+      })
+      .finally(() => {
+        submittingJob.set(false)
+      })
+  }
 </script>
 
 <div class='mx-auto p-6 max-w-[1200px]'>
-  <div class='flex items-center justify-between mb-6'>
+  <div class='flex flex-wrap gap-3 items-center justify-between mb-6'>
     <div>
       <h1 class='font-semibold text-lg text-zinc-50'>Queues</h1>
-      <p class='mt-1 text-sm text-zinc-500'>Monitor queue health and throughput</p>
+      <p class='mt-1 text-sm text-zinc-400'>Monitor queue health, throughput, and operational controls</p>
     </div>
   </div>
 
+  <!-- Feedback banners -->
+  <div :if='actionError()' role='alert' class='mb-4 px-4 py-2.5 text-red-300 text-sm bg-red-500/10 border border-red-500/30 rounded-lg'>{{ actionError() }}</div>
+  <div :if='actionMessage()' aria-live='polite' class='mb-4 px-4 py-2.5 text-emerald-300 text-sm bg-emerald-500/10 border border-emerald-500/30 rounded-lg'>{{ actionMessage() }}</div>
+
   <!-- Toolbar -->
-  <div class='flex gap-3 items-center mb-6'>
+  <div class='flex flex-wrap gap-3 items-center mb-6'>
     <div class='relative flex-1 max-w-[320px]'>
-      <svg class='absolute left-3 top-1/2 text-zinc-500 pointer-events-none -translate-y-1/2' width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><circle cx='11' cy='11' r='8'/><line x1='21' y1='21' x2='16.65' y2='16.65'/></svg>
+      <svg class='absolute left-3 top-1/2 text-zinc-400 pointer-events-none -translate-y-1/2' aria-hidden='true' width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><circle cx='11' cy='11' r='8'/><line x1='21' y1='21' x2='16.65' y2='16.65'/></svg>
       <input
         type='text'
+        aria-label='Search queues'
         class='pl-9 pr-3 py-2 w-full text-sm text-zinc-50 bg-[#141419] border border-zinc-800 outline-none rounded-md focus:border-indigo-500 duration-150 transition-colors search-input'
         placeholder='Search queues...'
         @input='searchQuery.set($event.target.value)'
       >
     </div>
     <button
-      class='inline-flex gap-1.5 items-center px-3.5 py-2 font-medium text-sm text-zinc-400 hover:text-zinc-50 bg-[#1e1e26] border border-zinc-800 rounded-md hover:border-indigo-500 duration-150 transition-all cursor-pointer'
+      type='button'
+      class='inline-flex gap-1.5 items-center px-3.5 py-2 font-medium text-sm text-zinc-300 hover:text-zinc-50 bg-[#1e1e26] border border-zinc-800 rounded-md hover:border-indigo-500 duration-150 transition-all cursor-pointer'
       @click='loadQueues()'
     >
-      <svg width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><polyline points='23 4 23 10 17 10'/><path d='M20.49 15a9 9 0 1 1-2.12-9.36L23 10'/></svg>
+      <svg aria-hidden='true' width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><polyline points='23 4 23 10 17 10'/><path d='M20.49 15a9 9 0 1 1-2.12-9.36L23 10'/></svg>
       Refresh
     </button>
   </div>
 
   <!-- Queue Cards Container -->
   <div>
-    <!-- Loading state -->
-    <div :show='loading()' class='py-12 text-center text-sm text-zinc-500 bg-[#141419] border border-zinc-800 rounded-lg'>
+    <div :show='loading()' class='py-12 text-center text-sm text-zinc-400 bg-[#141419] border border-zinc-800 rounded-lg'>
       Loading queues...
     </div>
 
-    <!-- Error state -->
-    <div :show='!loading() && errorMessage()' class='py-12 text-center text-sm text-zinc-500 bg-[#141419] border border-zinc-800 rounded-lg'>
+    <div :show='!loading() && errorMessage()' role='alert' class='py-12 text-center text-sm text-red-300 bg-[#141419] border border-red-500/30 rounded-lg'>
       {{ errorMessage() }}
     </div>
 
-    <!-- Empty state -->
     <div :show='!loading() && !errorMessage() && filteredQueues().length === 0'>
       <EmptyState icon='search' title='No queues found' message='Try adjusting your search criteria.' />
     </div>
 
-    <!-- Queue cards grid -->
     <div :show='!loading() && !errorMessage() && filteredQueues().length > 0' class='grid gap-4 grid-cols-[repeat(auto-fill,minmax(320px,1fr))]'>
       <template @for='q in filteredQueues()'>
         <div class='p-5 bg-[#141419] border border-zinc-800 rounded-lg hover:border-indigo-500 duration-150 transition-colors'>
@@ -100,29 +184,87 @@
               {{ statusLabel(q.status) }}
             </span>
           </div>
-          <div class='grid gap-3 grid-cols-2 mb-4'>
+          <div class='grid gap-3 grid-cols-3 mb-4'>
             <div class='flex flex-col'>
-              <span class='font-medium text-[0.6875rem] text-zinc-500 tracking-wide uppercase'>Total</span>
+              <span class='font-medium text-[0.6875rem] text-zinc-400 tracking-wide uppercase'>Total</span>
               <span class='font-bold tabular-nums text-lg text-zinc-50'>{{ q.jobCount }}</span>
             </div>
             <div class='flex flex-col'>
-              <span class='font-medium text-[0.6875rem] text-zinc-500 tracking-wide uppercase'>Pending</span>
-              <span class='font-bold tabular-nums text-lg text-zinc-50'>{{ q.pendingJobs }}</span>
+              <span class='font-medium text-[0.6875rem] text-zinc-400 tracking-wide uppercase'>Pending</span>
+              <span class='font-bold tabular-nums text-lg text-amber-400'>{{ q.pendingJobs }}</span>
             </div>
             <div class='flex flex-col'>
-              <span class='font-medium text-[0.6875rem] text-zinc-500 tracking-wide uppercase'>Active</span>
-              <span class='font-bold tabular-nums text-lg text-zinc-50'>{{ q.activeJobs }}</span>
+              <span class='font-medium text-[0.6875rem] text-zinc-400 tracking-wide uppercase'>Active</span>
+              <span class='font-bold tabular-nums text-lg text-indigo-400'>{{ q.activeJobs }}</span>
             </div>
             <div class='flex flex-col'>
-              <span class='font-medium text-[0.6875rem] text-zinc-500 tracking-wide uppercase'>Completed</span>
-              <span class='font-bold tabular-nums text-lg text-zinc-50'>{{ q.completedJobs }}</span>
+              <span class='font-medium text-[0.6875rem] text-zinc-400 tracking-wide uppercase'>Completed</span>
+              <span class='font-bold tabular-nums text-lg text-emerald-400'>{{ q.completedJobs }}</span>
+            </div>
+            <div class='flex flex-col'>
+              <span class='font-medium text-[0.6875rem] text-zinc-400 tracking-wide uppercase'>Failed</span>
+              <span class='font-bold tabular-nums text-lg text-red-400'>{{ q.failedJobs || 0 }}</span>
             </div>
           </div>
-          <div class='pt-3 border-t border-zinc-800'>
-            <StxLink :to='"/queues/" + encodeURIComponent(q.id)' class='font-medium no-underline text-indigo-400 text-sm hover:text-indigo-500 hover:underline duration-150 transition-colors'>View Details &rarr;</StxLink>
+          <div class='flex flex-wrap gap-2 items-center justify-between pt-3 border-t border-zinc-800'>
+            <div class='flex gap-2 items-center'>
+              <button
+                type='button'
+                @click='togglePause(q)'
+                class='px-2.5 py-1 font-medium text-xs text-zinc-300 hover:text-zinc-50 bg-[#1e1e26] border border-zinc-700 rounded hover:border-indigo-500 cursor-pointer'
+              >
+                {{ q.status === 'paused' ? 'Resume' : 'Pause' }}
+              </button>
+              <button
+                type='button'
+                @click='openAddModal(q.id)'
+                class='px-2.5 py-1 font-medium text-xs text-indigo-300 hover:text-white bg-indigo-500/15 hover:bg-indigo-500/30 border border-indigo-500/30 rounded cursor-pointer'
+              >
+                + Add Job
+              </button>
+            </div>
+            <StxLink :to='"/queues/" + encodeURIComponent(q.id)' class='font-medium no-underline text-indigo-400 text-sm hover:text-indigo-300 hover:underline duration-150 transition-colors'>Details &rarr;</StxLink>
           </div>
         </div>
       </template>
+    </div>
+  </div>
+
+  <!-- Add Job Modal -->
+  <div :if='showAddModal()' class='fixed inset-0 z-[150] flex items-center justify-center p-4 bg-black/70' role='dialog' aria-modal='true' aria-label='Add job to queue'>
+    <div class='p-6 w-full max-w-md bg-[#141419] border border-zinc-800 rounded-lg shadow-2xl'>
+      <div class='flex items-center justify-between mb-4'>
+        <h2 class='font-semibold text-base text-zinc-50'>Add Job to {{ targetQueue() }}</h2>
+        <button type='button' @click='closeAddModal()' class='text-zinc-400 hover:text-zinc-50 bg-transparent border-none cursor-pointer' aria-label='Close modal'>✕</button>
+      </div>
+      <div class='mb-3'>
+        <label class='block mb-1 font-medium text-xs text-zinc-400'>Payload (JSON)</label>
+        <textarea
+          rows='5'
+          class='p-3 w-full font-mono text-xs text-zinc-100 bg-[#0a0a0f] border border-zinc-800 rounded-md focus:border-indigo-500 outline-none'
+          @input='payloadJson.set($event.target.value)'
+        >{{ payloadJson() }}</textarea>
+      </div>
+      <div class='grid gap-3 grid-cols-3 mb-5'>
+        <div>
+          <label class='block mb-1 font-medium text-xs text-zinc-400'>Delay (ms)</label>
+          <input type='number' min='0' class='px-2.5 py-1.5 w-full text-xs text-zinc-100 bg-[#0a0a0f] border border-zinc-800 rounded-md' :value='jobDelay()' @input='jobDelay.set($event.target.value)'>
+        </div>
+        <div>
+          <label class='block mb-1 font-medium text-xs text-zinc-400'>Priority</label>
+          <input type='number' class='px-2.5 py-1.5 w-full text-xs text-zinc-100 bg-[#0a0a0f] border border-zinc-800 rounded-md' placeholder='none' :value='jobPriority()' @input='jobPriority.set($event.target.value)'>
+        </div>
+        <div>
+          <label class='block mb-1 font-medium text-xs text-zinc-400'>Attempts</label>
+          <input type='number' min='1' class='px-2.5 py-1.5 w-full text-xs text-zinc-100 bg-[#0a0a0f] border border-zinc-800 rounded-md' :value='jobAttempts()' @input='jobAttempts.set($event.target.value)'>
+        </div>
+      </div>
+      <div class='flex gap-2 justify-end'>
+        <button type='button' @click='closeAddModal()' class='px-3.5 py-2 text-xs text-zinc-300 bg-[#1e1e26] border border-zinc-700 rounded-md cursor-pointer'>Cancel</button>
+        <button type='button' :disabled='submittingJob()' @click='submitAddJob()' class='px-3.5 py-2 font-medium text-xs text-white bg-indigo-500 hover:bg-indigo-400 border-none rounded-md cursor-pointer'>
+          {{ submittingJob() ? 'Adding...' : 'Enqueue Job' }}
+        </button>
+      </div>
     </div>
   </div>
 </div>

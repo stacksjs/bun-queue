@@ -1,11 +1,12 @@
 <script client>
   import { badgeClass, queueBadgeClass, progressBarColorClass, dotColor, healthColor } from '@/functions/statusColors'
-  import { formatTime, formatDuration, formatEventTime, statusLabel } from '@/functions/formatting'
-  import { chartOptions, createLineDataset } from '@/functions/charts'
+  import { formatTime, formatDuration, formatEventTime, safeDecodeParam, statusLabel } from '@/functions/formatting'
+  import { chartOptions, createLineDataset, upsertChart } from '@/functions/charts'
+  import { connectDashboardSocket } from '@/functions/realtime'
   import { useSidebar } from '@/stores/sidebar'
 
-  // Initialize and read sidebar store
-  const { collapsed, toggle } = useSidebar()
+  // Initialize and read sidebar store (desktop collapse + mobile drawer)
+  const { collapsed, mobileOpen, toggle, toggleMobile, closeMobile } = useSidebar()
 
   // Register shared helpers on stx.helpers — available in all template expressions
   Object.assign(stx.helpers, {
@@ -18,16 +19,45 @@
     formatTime,
     formatDuration,
     formatEventTime,
+    safeDecodeParam,
     chartOptions,
     createLineDataset,
+    upsertChart,
+    connectDashboardSocket,
   })
 </script>
 
 @stack('head')
 
+<!-- Mobile top bar (< 768px) -->
+<header class='hidden max-md:flex sticky top-0 z-[90] items-center justify-between px-4 py-3 bg-[#141419] border-b border-zinc-800'>
+  <StxLink to='/' class='flex gap-2.5 items-center font-bold no-underline text-sm text-zinc-50'>
+    <div class='flex items-center justify-center h-6 w-6 font-extrabold text-white text-xs bg-indigo-500 rounded-md'>Q</div>
+    <span>bun-queue</span>
+  </StxLink>
+  <button
+    type='button'
+    class='flex items-center justify-center p-2 text-zinc-400 hover:text-zinc-50 bg-[#1e1e26] border border-zinc-800 rounded-md cursor-pointer'
+    @click='toggleMobile()'
+    aria-label='Toggle navigation menu'
+    :aria-expanded='String(mobileOpen())'
+    aria-controls='sidebar'
+  >
+    <svg width='18' height='18' viewBox='0 0 16 16' fill='none' stroke='currentColor' stroke-width='1.5' stroke-linecap='round'><path d='M3 4h10M3 8h10M3 12h10'/></svg>
+  </button>
+</header>
+
+<!-- Mobile backdrop -->
+<div
+  :if='mobileOpen()'
+  class='hidden max-md:block fixed inset-0 z-[95] bg-black/60'
+  @click='closeMobile()'
+  aria-hidden='true'
+></div>
+
 @include('sidebar')
 
-<div class='min-h-screen duration-200 ease-in-out transition-all main-wrapper' style='margin-left: 240px;'>
+<div class='min-h-screen duration-200 ease-in-out transition-all main-wrapper'>
   @stack('styles')
   <main>
     @yield('content')
@@ -37,6 +67,7 @@
 @stack('scripts')
 
 <style>
+  .main-wrapper { margin-left: 240px; }
   .sidebar.collapsed { width: 56px !important; }
   .sidebar.collapsed .sidebar-brand-text { display: none; }
   .sidebar.collapsed .sidebar-toggle-btn { margin-left: auto; margin-right: auto; }
@@ -46,4 +77,22 @@
 
   #sidebar .nav-item.active { background: #6366f1 !important; color: white !important; }
   #sidebar .nav-item.active svg { opacity: 1; }
+
+  @media (max-width: 767px) {
+    .main-wrapper,
+    .sidebar.collapsed ~ .main-wrapper {
+      margin-left: 0 !important;
+    }
+    .sidebar {
+      transform: translateX(-100%);
+      width: 240px !important;
+    }
+    .sidebar.mobile-open {
+      transform: translateX(0);
+    }
+    .sidebar.mobile-open .sidebar-brand-text,
+    .sidebar.mobile-open .nav-item-text {
+      display: inline;
+    }
+  }
 </style>

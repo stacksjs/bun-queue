@@ -1,0 +1,137 @@
+@extends('layouts/default')
+
+@section('title')Cron Schedules — bun-queue@endsection
+
+@section('content')
+<script client>
+  useHead({ title: 'Schedules — bun-queue' })
+
+  interface ScheduleItem {
+    id: string
+    queue: string
+    cronExpression: string
+    timezone?: string
+    paused?: boolean
+    nextRun?: string
+    lastRun?: string
+    runCount?: number
+    limit?: number
+  }
+
+  const schedules = state<ScheduleItem[]>([])
+  const loading = state<boolean>(true)
+  const errorMessage = state<string>('')
+  const actionMessage = state<string>('')
+
+  function loadSchedules(): void {
+    loading.set(true)
+    errorMessage.set('')
+    fetch('/api/schedules')
+      .then((res: Response) => {
+        if (!res.ok) throw new Error('HTTP ' + res.status)
+        return res.json()
+      })
+      .then((data: ScheduleItem[]) => { schedules.set(data || []) })
+      .catch((err: unknown) => {
+        errorMessage.set(err instanceof Error ? err.message : 'Failed to load schedules')
+      })
+      .finally(() => { loading.set(false) })
+  }
+
+  function togglePause(s: ScheduleItem): void {
+    errorMessage.set('')
+    actionMessage.set('')
+    const action = s.paused ? 'resume' : 'pause'
+    fetch('/api/schedules/' + encodeURIComponent(s.queue) + '/' + encodeURIComponent(s.id) + '/' + action, {
+      method: 'POST',
+      headers: { 'X-Requested-With': 'fetch' },
+    })
+      .then((res: Response) => {
+        if (!res.ok) throw new Error('Action failed (HTTP ' + res.status + ')')
+        actionMessage.set('Schedule "' + s.id + '" ' + (action === 'pause' ? 'paused' : 'resumed'))
+        loadSchedules()
+      })
+      .catch((err: unknown) => {
+        errorMessage.set(err instanceof Error ? err.message : 'Failed to update schedule')
+      })
+  }
+
+  function removeSchedule(s: ScheduleItem): void {
+    errorMessage.set('')
+    actionMessage.set('')
+    fetch('/api/schedules/' + encodeURIComponent(s.queue) + '/' + encodeURIComponent(s.id), {
+      method: 'DELETE',
+      headers: { 'X-Requested-With': 'fetch' },
+    })
+      .then((res: Response) => {
+        if (!res.ok) throw new Error('Delete failed (HTTP ' + res.status + ')')
+        actionMessage.set('Unscheduled "' + s.id + '"')
+        loadSchedules()
+      })
+      .catch((err: unknown) => {
+        errorMessage.set(err instanceof Error ? err.message : 'Delete failed')
+      })
+  }
+
+  onMount((): void => { loadSchedules() })
+</script>
+
+<div class='mx-auto p-6 max-w-[1200px]'>
+  <div class='flex flex-wrap gap-3 items-center justify-between mb-6'>
+    <div>
+      <h1 class='font-semibold text-lg text-zinc-50'>Cron Schedules</h1>
+      <p class='mt-1 text-sm text-zinc-400'>Manage recurring scheduled jobs across queues</p>
+    </div>
+    <button type='button' @click='loadSchedules()' class='px-3 py-2 text-sm text-zinc-300 hover:text-zinc-50 bg-[#1e1e26] border border-zinc-800 rounded-md hover:border-indigo-500 cursor-pointer'>
+      Refresh
+    </button>
+  </div>
+
+  <div :if='errorMessage()' role='alert' class='mb-4 px-4 py-2.5 text-red-300 text-sm bg-red-500/10 border border-red-500/30 rounded-lg'>{{ errorMessage() }}</div>
+  <div :if='actionMessage()' aria-live='polite' class='mb-4 px-4 py-2.5 text-emerald-300 text-sm bg-emerald-500/10 border border-emerald-500/30 rounded-lg'>{{ actionMessage() }}</div>
+
+  <div class='overflow-hidden bg-[#141419] border border-zinc-800 rounded-lg'>
+    <div :if='loading()' class='py-12 text-center text-sm text-zinc-400'>Loading schedules...</div>
+    <div :if='!loading() && schedules().length === 0'>
+      <EmptyState icon='layers' title='No cron schedules' message='Recurring schedules created with queue.scheduleCron() will appear here.' />
+    </div>
+    <div :if='!loading() && schedules().length > 0' class='overflow-x-auto'>
+      <table class='w-full border-collapse'>
+        <thead>
+          <tr>
+            <th class='px-4 py-2.5 font-medium text-[0.6875rem] text-left text-zinc-400 tracking-wide uppercase border-b border-zinc-800'>ID</th>
+            <th class='px-4 py-2.5 font-medium text-[0.6875rem] text-left text-zinc-400 tracking-wide uppercase border-b border-zinc-800'>Queue</th>
+            <th class='px-4 py-2.5 font-medium text-[0.6875rem] text-left text-zinc-400 tracking-wide uppercase border-b border-zinc-800'>Cron</th>
+            <th class='px-4 py-2.5 font-medium text-[0.6875rem] text-left text-zinc-400 tracking-wide uppercase border-b border-zinc-800'>Timezone</th>
+            <th class='px-4 py-2.5 font-medium text-[0.6875rem] text-left text-zinc-400 tracking-wide uppercase border-b border-zinc-800'>Status</th>
+            <th class='px-4 py-2.5 font-medium text-[0.6875rem] text-left text-zinc-400 tracking-wide uppercase border-b border-zinc-800'>Next Run</th>
+            <th class='px-4 py-2.5 font-medium text-[0.6875rem] text-right text-zinc-400 tracking-wide uppercase border-b border-zinc-800'>Runs</th>
+            <th class='px-4 py-2.5 font-medium text-[0.6875rem] text-right text-zinc-400 tracking-wide uppercase border-b border-zinc-800'>Actions</th>
+          </tr>
+        </thead>
+        <tbody>
+          <template @for='s in schedules()'>
+            <tr class='hover:bg-[#1e1e26]'>
+              <td class='px-4 py-2.5 font-mono text-xs text-zinc-200 border-b border-zinc-800'>{{ s.id }}</td>
+              <td class='px-4 py-2.5 text-sm text-zinc-300 border-b border-zinc-800'>{{ s.queue }}</td>
+              <td class='px-4 py-2.5 font-mono text-xs text-indigo-300 border-b border-zinc-800'>{{ s.cronExpression }}</td>
+              <td class='px-4 py-2.5 text-xs text-zinc-400 border-b border-zinc-800'>{{ s.timezone || 'UTC' }}</td>
+              <td class='px-4 py-2.5 border-b border-zinc-800'>
+                <span class='inline-flex items-center px-2 py-0.5 font-medium text-[0.6875rem] rounded-full' :class='s.paused ? badgeClass("paused") : badgeClass("active")'>
+                  {{ s.paused ? 'paused' : 'active' }}
+                </span>
+              </td>
+              <td class='px-4 py-2.5 text-xs text-zinc-400 border-b border-zinc-800'>{{ formatTime(s.nextRun) }}</td>
+              <td class='px-4 py-2.5 tabular-nums text-right text-xs text-zinc-400 border-b border-zinc-800'>{{ s.runCount || 0 }}{{ s.limit ? '/' + s.limit : '' }}</td>
+              <td class='px-4 py-2.5 text-right whitespace-nowrap border-b border-zinc-800'>
+                <button type='button' @click='togglePause(s)' class='mr-3 font-medium text-amber-400 text-xs hover:text-amber-300 bg-transparent border-none cursor-pointer'>{{ s.paused ? 'Resume' : 'Pause' }}</button>
+                <button type='button' @click='removeSchedule(s)' class='font-medium text-red-400 text-xs hover:text-red-300 bg-transparent border-none cursor-pointer'>Unschedule</button>
+              </td>
+            </tr>
+          </template>
+        </tbody>
+      </table>
+    </div>
+  </div>
+</div>
+@endsection

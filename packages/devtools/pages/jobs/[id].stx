@@ -5,13 +5,15 @@
 @section('content')
 <script client>
   useHead({ title: 'Job Details — bun-queue' })
-  const { formatTime } = stx.helpers
+  const { formatTime, formatDuration, safeDecodeParam } = stx.helpers
+
   interface JobDetail {
     id: string
     name?: string
     status: string
     duration?: number
     error?: string | Record<string, unknown>
+    result?: unknown
     queue?: string
     attempts?: number
     maxAttempts?: number
@@ -23,10 +25,12 @@
   }
 
   const route = useRoute()
-  const jobId: string = route.params.id ? decodeURIComponent(route.params.id) : decodeURIComponent(route.path.split('/').pop() || '')
+  const activeJobId = derived<string>(() =>
+    safeDecodeParam(route.params.id || route.path.split('/').pop() || '')
+  )
 
   const loading = state<boolean>(true)
-  const loadError = state<boolean>(false)
+  const loadError = state<string>('')
   const actionError = state<string>('')
   const confirmingDelete = state<boolean>(false)
   const jobName = state<string>('')
@@ -34,6 +38,7 @@
   const duration = state<number | null>(null)
   const error = state<string>('')
   const jobData = state<Record<string, unknown> | null>(null)
+  const jobResult = state<unknown>(undefined)
 
   const metaId = state<string>('—')
   const metaQueue = state<string>('—')
@@ -46,27 +51,26 @@
   const metaDuration = state<string>('—')
 
   const hasDuration = derived<boolean>(() => duration() !== null)
+  const canRetry = derived<boolean>(() => status() === 'failed' || status() === 'stalled')
   const showError = derived<boolean>(() => status() === 'failed' && error() !== '')
   const errorMessage = derived<string>(() => error())
   const hasJobData = derived<boolean>(() => jobData() !== null && Object.keys(jobData()!).length > 0)
   const jobDataJson = derived<string>(() => hasJobData() ? JSON.stringify(jobData(), null, 2) : '')
-
-  const badgeClass = derived<string>(() => {
-    const s: string = status()
-    if (s === 'completed') return 'bg-emerald-500/15 text-emerald-500'
-    if (s === 'failed') return 'bg-red-500/15 text-red-500'
-    if (s === 'active') return 'bg-indigo-500/15 text-indigo-400'
-    if (s === 'waiting' || s === 'pending') return 'bg-amber-500/15 text-amber-500'
-    return 'bg-zinc-500/15 text-zinc-500'
+  const hasResult = derived<boolean>(() => jobResult() !== undefined)
+  const jobResultJson = derived<string>(() => {
+    const val = jobResult()
+    if (val === undefined) return ''
+    return typeof val === 'string' ? val : JSON.stringify(val, null, 2)
   })
 
-  function loadJob(): void {
+  function loadJob(id: string): void {
+    if (!id) return
     loading.set(true)
-    loadError.set(false)
+    loadError.set('')
     actionError.set('')
-    fetch('/api/jobs/' + encodeURIComponent(jobId))
+    fetch('/api/jobs/' + encodeURIComponent(id))
       .then((res: Response) => {
-        if (!res.ok) throw new Error('HTTP ' + res.status)
+        if (!res.ok) throw new Error(res.status === 404 ? 'Job not found' : 'HTTP ' + res.status)
         return res.json()
       })
       .then((job: JobDetail) => {
@@ -78,25 +82,26 @@
 
         if (job.status === 'failed' && job.error) {
           error.set(typeof job.error === 'string' ? job.error : JSON.stringify(job.error, null, 2))
-        } else {
+        }
+        else {
           error.set('')
         }
 
         metaId.set(job.id)
         metaQueue.set(job.queue || '—')
         metaStatus.set(job.status)
-        metaAttempts.set((job.attempts || 0) + ' / ' + (job.maxAttempts || 3))
+        metaAttempts.set((job.attempts || 0) + ' / ' + (job.maxAttempts || 1))
         metaCreated.set(formatTime(job.createdAt))
         metaProcessed.set(formatTime(job.processedAt))
         metaCompleted.set(formatTime(job.completedAt))
         metaFailed.set(formatTime(job.failedAt))
-        metaDuration.set(job.duration ? job.duration + 'ms' : '—')
+        metaDuration.set(formatDuration(job.duration))
 
         jobData.set(job.data && Object.keys(job.data).length > 0 ? job.data : null)
+        jobResult.set(job.result)
       })
       .catch((e: unknown) => {
-        console.error('Failed to load job:', e)
-        loadError.set(true)
+        loadError.set(e instanceof Error ? e.message : 'Failed to load job details')
       })
       .finally(() => {
         loading.set(false)
@@ -104,28 +109,35 @@
   }
 
   function retryJob(): void {
+    const id = activeJobId()
+    const q = metaQueue()
+    const query = q && q !== '—' ? '?queue=' + encodeURIComponent(q) : ''
     actionError.set('')
-    fetch('/api/jobs/' + encodeURIComponent(jobId) + '/retry', { method: 'POST' })
+    fetch('/api/jobs/' + encodeURIComponent(id) + '/retry' + query, {
+      method: 'POST',
+      headers: { 'X-Requested-With': 'fetch' },
+    })
       .then((res: Response) => {
         if (!res.ok) throw new Error('Retry failed (HTTP ' + res.status + ')')
-        loadJob()
+        loadJob(id)
       })
       .catch((e: unknown) => {
         actionError.set(e instanceof Error ? e.message : 'Retry failed')
       })
   }
 
-  function requestDelete(): void {
-    confirmingDelete.set(true)
-  }
-
-  function cancelDelete(): void {
-    confirmingDelete.set(false)
-  }
+  function requestDelete(): void { confirmingDelete.set(true) }
+  function cancelDelete(): void { confirmingDelete.set(false) }
 
   function confirmDeleteJob(): void {
+    const id = activeJobId()
+    const q = metaQueue()
+    const query = q && q !== '—' ? '?queue=' + encodeURIComponent(q) : ''
     actionError.set('')
-    fetch('/api/jobs/' + encodeURIComponent(jobId), { method: 'DELETE' })
+    fetch('/api/jobs/' + encodeURIComponent(id) + query, {
+      method: 'DELETE',
+      headers: { 'X-Requested-With': 'fetch' },
+    })
       .then((res: Response) => {
         if (!res.ok) throw new Error('Delete failed (HTTP ' + res.status + ')')
         navigate('/jobs')
@@ -136,51 +148,58 @@
       })
   }
 
-  onMount((): void => { loadJob() })
+  effect(() => {
+    const id = activeJobId()
+    if (id) loadJob(id)
+  })
 </script>
 
 <div class='mx-auto p-6 max-w-[1200px]'>
-  <StxLink to='/jobs' class='inline-flex gap-1.5 items-center mb-4 no-underline text-[0.8125rem] text-zinc-500 hover:text-indigo-500 duration-150 transition-colors'>
-    <svg width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><polyline points='15 18 9 12 15 6'/></svg>
+  <StxLink to='/jobs' class='inline-flex gap-1.5 items-center mb-4 no-underline text-[0.8125rem] text-zinc-400 hover:text-indigo-400 duration-150 transition-colors'>
+    <svg aria-hidden='true' width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><polyline points='15 18 9 12 15 6'/></svg>
     Back to Jobs
   </StxLink>
 
-  <div class='flex items-center justify-between mb-6'>
+  <div :if='loadError()' role='alert' class='mb-6 px-4 py-3 text-red-300 text-sm bg-red-500/10 border border-red-500/30 rounded-lg'>
+    {{ loadError() }}
+  </div>
+
+  <div class='flex flex-wrap gap-3 items-center justify-between mb-6'>
     <div>
       <h1 class='flex gap-3 items-center font-semibold text-xl text-zinc-50'>
         <span>{{ jobName() }}</span>
-        <span class='inline-flex items-center px-2 py-0.5 font-medium text-[0.6875rem] rounded-full' :class='badgeClass()'>{{ status() }}</span>
+        <span :if='status()' class='inline-flex items-center px-2 py-0.5 font-medium text-[0.6875rem] rounded-full' :class='badgeClass(status())'>{{ status() }}</span>
       </h1>
-      <p class='mt-1 text-[0.8125rem] text-zinc-500'>Job details and execution information</p>
+      <p class='mt-1 text-[0.8125rem] text-zinc-400'>Job details and execution information</p>
     </div>
     <div :show='hasDuration()' class='inline-flex gap-1 items-baseline tabular-nums'>
-      <span class='font-bold text-2xl text-indigo-500'>{{ duration() }}</span>
-      <span class='text-sm text-zinc-500'>ms</span>
+      <span class='font-bold text-2xl text-indigo-400'>{{ duration() }}</span>
+      <span class='text-sm text-zinc-400'>ms</span>
     </div>
   </div>
 
   <!-- Action buttons -->
   <div class='flex flex-wrap gap-3 items-center mb-6'>
-    <button @click='retryJob()' class='inline-flex gap-1.5 items-center px-4 py-2 font-medium text-[0.8125rem] text-white bg-indigo-500 hover:bg-indigo-400 border border-transparent rounded-md duration-150 transition-all cursor-pointer' title='Retry this job'>
-      <svg width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><polyline points='23 4 23 10 17 10'/><path d='M20.49 15a9 9 0 1 1-2.12-9.36L23 10'/></svg>
+    <button :if='canRetry()' type='button' @click='retryJob()' class='inline-flex gap-1.5 items-center px-4 py-2 font-medium text-[0.8125rem] text-white bg-indigo-500 hover:bg-indigo-400 border border-transparent rounded-md duration-150 transition-all cursor-pointer' title='Retry this job'>
+      <svg aria-hidden='true' width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><polyline points='23 4 23 10 17 10'/><path d='M20.49 15a9 9 0 1 1-2.12-9.36L23 10'/></svg>
       Retry
     </button>
-    <button :if='!confirmingDelete()' @click='requestDelete()' class='inline-flex gap-1.5 items-center px-4 py-2 font-medium text-[0.8125rem] text-red-500 bg-red-500/15 hover:bg-red-500/25 border border-red-500/30 rounded-md duration-150 transition-all cursor-pointer' title='Delete this job'>
-      <svg width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><polyline points='3 6 5 6 21 6'/><path d='M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2'/></svg>
+    <button :if='!confirmingDelete()' type='button' @click='requestDelete()' class='inline-flex gap-1.5 items-center px-4 py-2 font-medium text-[0.8125rem] text-red-400 bg-red-500/15 hover:bg-red-500/25 border border-red-500/30 rounded-md duration-150 transition-all cursor-pointer' title='Delete this job'>
+      <svg aria-hidden='true' width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><polyline points='3 6 5 6 21 6'/><path d='M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2'/></svg>
       Delete
     </button>
     <div :if='confirmingDelete()' class='inline-flex gap-2 items-center px-3 py-1.5 text-red-300 text-xs bg-red-500/10 border border-red-500/30 rounded-md'>
       <span>Delete this job?</span>
-      <button @click='confirmDeleteJob()' class='px-2.5 py-1 font-medium text-white bg-red-600 hover:bg-red-500 border-none rounded cursor-pointer'>Confirm</button>
-      <button @click='cancelDelete()' class='px-2.5 py-1 font-medium text-zinc-300 bg-zinc-800 hover:bg-zinc-700 border-none rounded cursor-pointer'>Cancel</button>
+      <button type='button' @click='confirmDeleteJob()' class='px-2.5 py-1 font-medium text-white bg-red-600 hover:bg-red-500 border-none rounded cursor-pointer'>Confirm</button>
+      <button type='button' @click='cancelDelete()' class='px-2.5 py-1 font-medium text-zinc-300 bg-zinc-800 hover:bg-zinc-700 border-none rounded cursor-pointer'>Cancel</button>
     </div>
-    <span :if='actionError()' class='text-red-400 text-xs'>{{ actionError() }}</span>
+    <span :if='actionError()' role='alert' class='text-red-400 text-xs'>{{ actionError() }}</span>
   </div>
 
   <!-- Error panel -->
   <div :show='showError()' class='mb-6 p-5 bg-red-500/[0.08] border border-red-500/25 rounded-lg'>
-    <div class='flex gap-2 items-center mb-3 font-semibold text-red-500 text-sm'>
-      <svg width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><circle cx='12' cy='12' r='10'/><line x1='15' y1='9' x2='9' y2='15'/><line x1='9' y1='9' x2='15' y2='15'/></svg>
+    <div class='flex gap-2 items-center mb-3 font-semibold text-red-400 text-sm'>
+      <svg aria-hidden='true' width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><circle cx='12' cy='12' r='10'/><line x1='15' y1='9' x2='9' y2='15'/><line x1='9' y1='9' x2='15' y2='15'/></svg>
       Error
     </div>
     <div class='break-words font-mono text-[0.8125rem] text-red-300 whitespace-pre-wrap'>{{ errorMessage() }}</div>
@@ -189,39 +208,39 @@
   <!-- Metadata grid -->
   <div class='grid gap-4 grid-cols-1 sm:grid-cols-2 md:grid-cols-3 mb-6'>
     <div class='p-4 bg-[#141419] border border-zinc-800 rounded-lg'>
-      <div class='mb-1.5 font-medium text-[0.6875rem] text-zinc-500 tracking-wider uppercase'>Job ID</div>
-      <div class='break-all font-medium font-mono text-[0.8125rem] text-sm text-zinc-50'>{{ metaId() }}</div>
+      <div class='mb-1.5 font-medium text-[0.6875rem] text-zinc-400 tracking-wider uppercase'>Job ID</div>
+      <div class='break-all font-medium font-mono text-[0.8125rem] text-zinc-50'>{{ metaId() }}</div>
     </div>
     <div class='p-4 bg-[#141419] border border-zinc-800 rounded-lg'>
-      <div class='mb-1.5 font-medium text-[0.6875rem] text-zinc-500 tracking-wider uppercase'>Queue</div>
+      <div class='mb-1.5 font-medium text-[0.6875rem] text-zinc-400 tracking-wider uppercase'>Queue</div>
       <div class='break-all font-medium text-sm text-zinc-50'>{{ metaQueue() }}</div>
     </div>
     <div class='p-4 bg-[#141419] border border-zinc-800 rounded-lg'>
-      <div class='mb-1.5 font-medium text-[0.6875rem] text-zinc-500 tracking-wider uppercase'>Status</div>
+      <div class='mb-1.5 font-medium text-[0.6875rem] text-zinc-400 tracking-wider uppercase'>Status</div>
       <div class='break-all font-medium text-sm text-zinc-50'>{{ metaStatus() }}</div>
     </div>
     <div class='p-4 bg-[#141419] border border-zinc-800 rounded-lg'>
-      <div class='mb-1.5 font-medium text-[0.6875rem] text-zinc-500 tracking-wider uppercase'>Attempts</div>
+      <div class='mb-1.5 font-medium text-[0.6875rem] text-zinc-400 tracking-wider uppercase'>Attempts</div>
       <div class='break-all font-medium text-sm text-zinc-50'>{{ metaAttempts() }}</div>
     </div>
     <div class='p-4 bg-[#141419] border border-zinc-800 rounded-lg'>
-      <div class='mb-1.5 font-medium text-[0.6875rem] text-zinc-500 tracking-wider uppercase'>Created</div>
+      <div class='mb-1.5 font-medium text-[0.6875rem] text-zinc-400 tracking-wider uppercase'>Created</div>
       <div class='break-all font-medium text-sm text-zinc-50'>{{ metaCreated() }}</div>
     </div>
     <div class='p-4 bg-[#141419] border border-zinc-800 rounded-lg'>
-      <div class='mb-1.5 font-medium text-[0.6875rem] text-zinc-500 tracking-wider uppercase'>Processed</div>
+      <div class='mb-1.5 font-medium text-[0.6875rem] text-zinc-400 tracking-wider uppercase'>Processed</div>
       <div class='break-all font-medium text-sm text-zinc-50'>{{ metaProcessed() }}</div>
     </div>
     <div class='p-4 bg-[#141419] border border-zinc-800 rounded-lg'>
-      <div class='mb-1.5 font-medium text-[0.6875rem] text-zinc-500 tracking-wider uppercase'>Completed</div>
+      <div class='mb-1.5 font-medium text-[0.6875rem] text-zinc-400 tracking-wider uppercase'>Completed</div>
       <div class='break-all font-medium text-sm text-zinc-50'>{{ metaCompleted() }}</div>
     </div>
     <div class='p-4 bg-[#141419] border border-zinc-800 rounded-lg'>
-      <div class='mb-1.5 font-medium text-[0.6875rem] text-zinc-500 tracking-wider uppercase'>Failed At</div>
+      <div class='mb-1.5 font-medium text-[0.6875rem] text-zinc-400 tracking-wider uppercase'>Failed At</div>
       <div class='break-all font-medium text-sm text-zinc-50'>{{ metaFailed() }}</div>
     </div>
     <div class='p-4 bg-[#141419] border border-zinc-800 rounded-lg'>
-      <div class='mb-1.5 font-medium text-[0.6875rem] text-zinc-500 tracking-wider uppercase'>Duration</div>
+      <div class='mb-1.5 font-medium text-[0.6875rem] text-zinc-400 tracking-wider uppercase'>Duration</div>
       <div class='break-all font-medium text-sm text-zinc-50'>{{ metaDuration() }}</div>
     </div>
   </div>
@@ -231,12 +250,20 @@
     <div class='flex items-center justify-between mb-4'>
       <span class='font-semibold text-sm text-zinc-50'>Job Data</span>
     </div>
-    <div :show='loading()' class='py-8 text-[0.8125rem] text-center text-zinc-500'>Loading job data...</div>
-    <div :show='!loading() && loadError()' class='py-8 text-[0.8125rem] text-center text-zinc-500'>Failed to load job details.</div>
+    <div :show='loading()' class='py-8 text-[0.8125rem] text-center text-zinc-400'>Loading job data...</div>
+    <div :show='!loading() && loadError()' class='py-8 text-[0.8125rem] text-center text-zinc-400'>Failed to load job details.</div>
     <div :show='!loading() && !loadError() && hasJobData()'>
-      <pre class='overflow-x-auto overflow-y-auto p-4 max-h-[400px] break-words font-mono leading-relaxed text-[0.8125rem] text-zinc-400 whitespace-pre-wrap bg-[#0a0a0f] border border-zinc-800 rounded-md'>{{ jobDataJson() }}</pre>
+      <pre class='overflow-x-auto overflow-y-auto p-4 max-h-[400px] break-words font-mono leading-relaxed text-[0.8125rem] text-zinc-300 whitespace-pre-wrap bg-[#0a0a0f] border border-zinc-800 rounded-md'>{{ jobDataJson() }}</pre>
     </div>
-    <div :show='!loading() && !loadError() && !hasJobData()' class='py-8 text-[0.8125rem] text-center text-zinc-500'>No job data available.</div>
+    <div :show='!loading() && !loadError() && !hasJobData()' class='py-8 text-[0.8125rem] text-center text-zinc-400'>No job data available.</div>
+  </div>
+
+  <!-- Job Result (for completed jobs with a return value) -->
+  <div :show='!loading() && !loadError() && hasResult()' class='mb-6 p-6 bg-[#141419] border border-zinc-800 rounded-lg'>
+    <div class='flex items-center justify-between mb-4'>
+      <span class='font-semibold text-sm text-zinc-50'>Job Result</span>
+    </div>
+    <pre class='overflow-x-auto overflow-y-auto p-4 max-h-[400px] break-words font-mono leading-relaxed text-[0.8125rem] text-emerald-300 whitespace-pre-wrap bg-[#0a0a0f] border border-zinc-800 rounded-md'>{{ jobResultJson() }}</pre>
   </div>
 </div>
 @endsection
