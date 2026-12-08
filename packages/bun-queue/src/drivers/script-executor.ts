@@ -470,6 +470,8 @@ export function executeBundledScriptSync(
         jobKey,
         dependentsKey,
         leasesKey,
+        prioritizedKey,
+        logsKey,
       ] = keys
       const [jobId] = args
       ops.lrem(activeKey, 0, jobId)
@@ -480,8 +482,10 @@ export function executeBundledScriptSync(
       ops.zrem(delayedKey, jobId)
       ops.srem(depWaitKey, jobId)
       ops.hdel(leasesKey, jobId)
+      if (prioritizedKey) ops.zrem(prioritizedKey, jobId)
       const dependents = ops.smembers(dependentsKey)
-      ops.del(jobKey, dependentsKey)
+      if (logsKey) ops.del(jobKey, dependentsKey, logsKey)
+      else ops.del(jobKey, dependentsKey)
       return dependents
     }
 

@@ -228,9 +228,9 @@ async function main() {
       // eslint-disable-next-line no-console
       console.log('\nEmail Queue Metrics:')
       // eslint-disable-next-line no-console
-      console.log(`Processed per minute: ${metrics.jobsProcessedPerMinute}`)
+      console.log(`Processed per minute: ${metrics.processedRate}`)
       // eslint-disable-next-line no-console
-      console.log(`Added per minute: ${metrics.jobsAddedPerMinute}`)
+      console.log(`Total added: ${metrics.added}`)
       // eslint-disable-next-line no-console
       console.log(`Error rate: ${(metrics.errorRate * 100).toFixed(1)}%`)
       // eslint-disable-next-line no-console

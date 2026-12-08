@@ -11,11 +11,12 @@ export interface RateLimitResult {
 function getPropertyByPath(obj: unknown, path: string): unknown {
   if (!obj || typeof obj !== 'object') return undefined
   if (!path.includes('.')) {
-    return (obj as Record<string, unknown>)[path]
+    return Object.hasOwn(obj, path) ? (obj as Record<string, unknown>)[path] : undefined
   }
   let cur: unknown = obj
   for (const segment of path.split('.')) {
     if (cur === null || cur === undefined || typeof cur !== 'object') return undefined
+    if (!Object.hasOwn(cur, segment)) return undefined
     cur = (cur as Record<string, unknown>)[segment]
   }
   return cur
@@ -72,7 +73,7 @@ export class RateLimiter {
       [fullKey],
       [
         this.options.max.toString(),
-        this.options.duration.toString(),
+        Math.ceil(this.options.duration).toString(),
         now.toString(),
         memberId,
         peekOnly ? '1' : '0',

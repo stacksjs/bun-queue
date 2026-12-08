@@ -50,7 +50,7 @@ export class DistributedLock {
   private prefix: string
   private readonly logger = createLogger('lock')
 
-  private static autoExtendTimers = new Map<string, ReturnType<typeof setInterval>>()
+  private static autoExtendTimers = new Map<string, { timer: ReturnType<typeof setInterval>, released: boolean }>()
   private static exitHookRegistered = false
 
   constructor(redisClient: RedisClient, prefix = 'lock') {
@@ -69,8 +69,8 @@ export class DistributedLock {
     const retries = options.retries ?? 0
     const retryDelay = options.retryDelay ?? 100
 
-    if (!Number.isFinite(duration) || duration <= 0) {
-      throw new Error('Lock duration must be a positive number')
+    if (!Number.isFinite(duration) || duration < 1) {
+      throw new Error('Lock duration must be at least 1ms')
     }
     if (!Number.isFinite(retries) || retries < 0) {
       throw new Error('Lock retries must be a non-negative number')
@@ -113,9 +113,15 @@ export class DistributedLock {
   async acquireWithFence(resource: string, options: LockOptions = {}): Promise<FencedLockResult | null> {
     const token = await this.acquire(resource, options)
     if (!token) return null
-    const fenceKey = `${this.getLockKey(resource)}:fence`
-    const fencingToken = Number(await this.redisClient.send('INCR', [fenceKey]))
-    return { token, fencingToken }
+    try {
+      const fenceKey = `${this.getLockKey(resource)}:fence`
+      const fencingToken = Number(await this.redisClient.send('INCR', [fenceKey]))
+      return { token, fencingToken }
+    }
+    catch (err) {
+      await this.release(resource, token).catch(() => {})
+      throw err
+    }
   }
 
   /**
@@ -155,8 +161,8 @@ export class DistributedLock {
    * Atomically extend a lock's duration only if we still own it.
    */
   async extend(resource: string, token: string, duration: number): Promise<boolean> {
-    if (!Number.isFinite(duration) || duration <= 0) {
-      throw new Error('Lock duration must be a positive number')
+    if (!Number.isFinite(duration) || duration < 1) {
+      throw new Error('Lock duration must be at least 1ms')
     }
 
     const lockKey = this.getLockKey(resource)
@@ -190,9 +196,10 @@ export class DistributedLock {
 
   private clearAutoExtend(resource: string, token: string): void {
     const timerKey = this.getTimerKey(resource, token)
-    const timer = DistributedLock.autoExtendTimers.get(timerKey)
-    if (timer) {
-      clearInterval(timer)
+    const entry = DistributedLock.autoExtendTimers.get(timerKey)
+    if (entry) {
+      entry.released = true
+      clearInterval(entry.timer)
       DistributedLock.autoExtendTimers.delete(timerKey)
     }
   }
@@ -206,19 +213,24 @@ export class DistributedLock {
   ): void {
     const timerKey = this.getTimerKey(resource, token)
     let consecutiveErrors = 0
+    let inFlight = false
+    const entry = { timer: null as unknown as ReturnType<typeof setInterval>, released: false }
 
     const autoExtendId = setInterval(async () => {
+      if (entry.released || inFlight) return
+      inFlight = true
       try {
         const extended = await this.extend(resource, token, duration)
         consecutiveErrors = 0
 
-        if (!extended) {
+        if (!extended && !entry.released) {
           this.clearAutoExtend(resource, token)
           this.logger.debug(`Stopped auto-extension for lock ${resource}`)
           onLockLost?.(resource, token)
         }
       }
       catch (error) {
+        if (entry.released) return
         consecutiveErrors += 1
         this.logger.error(`Error extending lock ${resource}: ${(error as Error).message}`)
         // Tolerate 1 transient network blip; stop after 2 consecutive failures
@@ -227,19 +239,24 @@ export class DistributedLock {
           onLockLost?.(resource, token)
         }
       }
+      finally {
+        inFlight = false
+      }
     }, interval)
 
     if (typeof autoExtendId.unref === 'function') {
       autoExtendId.unref()
     }
 
-    DistributedLock.autoExtendTimers.set(timerKey, autoExtendId)
+    entry.timer = autoExtendId
+    DistributedLock.autoExtendTimers.set(timerKey, entry)
 
     if (typeof process !== 'undefined' && !DistributedLock.exitHookRegistered) {
       DistributedLock.exitHookRegistered = true
       process.once('exit', () => {
-        for (const timer of DistributedLock.autoExtendTimers.values()) {
-          clearInterval(timer)
+        for (const item of DistributedLock.autoExtendTimers.values()) {
+          item.released = true
+          clearInterval(item.timer)
         }
         DistributedLock.autoExtendTimers.clear()
       })

@@ -689,13 +689,14 @@ return 1
    * KEYS[8] = job hash
    * KEYS[9] = dependents set
    * KEYS[10] = active-leases hash
-   * KEYS[11] = prioritized zset (optional; pass same key as delayed if unused, or dedicated key)
+   * KEYS[11] = prioritized zset
+   * KEYS[12] = job logs list
    * ARGV[1] = jobId
    * Returns: array of dependent jobIds
    */
   removeJob: {
     name: 'removeJob',
-    numberOfKeys: 10,
+    numberOfKeys: 12,
     lua: `
 local jobId = ARGV[1]
 redis.call('LREM', KEYS[1], 0, jobId)
@@ -706,8 +707,9 @@ redis.call('LREM', KEYS[5], 0, jobId)
 redis.call('ZREM', KEYS[6], jobId)
 redis.call('SREM', KEYS[7], jobId)
 redis.call('HDEL', KEYS[10], jobId)
+redis.call('ZREM', KEYS[11], jobId)
 local dependents = redis.call('SMEMBERS', KEYS[9])
-redis.call('DEL', KEYS[8], KEYS[9])
+redis.call('DEL', KEYS[8], KEYS[9], KEYS[12])
 return dependents
 `.trim(),
   },

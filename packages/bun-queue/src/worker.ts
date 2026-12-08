@@ -1,5 +1,6 @@
 import type { Job } from './job'
 import type { Queue } from './queue'
+import type { DeadLetterQueueOptions } from './types'
 import { scriptLoader } from './commands'
 import { createLogger } from './logger'
 import { backoffDelay, generateId, toError } from './utils'
@@ -21,20 +22,22 @@ export class LockContentionError extends Error {
 export class Worker<T = any> {
   queue: Queue<T>
   concurrency: number
-  handler: (job: Job<T>) => Promise<any>
+  handler: (job: Job<T>, signal?: AbortSignal) => Promise<any>
   processing: Map<string, Promise<any>>
   running: boolean
   timer: ReturnType<typeof setTimeout> | null
+  private readonly activeControllers = new Map<string, AbortController>()
   private inFlightPoll: Promise<void> | null = null
   private idleDelayMs = 10
   private readonly minPollDelayMs = 10
-  private readonly maxPollDelayMs = 50
+  private readonly maxPollDelayMs = 100
+  private wakePending = false
   private readonly logger = createLogger('worker')
 
   constructor(
     queue: Queue<T>,
     concurrency: number,
-    handler: (job: Job<T>) => Promise<any>,
+    handler: (job: Job<T>, signal?: AbortSignal) => Promise<any>,
   ) {
     if (!Number.isFinite(concurrency) || concurrency <= 0) {
       throw new Error('Concurrency must be greater than 0')
@@ -62,11 +65,26 @@ export class Worker<T = any> {
   }
 
   /**
+   * Immediately wake the worker to claim newly available work without waiting
+   * for the idle polling timer.
+   */
+  wake(): void {
+    if (!this.running) return
+    this.idleDelayMs = this.minPollDelayMs
+    if (this.inFlightPoll) {
+      this.wakePending = true
+      return
+    }
+    this.scheduleNextTick(0)
+  }
+
+  /**
    * Stop processing jobs gracefully, awaiting in-flight polls and active jobs
-   * without leaking shutdown timers.
+   * without leaking shutdown timers. Aborts remaining jobs if timeout expires.
    */
   async stop(timeout = 10000): Promise<void> {
     this.running = false
+    this.wakePending = false
 
     if (this.timer) {
       clearTimeout(this.timer)
@@ -82,6 +100,9 @@ export class Worker<T = any> {
       const timeoutPromise = new Promise<void>((resolve) => {
         timeoutHandle = setTimeout(() => {
           this.logger.warn(`Worker shutdown timed out with ${this.processing.size} jobs still processing`)
+          for (const controller of this.activeControllers.values()) {
+            controller.abort(new Error('Worker shutdown timeout'))
+          }
           resolve()
         }, timeout)
         if (typeof timeoutHandle.unref === 'function') {
@@ -120,10 +141,10 @@ export class Worker<T = any> {
   private async runTick(): Promise<void> {
     if (!this.running) return
 
-    let claimedAny = false
+    let claimedCount = 0
     const pollPromise = (async () => {
       if (this.processing.size < this.concurrency) {
-        claimedAny = await this.processJobs()
+        claimedCount = await this.processJobs()
       }
     })()
 
@@ -136,115 +157,116 @@ export class Worker<T = any> {
         this.inFlightPoll = null
       }
       if (this.running) {
-        this.idleDelayMs = claimedAny
-          ? this.minPollDelayMs
-          : Math.min(this.maxPollDelayMs, this.idleDelayMs + 10)
-        this.scheduleNextTick(this.idleDelayMs)
+        const woke = this.wakePending
+        this.wakePending = false
+        if (woke || (claimedCount > 0 && this.processing.size < this.concurrency)) {
+          this.idleDelayMs = this.minPollDelayMs
+          this.scheduleNextTick(0)
+        }
+        else if (claimedCount > 0) {
+          this.idleDelayMs = this.minPollDelayMs
+          this.scheduleNextTick(this.minPollDelayMs)
+        }
+        else {
+          const nextDelay = this.idleDelayMs
+          this.idleDelayMs = Math.min(this.maxPollDelayMs, Math.max(this.minPollDelayMs, this.idleDelayMs * 2))
+          this.scheduleNextTick(nextDelay)
+        }
       }
     }
   }
 
   /**
-   * Promote due delayed jobs and atomically claim available waiting jobs.
+   * Atomically promote due delayed jobs AND claim available prioritized/waiting jobs in 1 RTT.
    */
-  private async processJobs(): Promise<boolean> {
+  private async processJobs(): Promise<number> {
     try {
-      await this.moveDelayedJobsToWaiting()
-
-      if (!this.running) return false
+      if (!this.running) return 0
 
       const availableSlots = this.concurrency - this.processing.size
       if (availableSlots <= 0)
-        return false
+        return 0
 
       const leaseToken = generateId()
       const now = Date.now()
       const claimed = await scriptLoader.execCommand(
         this.queue.redisClient,
-        'claimJobs',
+        'promoteAndClaim',
         [
+          this.queue.getKey('delayed'),
           this.queue.getKey('waiting'),
           this.queue.getKey('active'),
           this.queue.getKey('meta:paused'),
           this.queue.getKey('active-leases'),
+          this.queue.getKey('prioritized'),
         ],
-        [availableSlots.toString(), now.toString(), leaseToken],
+        [availableSlots.toString(), now.toString(), leaseToken, '100'],
       ) as string[]
 
       if (!claimed || claimed.length === 0)
-        return false
+        return 0
 
+      let started = 0
       for (const jobId of claimed) {
-        if (this.processing.has(jobId))
-          continue
+        if (this.processing.has(jobId)) {
+          // Rare same-worker reclaim while previous timed-out execution is still unwinding:
+          // do NOT strand the job; abort the stale controller and wait for cleanup or requeue.
+          const prevController = this.activeControllers.get(jobId)
+          prevController?.abort(new Error('Job reclaimed'))
+        }
         this.queue.events?.emitJobActive(jobId)
         this.processJob(jobId, leaseToken, now)
+        started += 1
       }
 
-      return true
+      return started
     }
     catch (err) {
       this.logger.error(`Error processing jobs: ${toError(err).message}`)
-      return false
+      return 0
     }
   }
 
   /**
-   * Process a single claimed job with lease fencing, heartbeats, timeout,
-   * retry backoff, and dead-letter support.
+   * Process a single claimed job with lease fencing, heartbeats, AbortSignal,
+   * timeout, retry backoff, and dead-letter support.
    */
   private processJob(jobId: string, leaseToken: string, claimedAt: number): void {
-    const promise = (async () => {
+    let promise!: Promise<void>
+    promise = (async () => {
       let job: Job<T> | null = null
       try {
-        const execute = async (loadedJob: Job<T>): Promise<any> => {
-          loadedJob.leaseToken = leaseToken
-          job = loadedJob
-
-          const jobKey = this.queue.getJobKey(jobId)
-          await this.queue.redisClient.send('HSET', [
-            jobKey,
-            'processedOn',
-            claimedAt.toString(),
-            'heartbeatAt',
-            claimedAt.toString(),
-            'leaseToken',
-            leaseToken,
-          ])
-          loadedJob.processedOn = claimedAt
-          loadedJob.heartbeatAt = claimedAt
-
-          const result = await this.runWithHeartbeatAndTimeout(loadedJob)
-          const completed = await loadedJob.moveToCompleted(result, leaseToken)
-
-          if (completed && 'onJobCompleted' in this.queue && typeof this.queue.onJobCompleted === 'function') {
-            await this.queue.onJobCompleted(loadedJob)
-          }
-          return result
+        const loadedJob = await this.queue.getJob(jobId)
+        if (!loadedJob) {
+          await this.cleanupOrphanActive(jobId)
+          return
         }
 
-        if ('processJobWithLock' in this.queue && typeof this.queue.processJobWithLock === 'function') {
-          const loaded = await this.queue.processJobWithLock(jobId, async (lockedJob) => {
-            if (!lockedJob) return undefined
-            return execute(lockedJob)
-          })
-          if (loaded === null) {
-            // Orphan job ID whose hash was already removed — clean it from active
-            await this.cleanupOrphanActive(jobId)
-          }
-        }
-        else {
-          const loadedJob = await this.queue.getJob(jobId)
-          if (!loadedJob) {
-            await this.cleanupOrphanActive(jobId)
-            return
-          }
-          await execute(loadedJob)
+        loadedJob.leaseToken = leaseToken
+        job = loadedJob
+
+        const jobKey = this.queue.getJobKey(jobId)
+        await this.queue.redisClient.send('HSET', [
+          jobKey,
+          'processedOn',
+          claimedAt.toString(),
+          'heartbeatAt',
+          claimedAt.toString(),
+          'leaseToken',
+          leaseToken,
+        ])
+        loadedJob.processedOn = claimedAt
+        loadedJob.heartbeatAt = claimedAt
+
+        const result = await this.runWithHeartbeatAndTimeout(loadedJob)
+        const completed = await loadedJob.moveToCompleted(result, leaseToken)
+
+        if (completed && 'onJobCompleted' in this.queue && typeof this.queue.onJobCompleted === 'function') {
+          await this.queue.onJobCompleted(loadedJob)
         }
       }
       catch (rawErr) {
         const err = toError(rawErr)
-        // Never fail another worker's job if we only hit lock contention
         if (err instanceof LockContentionError) {
           this.logger.warn(err.message)
           return
@@ -260,19 +282,33 @@ export class Worker<T = any> {
           }
           currentJob.leaseToken = leaseToken
 
+          // Middleware-requested release without burning an attempt (OverlappingJobError / RateLimitExceededError)
+          const releaseAfterSeconds = (err as any)?.releaseAfterSeconds
+          if (typeof releaseAfterSeconds === 'number' && Number.isFinite(releaseAfterSeconds) && releaseAfterSeconds >= 0) {
+            const delayMs = Math.max(0, Math.floor(releaseAfterSeconds * 1000))
+            if (delayMs > 0) {
+              const moved = await currentJob.moveToDelayedRetry(err, Date.now() + delayMs, leaseToken, true)
+              if (moved) this.queue.events?.emitJobDelayed(jobId, delayMs)
+            }
+            else {
+              await currentJob.retryImmediately(err, leaseToken, true)
+            }
+            return
+          }
+
           const maxAttempts = currentJob.opts.attempts ?? 1
           const nextAttemptsMade = currentJob.attemptsMade + 1
 
+          const perJobDlq = typeof currentJob.opts.deadLetter === 'object' && currentJob.opts.deadLetter !== null
+            ? currentJob.opts.deadLetter as DeadLetterQueueOptions
+            : undefined
+
           const useDeadLetter = currentJob.opts.deadLetter !== undefined
-            ? (typeof currentJob.opts.deadLetter === 'object' && currentJob.opts.deadLetter !== null
-                ? currentJob.opts.deadLetter.enabled !== false
-                : Boolean(currentJob.opts.deadLetter))
+            ? (perJobDlq ? perJobDlq.enabled !== false : Boolean(currentJob.opts.deadLetter))
             : Boolean(this.queue.getDefaultDeadLetterOptions()?.enabled)
 
           const deadLetterMaxRetries = (
-            typeof currentJob.opts.deadLetter === 'object' && currentJob.opts.deadLetter !== null
-              ? currentJob.opts.deadLetter.maxRetries
-              : this.queue.getDefaultDeadLetterOptions()?.maxRetries
+            perJobDlq?.maxRetries ?? this.queue.getDefaultDeadLetterOptions()?.maxRetries
           ) ?? maxAttempts
 
           const shouldMoveToDlq = useDeadLetter && nextAttemptsMade >= deadLetterMaxRetries
@@ -281,24 +317,39 @@ export class Worker<T = any> {
             // Retryable failure: move directly to delayed or waiting WITHOUT touching `failed`
             const delay = backoffDelay(currentJob.opts.backoff, nextAttemptsMade)
             if (delay > 0) {
-              await currentJob.moveToDelayedRetry(err, Date.now() + delay, leaseToken)
-              this.queue.events?.emitJobDelayed(jobId, delay)
+              const delayed = await currentJob.moveToDelayedRetry(err, Date.now() + delay, leaseToken)
+              if (delayed) {
+                this.queue.events?.emitJobDelayed(jobId, delay)
+                this.queue.events?.emitJobRetried(jobId, currentJob.attemptsMade)
+              }
             }
             else {
-              await currentJob.retryImmediately(err, leaseToken)
+              const requeued = await currentJob.retryImmediately(err, leaseToken)
+              if (requeued) {
+                this.queue.events?.emitJobRetried(jobId, currentJob.attemptsMade)
+              }
             }
             return
           }
 
-          // Terminal failure
-          await currentJob.moveToFailed(err, undefined, leaseToken)
+          // Terminal failure: verify lease ownership via moveToFailed return value
+          const failed = await currentJob.moveToFailed(err, undefined, leaseToken)
+          if (!failed) {
+            this.logger.warn(`Skipped terminal failure transition for job ${jobId} (lease lost or job removed)`)
+            return
+          }
 
           if ('onJobFailed' in this.queue && typeof this.queue.onJobFailed === 'function') {
             await this.queue.onJobFailed(currentJob)
           }
 
           if (shouldMoveToDlq) {
-            await this.queue.moveToDeadLetter(currentJob.id, `Failed after ${currentJob.attemptsMade} attempts: ${err.message}`)
+            // Pass the in-memory `currentJob` so DLQ still succeeds even when `removeOnFail: true` deleted the hash
+            await this.queue.moveJobToDeadLetter(
+              currentJob,
+              `Failed after ${currentJob.attemptsMade} attempts: ${err.message}`,
+              perJobDlq,
+            )
           }
         }
         catch (recoveryErr) {
@@ -306,7 +357,13 @@ export class Worker<T = any> {
         }
       }
       finally {
-        this.processing.delete(jobId)
+        this.activeControllers.delete(jobId)
+        if (this.processing.get(jobId) === promise) {
+          this.processing.delete(jobId)
+        }
+        if (this.running && this.processing.size < this.concurrency) {
+          this.wake()
+        }
       }
     })()
 
@@ -324,16 +381,24 @@ export class Worker<T = any> {
   }
 
   /**
-   * Run the handler while heartbeating the job and enforcing optional `opts.timeout`.
+   * Run the handler while heartbeating the job, wiring cooperative AbortSignal
+   * cancellation, and enforcing optional `opts.timeout`.
    */
   private async runWithHeartbeatAndTimeout(job: Job<T>): Promise<any> {
+    const abortController = new AbortController()
+    job.signal = abortController.signal
+    this.activeControllers.set(job.id, abortController)
+
     const lease = Number(job.opts.lease) > 0 ? Number(job.opts.lease) : this.queue.stalledThreshold
     const beatInterval = Math.max(100, Math.floor(lease / 3))
     let beatTimer: ReturnType<typeof setInterval> | null = setInterval(() => {
       job.heartbeat(job.leaseToken).then((alive) => {
-        if (!alive && beatTimer) {
-          clearInterval(beatTimer)
-          beatTimer = null
+        if (!alive) {
+          if (beatTimer) {
+            clearInterval(beatTimer)
+            beatTimer = null
+          }
+          abortController.abort(new Error(`Lease lost for job ${job.id}`))
         }
       }).catch((error) => {
         this.logger.warn(`Heartbeat for job ${job.id} failed: ${toError(error).message}`)
@@ -351,15 +416,17 @@ export class Worker<T = any> {
       if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
         const timeoutPromise = new Promise<never>((_, reject) => {
           timeoutHandle = setTimeout(() => {
-            reject(new JobTimeoutError(timeoutMs))
+            const timeoutErr = new JobTimeoutError(timeoutMs)
+            abortController.abort(timeoutErr)
+            reject(timeoutErr)
           }, timeoutMs)
           if (typeof timeoutHandle.unref === 'function') {
             timeoutHandle.unref()
           }
         })
-        return await Promise.race([this.handler(job), timeoutPromise])
+        return await Promise.race([this.handler(job, abortController.signal), timeoutPromise])
       }
-      return await this.handler(job)
+      return await this.handler(job, abortController.signal)
     }
     finally {
       if (beatTimer) {
@@ -374,19 +441,6 @@ export class Worker<T = any> {
   }
 
   /**
-   * Atomically promote due delayed jobs to waiting in bounded batches.
-   */
-  private async moveDelayedJobsToWaiting(): Promise<void> {
-    const now = Date.now()
-    await scriptLoader.execCommand(
-      this.queue.redisClient,
-      'promoteDelayed',
-      [this.queue.getKey('delayed'), this.queue.getKey('waiting')],
-      [now.toString(), '100'],
-    )
-  }
-
-  /**
    * Adjust the concurrency level dynamically.
    */
   adjustConcurrency(newConcurrency: number): void {
@@ -394,5 +448,8 @@ export class Worker<T = any> {
       throw new Error('Concurrency must be greater than 0')
     }
     this.concurrency = Math.floor(newConcurrency)
+    if (this.running && this.processing.size < this.concurrency) {
+      this.wake()
+    }
   }
 }
