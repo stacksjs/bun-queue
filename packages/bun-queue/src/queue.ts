@@ -3,7 +3,7 @@ import type { CronJobOptions } from './cron-scheduler'
 import type { JobContract } from './job-base'
 import type { JobProcessor } from './job-processor'
 import type { RateLimitResult } from './rate-limiter'
-import type { DeadLetterQueueOptions, JobOptions, JobStatus, QueueConfig, QueueConnectionConfig } from './types'
+import type { DeadLetterQueueOptions, JobOptions, JobStatus, LogLevel, QueueConfig } from './types'
 import { CleanupService } from './cleanup'
 import { scriptLoader } from './commands'
 import { config } from './config'
@@ -18,9 +18,17 @@ import { createLogger } from './logger'
 import { Metrics } from './metrics'
 import { RateLimiter } from './rate-limiter'
 import { StalledJobChecker } from './stalled-checker'
-import { generateId, getRedisClient, mergeOptions } from './utils'
+import {
+  generateId,
+  getRedisClient,
+  hasExternalClient,
+  mergeOptions,
+  normalizeHash,
+  scanKeys,
+  toError,
+} from './utils'
 import { WorkCoordinator } from './work-coordinator'
-import { Worker } from './worker'
+import { LockContentionError, Worker } from './worker'
 
 export class Queue<T = any> {
   name: string
@@ -28,6 +36,8 @@ export class Queue<T = any> {
   redisClient: RedisClient
   keyPrefix: string
   events: JobEvents
+  private readonly ownsRedisClient: boolean
+  private readonly logLevel: LogLevel
   private worker: Worker<T> | null = null
   private metrics: Metrics | null = null
   private cleanupService: CleanupService | null = null
@@ -44,90 +54,82 @@ export class Queue<T = any> {
   private leaderElection: LeaderElection | null = null
   private workCoordinator: WorkCoordinator | null = null
   private instanceId: string
-  private horizontalScalingEnabled: boolean = false
+  private horizontalScalingEnabled = false
   private initialization: Promise<void>
   private initializationError: Error | null = null
   private closed = false
-
-  // Enhanced job class functionality
   private jobProcessor: JobProcessor
+  private _horizontalScalingInterval: ReturnType<typeof setInterval> | null = null
 
-  constructor(name: string, options?: QueueConnectionConfig) {
+  constructor(name: string, options?: QueueConfig) {
     this.name = name
-    this.prefix = options?.prefix || config.prefix || 'queue'
+    this.prefix = options?.prefix ?? config.prefix ?? 'queue'
+    this.ownsRedisClient = !hasExternalClient(options)
     this.redisClient = getRedisClient(options)
     this.keyPrefix = `${this.prefix}:${this.name}`
     this.events = new JobEvents(name)
     this.defaultJobOptions = options?.defaultJobOptions
     this.instanceId = options?.horizontalScaling?.instanceId || generateId()
+    this.logLevel = options?.logLevel ?? config.logLevel ?? 'info'
 
-    // Initialize job processor for enhanced functionality
+    this.logger.setLevel(this.logLevel)
+
     this.jobProcessor = createJobProcessor({
-      logLevel: options?.logLevel,
+      logLevel: this.logLevel,
     })
 
-    // Set logger level if specified
-    if (options?.logLevel) {
-      this.logger.setLevel(options.logLevel)
-    }
-
-    // Initialize metrics if enabled
-    if (options?.metrics?.enabled || config.metrics?.enabled) {
-      this.metrics = new Metrics(this)
+    // Initialize metrics only when explicitly enabled (respecting `enabled: false`)
+    const metricsEnabled = options?.metrics?.enabled ?? config.metrics?.enabled ?? false
+    if (metricsEnabled) {
+      const collectInterval = options?.metrics?.collectInterval ?? config.metrics?.collectInterval ?? 30000
+      this.metrics = new Metrics(this, collectInterval)
       this.logger.debug(`Metrics enabled for queue ${name}`)
     }
 
-    // Initialize stalled job checker
-    const stalledJobCheckInterval = options?.stalledJobCheckInterval || config.stalledJobCheckInterval
-    const maxStalledJobRetries = options?.maxStalledJobRetries || config.maxStalledJobRetries
-    this.stalledThreshold = options?.stalledThreshold || config.stalledThreshold || 30000
+    // Initialize stalled job checker (respecting `0` to disable)
+    const stalledJobCheckInterval = options?.stalledJobCheckInterval ?? config.stalledJobCheckInterval
+    const maxStalledJobRetries = options?.maxStalledJobRetries ?? config.maxStalledJobRetries ?? 3
+    this.stalledThreshold = options?.stalledThreshold ?? config.stalledThreshold ?? 30000
 
-    if (stalledJobCheckInterval) {
-      this.stalledChecker = new StalledJobChecker(this, stalledJobCheckInterval, maxStalledJobRetries)
+    if (stalledJobCheckInterval && stalledJobCheckInterval > 0) {
+      this.stalledChecker = new StalledJobChecker(this, stalledJobCheckInterval, maxStalledJobRetries, this.logLevel)
     }
 
-    // Initialize rate limiter if provided
     if (options?.limiter) {
       this.limiter = new RateLimiter(this, options.limiter)
       this.logger.debug(`Rate limiter configured for queue ${name}`)
     }
 
-    // Initialize distributed lock for job processing
+    // Scope distributed lock prefix to this queue so custom jobIds never collide across queues
     if (options?.distributedLock !== false) {
-      this.lock = new DistributedLock(this.redisClient, `${this.prefix}:lock`)
+      this.lock = new DistributedLock(this.redisClient, `${this.keyPrefix}:lock`)
       this.logger.debug(`Distributed lock system initialized for queue ${name}`)
     }
 
-    // Initialize cron scheduler
     this.cronScheduler = new CronScheduler(this)
     this.logger.debug(`Cron scheduler initialized for queue ${name}`)
 
     this.defaultDeadLetterOptions = options?.defaultDeadLetterOptions
-
-    // Initialize dead letter queue if enabled by default
     if (options?.defaultDeadLetterOptions?.enabled) {
       this.deadLetterQueue = new DeadLetterQueue<T>(this, options.defaultDeadLetterOptions)
       this.logger.debug(`Dead letter queue initialized for queue ${name}`)
     }
 
-    // Initialize horizontal scaling if enabled
     if (options?.horizontalScaling?.enabled) {
       this.horizontalScalingEnabled = true
       this.initializeHorizontalScaling(options)
     }
 
-    // Initialization is observable and awaited by health checks, job writes,
-    // and close(). This prevents a late script load from racing shutdown.
     this.initialization = this.init()
   }
 
-  /**
-   * Initialize horizontal scaling components
-   */
+  getLogLevel(): LogLevel {
+    return this.logLevel
+  }
+
   private initializeHorizontalScaling(options: QueueConfig): void {
     const hsOptions = options.horizontalScaling || {}
 
-    // Initialize leader election
     this.leaderElection = new LeaderElection(this.redisClient, {
       keyPrefix: `${this.prefix}:${this.name}:leader`,
       instanceId: this.instanceId,
@@ -138,50 +140,45 @@ export class Queue<T = any> {
       onLeaderChanged: leaderId => this.handleLeaderChanged(leaderId),
     })
 
-    // Initialize work coordinator
     this.workCoordinator = new WorkCoordinator(this.redisClient, {
       keyPrefix: hsOptions.workCoordination?.keyPrefix || `${this.prefix}:${this.name}:coordinator`,
       instanceId: this.instanceId,
       pollInterval: hsOptions.workCoordination?.pollInterval,
-      jobsPerWorker: hsOptions.jobsPerWorker || 10,
-      maxWorkersPerInstance: hsOptions.maxWorkersPerInstance || 10,
+      jobsPerWorker: hsOptions.jobsPerWorker ?? 10,
+      maxWorkersPerInstance: hsOptions.maxWorkersPerInstance ?? 10,
+      isLeader: () => this.isLeader(),
+      getPendingJobCount: async () => {
+        const counts = await this.getJobCounts()
+        return counts.waiting + counts.active + counts.delayed
+      },
     })
 
     this.logger.info(`Horizontal scaling initialized for queue ${this.name} with instance ID ${this.instanceId}`)
   }
 
-  /**
-   * Handler for when this instance becomes the leader
-   */
   private handleBecomeLeader(): void {
     this.logger.info(`Instance ${this.instanceId} became the leader for queue ${this.name}`)
-    // The leader typically handles distributed tasks like:
-    // - Moving delayed jobs to ready queue
-    // - Cleaning up stale jobs
-    // - Any other cluster-wide administrative tasks
+    if (!this.cleanupService && !this.closed) {
+      this.cleanupService = new CleanupService(this)
+      this.cleanupService.start()
+    }
   }
 
-  /**
-   * Handler for when this instance loses leadership
-   */
   private handleLeadershipLost(): void {
     this.logger.info(`Instance ${this.instanceId} lost leadership for queue ${this.name}`)
+    if (this.horizontalScalingEnabled && this.cleanupService) {
+      void this.cleanupService.stop()
+      this.cleanupService = null
+    }
   }
 
-  /**
-   * Handler for when the leader changes
-   */
   private handleLeaderChanged(leaderId: string): void {
     this.logger.info(`Leader changed to ${leaderId} for queue ${this.name}`)
   }
 
-  /**
-   * Initialize the queue by loading scripts
-   */
   private async init(): Promise<void> {
     try {
-      const commandsDir = `${import.meta.dir}/commands`
-      await scriptLoader.load(this.redisClient, commandsDir)
+      await scriptLoader.load(this.redisClient)
       if (this.closed) return
       if (this.stalledChecker) {
         this.stalledChecker.start()
@@ -191,114 +188,134 @@ export class Queue<T = any> {
       this.logger.info(`Queue ${this.name} initialized successfully`)
     }
     catch (err) {
-      this.initializationError = err as Error
+      this.initializationError = toError(err)
       this.logger.error(`Error initializing queue ${this.name}: ${this.initializationError.message}`)
       this.events.emitError(this.initializationError)
     }
   }
 
-  private async ensureReady(): Promise<void> {
+  async ensureReady(): Promise<void> {
     await this.initialization
     if (this.initializationError) throw this.initializationError
     if (this.closed) throw new Error(`Queue ${this.name} is closed`)
   }
 
   /**
-   * Add a job to the queue with rate limiting support
+   * Add a job to the queue with rate limiting, dependency tracking, and FIFO/LIFO ordering.
    */
   async add(data: T, options?: JobOptions): Promise<Job<T>> {
+    return this.addInternal(data, options, true)
+  }
+
+  /**
+   * Store a job in Redis without enqueuing onto `waiting` or `delayed` (used by BatchProcessor
+   * so normal queue workers do not double-process batch jobs).
+   */
+  async addBatchJob(data: T, options?: JobOptions): Promise<Job<T>> {
+    return this.addInternal(data, options, false)
+  }
+
+  private async addInternal(data: T, options: JobOptions | undefined, enqueue: boolean): Promise<Job<T>> {
     try {
       await this.ensureReady()
-      // Check rate limit if configured
-      if (this.limiter) {
-        // If we have keyPrefix in the limiter, check rate limit based on data
+
+      const opts = mergeOptions(options, this.defaultJobOptions)
+
+      // Check rate limit if configured; delay instead of recursing infinitely
+      if (this.limiter && enqueue) {
         const limiterResult = await this.limiter.check(data)
-
         if (limiterResult.limited) {
-          this.logger.warn(`Rate limit exceeded, retrying in ${limiterResult.resetIn}ms`)
-
-          // If rate limited, add to delayed queue with the reset time
-          const opts = {
-            ...this.defaultJobOptions,
-            ...options,
-            delay: limiterResult.resetIn,
-          }
-
-          return this.add(data, opts)
+          this.logger.warn(`Rate limit exceeded, delaying job by ${limiterResult.resetIn}ms`)
+          const rateDelay = Math.max(limiterResult.resetIn, 1)
+          opts.delay = Math.max(opts.delay ?? 0, rateDelay)
         }
       }
 
-      const opts = mergeOptions(options)
       const jobId = opts.jobId || generateId()
       const timestamp = Date.now()
-
-      // Store the job
       const jobKey = this.getJobKey(jobId)
 
-      // Check if we have dependencies
+      // Deduplicate explicit jobId if an active/existing job with that ID already exists
+      if (opts.jobId) {
+        const alreadyExists = await this.redisClient.exists(jobKey)
+        if (alreadyExists) {
+          const existing = await this.getJob(jobId)
+          if (existing) {
+            return existing
+          }
+        }
+      }
+
       const dependencies = opts.dependsOn
         ? (Array.isArray(opts.dependsOn) ? opts.dependsOn : [opts.dependsOn])
         : undefined
 
-      // --- Pre-check dependencies BEFORE starting transaction ---
-      let hasPendingDependency = false
-      if (dependencies && dependencies.length > 0) {
-        for (const depId of dependencies) {
-          const depJob = await this.getJob(depId)
-          if (!depJob) {
-            this.logger.warn(`Dependency job ${depId} does not exist for job ${jobId}`)
-          }
-          else if (!depJob.finishedOn) {
-            hasPendingDependency = true
-          }
-        }
-      }
+      const serializedData = JSON.stringify(data === undefined ? null : data)
+      const serializedOpts = JSON.stringify(opts)
+      const delayMs = opts.delay && opts.delay > 0 ? opts.delay : 0
 
-      // --- Store job data ---
-      await this.redisClient.send('HMSET', [
-        jobKey,
+      // Store job hash using HSET (avoiding deprecated HMSET)
+      const fields: string[] = [
         'id',
         jobId,
         'name',
         this.name,
         'data',
-        JSON.stringify(data),
+        serializedData,
         'timestamp',
         timestamp.toString(),
         'delay',
-        (opts.delay || 0).toString(),
+        delayMs.toString(),
         'opts',
-        JSON.stringify(opts),
+        serializedOpts,
         'attemptsMade',
+        '0',
+        'stalledCount',
         '0',
         'progress',
         '0',
-      ])
-
-      // Store dependency metadata
+      ]
       if (dependencies && dependencies.length > 0) {
-        await this.redisClient.send('HSET', [
-          jobKey,
-          'dependencies',
-          JSON.stringify(dependencies),
-        ])
+        fields.push('dependencies', JSON.stringify(dependencies))
+      }
 
-        // Register this job as a dependent of each dependency
+      await this.redisClient.send('HSET', [jobKey, ...fields])
+
+      // Register as dependent BEFORE checking completion to eliminate lost-wakeup races
+      let hasPendingDependency = false
+      if (enqueue && dependencies && dependencies.length > 0) {
+        await this.redisClient.send('SADD', [this.getKey('dependency-wait'), jobId])
+
         for (const depId of dependencies) {
           const dependentKey = `${this.getJobKey(depId)}:dependents`
           await this.redisClient.send('SADD', [dependentKey, jobId])
         }
 
-        if (hasPendingDependency) {
-          // Wait in dependency queue until dependencies complete
-          await this.redisClient.send('SADD', [this.getKey('dependency-wait'), jobId])
+        for (const depId of dependencies) {
+          const depJob = await this.getJob(depId)
+          if (!depJob) {
+            this.logger.warn(`Dependency job ${depId} does not exist for job ${jobId}`)
+          }
+          else if (!depJob.finishedOn || depJob.failedReason) {
+            hasPendingDependency = true
+            break
+          }
+        }
+
+        if (!hasPendingDependency) {
+          // All dependencies already succeeded — unblock atomically
+          const processAt = delayMs > 0 ? timestamp + delayMs : 0
+          await scriptLoader.execCommand(
+            this.redisClient,
+            'unblockDependent',
+            [this.getKey('dependency-wait'), this.getKey('waiting'), this.getKey('delayed')],
+            [jobId, processAt.toString(), opts.lifo ? '1' : '0'],
+          )
         }
       }
-
-      // Only add to waiting/delayed if no pending dependencies
-      if (!hasPendingDependency) {
-        if (opts.delay && opts.delay > 0) {
-          const processAt = timestamp + opts.delay
+      else if (enqueue) {
+        if (delayMs > 0) {
+          const processAt = timestamp + delayMs
           await this.redisClient.send('ZADD', [
             this.getKey('delayed'),
             processAt.toString(),
@@ -306,316 +323,357 @@ export class Queue<T = any> {
           ])
         }
         else {
-          const pushCmd = opts.lifo ? 'RPUSH' : 'LPUSH'
+          // FIFO uses RPUSH + LPOP; LIFO uses LPUSH + LPOP
+          const pushCmd = opts.lifo ? 'LPUSH' : 'RPUSH'
           await this.redisClient.send(pushCmd, [this.getKey('waiting'), jobId])
         }
       }
 
+      // Construct Job in memory without an extra HGETALL round-trip
       const job = new Job<T>(this, jobId)
-      await job.refresh()
+      job.name = this.name
+      job.data = data
+      job.opts = opts
+      job.delay = delayMs
+      job.timestamp = timestamp
+      job.dependencies = dependencies ? [...dependencies] : []
 
-      // Emit events
       this.events.emitJobAdded(jobId, this.name)
       if (this.metrics) {
         this.metrics.trackJobAdded()
       }
-      if (opts.delay && opts.delay > 0 && !hasPendingDependency) {
-        this.events.emitJobDelayed(jobId, opts.delay)
+      if (enqueue && delayMs > 0 && !hasPendingDependency) {
+        this.events.emitJobDelayed(jobId, delayMs)
       }
 
       return job
     }
     catch (err) {
-      this.logger.error(`Error adding job to queue ${this.name}: ${(err as Error).message}`)
-      this.events.emitError(err as Error)
-      throw err
+      const error = toError(err)
+      this.logger.error(`Error adding job to queue ${this.name}: ${error.message}`)
+      this.events.emitError(error)
+      throw error
     }
   }
 
   /**
-   * Process jobs with a handler function
+   * Internal callback invoked by Worker when a job succeeds (for metrics & recurring cron/repeat jobs).
+   */
+  async onJobCompleted(job: Job<T>): Promise<void> {
+    this.metrics?.trackJobCompleted()
+    if (job.opts.repeat && this.cronScheduler) {
+      await this.cronScheduler.scheduleNextOccurrence(job)
+    }
+  }
+
+  /**
+   * Internal callback invoked by Worker when a job terminates as failed.
+   */
+  async onJobFailed(_job: Job<T>): Promise<void> {
+    this.metrics?.trackJobFailed()
+  }
+
+  /**
+   * Process jobs with a handler function.
    */
   process(concurrency: number, handler: (job: Job<T>) => Promise<any>): void {
+    if (this.closed) {
+      throw new Error(`Cannot start processing on closed queue ${this.name}`)
+    }
+
     if (this.horizontalScalingEnabled && this.workCoordinator) {
-      // In horizontal scaling mode, we need to start the leader election and work coordinator
       this.logger.info(`Starting horizontal scaling for queue ${this.name}`)
-      this.startHorizontalScaling(concurrency, handler)
+      this.startHorizontalScaling(concurrency, handler).catch((err) => {
+        const error = toError(err)
+        this.logger.error(`Error starting horizontal scaling for queue ${this.name}: ${error.message}`)
+        this.events.emitError(error)
+      })
     }
     else {
-      // Traditional single instance mode
       this.startWorker(concurrency, handler)
     }
   }
 
-  /**
-   * Start processing in horizontal scaling mode
-   */
   private async startHorizontalScaling(concurrency: number, handler: (job: Job<T>) => Promise<any>): Promise<void> {
+    await this.ensureReady()
     if (!this.leaderElection || !this.workCoordinator) {
       throw new Error('Horizontal scaling components not initialized')
     }
 
-    // Start leader election
-    await this.leaderElection.start()
+    if (this._horizontalScalingInterval) {
+      clearInterval(this._horizontalScalingInterval)
+      this._horizontalScalingInterval = null
+    }
 
-    // Start work coordinator
+    await this.leaderElection.start()
     await this.workCoordinator.start()
 
-    // Start worker with the initial concurrency, this will be dynamically adjusted
     this.startWorker(concurrency, handler)
 
-    // Set up a periodic check to adjust worker concurrency based on the coordinator
     const adjustWorkerInterval = setInterval(() => {
       if (!this.workCoordinator || !this.worker)
         return
 
-      const targetWorkers = this.workCoordinator.getWorkerCount()
+      const targetWorkers = Math.max(1, this.workCoordinator.getWorkerCount())
       if (targetWorkers !== this.worker.concurrency) {
         this.worker.adjustConcurrency(targetWorkers)
         this.logger.info(`Adjusted worker concurrency to ${targetWorkers} for queue ${this.name}`)
       }
-    }, 5000) // Check every 5 seconds
+    }, 5000)
 
-    // Store the interval reference for cleanup
+    if (typeof adjustWorkerInterval.unref === 'function') {
+      adjustWorkerInterval.unref()
+    }
+
     this._horizontalScalingInterval = adjustWorkerInterval
   }
 
-  /**
-   * Start a worker in traditional mode
-   */
   private startWorker(concurrency: number, handler: (job: Job<T>) => Promise<any>): void {
+    if (this.worker) {
+      void this.worker.stop()
+      this.worker = null
+    }
+
     this.worker = new Worker<T>(this, concurrency, handler)
     this.worker.start()
     this.logger.info(`Started worker for queue ${this.name} with concurrency ${concurrency}`)
 
-    // Initialize cleanup service if not already done
-    if (!this.cleanupService) {
+    if (!this.cleanupService && (!this.horizontalScalingEnabled || this.isLeader())) {
       this.cleanupService = new CleanupService(this)
       this.cleanupService.start()
       this.logger.debug(`Cleanup service started for queue ${this.name}`)
     }
   }
 
-  // Store interval for horizontal scaling
-  private _horizontalScalingInterval: NodeJS.Timeout | null = null
-
   /**
-   * Stop processing jobs
+   * Stop processing jobs and release owned resources cleanly.
    */
   async close(): Promise<void> {
+    this.closed = true
+
     try {
-      this.closed = true
       await this.initialization
-      // Stop horizontal scaling components if enabled
-      if (this.horizontalScalingEnabled) {
-        if (this._horizontalScalingInterval) {
-          clearInterval(this._horizontalScalingInterval)
-          this._horizontalScalingInterval = null
-        }
-
-        if (this.leaderElection) {
-          await this.leaderElection.stop()
-        }
-
-        if (this.workCoordinator) {
-          await this.workCoordinator.stop()
-        }
-      }
-
-      if (this.worker) {
-        await this.worker.stop()
-        this.worker = null
-      }
-
-      if (this.cleanupService) {
-        this.cleanupService.stop()
-        this.cleanupService = null
-      }
-
-      if (this.metrics) {
-        this.metrics.stop()
-        this.metrics = null
-      }
-
-      if (this.stalledChecker) {
-        this.stalledChecker.stop()
-        this.stalledChecker = null
-      }
-
-      if (this.redisClient.connected) this.redisClient.close()
-      this.logger.info(`Queue ${this.name} closed`)
     }
-    catch (err) {
-      this.logger.error(`Error closing queue ${this.name}: ${(err as Error).message}`)
+    catch {
+      // Initialization failure already recorded; continue tearing down
     }
+
+    if (this._horizontalScalingInterval) {
+      clearInterval(this._horizontalScalingInterval)
+      this._horizontalScalingInterval = null
+    }
+
+    const tasks: Promise<unknown>[] = []
+
+    if (this.horizontalScalingEnabled) {
+      if (this.leaderElection) {
+        tasks.push(this.leaderElection.stop())
+      }
+      if (this.workCoordinator) {
+        tasks.push(this.workCoordinator.stop())
+      }
+    }
+
+    if (this.worker) {
+      const worker = this.worker
+      this.worker = null
+      tasks.push(worker.stop())
+    }
+
+    if (this.cleanupService) {
+      const cleanup = this.cleanupService
+      this.cleanupService = null
+      tasks.push(cleanup.stop())
+    }
+
+    if (this.metrics) {
+      this.metrics.stop()
+      this.metrics = null
+    }
+
+    if (this.stalledChecker) {
+      const checker = this.stalledChecker
+      this.stalledChecker = null
+      tasks.push(checker.stop())
+    }
+
+    if (this.cronScheduler) {
+      this.cronScheduler.stopAll()
+    }
+
+    const results = await Promise.allSettled(tasks)
+    for (const r of results) {
+      if (r.status === 'rejected') {
+        this.logger.error(`Error during shutdown of queue ${this.name}: ${toError(r.reason).message}`)
+      }
+    }
+
+    this.events.removeAllListeners()
+
+    if (this.ownsRedisClient) {
+      try {
+        this.redisClient.close()
+      }
+      catch {
+        // Ignore already-closed client errors
+      }
+    }
+
+    this.logger.info(`Queue ${this.name} closed`)
   }
 
-  /**
-   * Get the instance ID for this queue
-   */
   getInstanceId(): string {
     return this.instanceId
   }
 
-  /**
-   * Get information about all instances in the horizontal scaling cluster
-   */
   async getClusterInfo(): Promise<Record<string, any> | null> {
     if (!this.horizontalScalingEnabled || !this.workCoordinator) {
       return null
     }
 
     try {
-      const instances = await this.workCoordinator.getInstanceStatistics()
-      return instances
+      return await this.workCoordinator.getInstanceStatistics()
     }
     catch (err) {
-      this.logger.error(`Error getting cluster info: ${(err as Error).message}`)
+      this.logger.error(`Error getting cluster info: ${toError(err).message}`)
       return null
     }
   }
 
-  /**
-   * Check if this instance is the leader in the cluster
-   */
   isLeader(): boolean {
     if (!this.horizontalScalingEnabled || !this.leaderElection) {
-      return true // In non-clustered mode, the instance is always the "leader"
+      return true
     }
-
     return this.leaderElection.isCurrentLeader()
   }
 
-  /**
-   * Get the ID of the current leader
-   */
   async getLeaderId(): Promise<string | null> {
     if (!this.horizontalScalingEnabled || !this.leaderElection) {
-      return this.instanceId // In non-clustered mode, the instance is always the "leader"
+      return this.instanceId
     }
-
     return this.leaderElection.getCurrentLeader()
   }
 
   /**
-   * Get a job by id
+   * Get a job by ID using a single HGETALL round-trip.
    */
   async getJob(jobId: string): Promise<Job<T> | null> {
     try {
       const jobKey = this.getJobKey(jobId)
-      const exists = await this.redisClient.exists(jobKey)
-
-      if (!exists) {
+      const raw = await this.redisClient.send('HGETALL', [jobKey])
+      const jobObj = normalizeHash(raw)
+      if (!jobObj) {
         return null
       }
 
       const job = new Job<T>(this, jobId)
-      await job.refresh()
+      if (!job.hydrateFromHash(jobObj)) {
+        return null
+      }
       return job
     }
     catch (err) {
-      this.logger.error(`Error getting job ${jobId} from queue ${this.name}: ${(err as Error).message}`)
+      this.logger.error(`Error getting job ${jobId} from queue ${this.name}: ${toError(err).message}`)
       return null
     }
   }
 
   /**
-   * Pause the queue
+   * Pause the entire queue (uses dedicated `:meta:paused` flag key, never colliding with per-job paused list).
    */
   async pause(): Promise<void> {
-    await this.redisClient.set(this.getKey('paused'), '1')
+    await this.ensureReady()
+    await this.redisClient.set(this.getKey('meta:paused'), '1')
     this.logger.info(`Queue ${this.name} paused`)
   }
 
   /**
-   * Resume the queue
+   * Resume the entire queue.
    */
   async resume(): Promise<void> {
-    await this.redisClient.del(this.getKey('paused'))
+    await this.ensureReady()
+    await this.redisClient.del(this.getKey('meta:paused'))
     this.logger.info(`Queue ${this.name} resumed`)
   }
 
   /**
-   * Remove a job from the queue
+   * Check whether the queue is currently paused.
    */
-  async removeJob(jobId: string): Promise<void> {
-    try {
-      const jobKey = this.getJobKey(jobId)
-
-      // Get job data first to check for dependencies
-      const job = await this.getJob(jobId)
-      if (!job) {
-        return
-      }
-
-      // Remove from all possible lists
-      const statusLists = ['active', 'waiting', 'completed', 'failed', 'dependency-wait']
-      for (const list of statusLists) {
-        await this.redisClient.send('LREM', [this.getKey(list), '0', jobId])
-        // Also remove from sets
-        await this.redisClient.send('SREM', [this.getKey(list), jobId])
-      }
-
-      // Remove from delayed set
-      await this.redisClient.send('ZREM', [this.getKey('delayed'), jobId])
-
-      // Remove dependent jobs link
-      const dependentKey = `${jobKey}:dependents`
-      const dependents = await this.redisClient.send('SMEMBERS', [dependentKey])
-
-      if (dependents && dependents.length > 0) {
-        // Process dependent jobs, they might be ready to move to waiting now
-        for (const depJobId of dependents) {
-          // Check if all dependencies of this dependent job are completed
-          const depJob = await this.getJob(depJobId)
-          if (depJob && depJob.dependencies) {
-            // Check if all remaining dependencies are completed
-            let allDependenciesCompleted = true
-            for (const dependency of depJob.dependencies) {
-              if (dependency !== jobId) { // Skip the one we're removing
-                const depJob = await this.getJob(dependency)
-                if (depJob && !depJob.finishedOn) {
-                  allDependenciesCompleted = false
-                  break
-                }
-              }
-            }
-
-            if (allDependenciesCompleted) {
-              // All dependencies are now completed, move to waiting
-              await this.redisClient.send('SREM', [this.getKey('dependency-wait'), depJobId])
-              await this.redisClient.send('LPUSH', [this.getKey('waiting'), depJobId])
-              this.logger.debug(`Job ${depJobId} dependencies met, moved to waiting`)
-            }
-          }
-        }
-      }
-
-      // Remove the job hash and the dependent key
-      await this.redisClient.send('DEL', [jobKey, dependentKey])
-
-      // Emit event
-      this.events.emitJobRemoved(jobId)
-      this.logger.debug(`Job ${jobId} removed from queue ${this.name}`)
-    }
-    catch (err) {
-      this.logger.error(`Error removing job ${jobId} from queue ${this.name}: ${(err as Error).message}`)
-    }
+  async isPaused(): Promise<boolean> {
+    const exists = await this.redisClient.exists(this.getKey('meta:paused'))
+    return Boolean(exists)
   }
 
   /**
-   * Get metrics data
+   * Atomically remove a job from all state collections without WRONGTYPE errors.
    */
+  async removeJob(jobId: string): Promise<void> {
+    await this.ensureReady()
+    const jobKey = this.getJobKey(jobId)
+    const dependentKey = `${jobKey}:dependents`
+
+    const dependents = await scriptLoader.execCommand(
+      this.redisClient,
+      'removeJob',
+      [
+        this.getKey('active'),
+        this.getKey('waiting'),
+        this.getKey('completed'),
+        this.getKey('failed'),
+        this.getKey('paused'),
+        this.getKey('delayed'),
+        this.getKey('dependency-wait'),
+        jobKey,
+        dependentKey,
+        this.getKey('active-leases'),
+      ],
+      [jobId],
+    ) as string[]
+
+    if (Array.isArray(dependents) && dependents.length > 0) {
+      for (const depJobId of dependents) {
+        const dependentJob = await this.getJob(depJobId)
+        if (!dependentJob || !dependentJob.dependencies?.length) {
+          continue
+        }
+
+        let allRemainingSucceeded = true
+        for (const dependencyId of dependentJob.dependencies) {
+          if (dependencyId === jobId) continue
+          const prereq = await this.getJob(dependencyId)
+          if (prereq && (!prereq.finishedOn || prereq.failedReason)) {
+            allRemainingSucceeded = false
+            break
+          }
+        }
+
+        if (allRemainingSucceeded) {
+          const processAt = dependentJob.opts.delay && dependentJob.opts.delay > 0
+            ? Date.now() + dependentJob.opts.delay
+            : 0
+          await scriptLoader.execCommand(
+            this.redisClient,
+            'unblockDependent',
+            [this.getKey('dependency-wait'), this.getKey('waiting'), this.getKey('delayed')],
+            [depJobId, processAt.toString(), dependentJob.opts.lifo ? '1' : '0'],
+          )
+        }
+      }
+    }
+
+    this.events.emitJobRemoved(jobId)
+    this.logger.debug(`Job ${jobId} removed from queue ${this.name}`)
+  }
+
   async getMetrics(): Promise<any> {
     if (!this.metrics) {
       return null
     }
-
-    return await this.metrics.getMetrics()
+    return this.metrics.getMetrics()
   }
 
   /**
-   * Get jobs by status
+   * Get jobs by status with concurrent batch hydration.
    */
   async getJobs(status: JobStatus, start = 0, end = -1): Promise<Job<T>[]> {
     try {
@@ -627,7 +685,7 @@ export class Queue<T = any> {
           start.toString(),
           end.toString(),
         ])
-        jobIds = jobs as string[]
+        jobIds = (jobs as string[]) || []
       }
       else {
         const jobs = await this.redisClient.send('LRANGE', [
@@ -635,53 +693,57 @@ export class Queue<T = any> {
           start.toString(),
           end.toString(),
         ])
-        jobIds = jobs as string[]
+        jobIds = (jobs as string[]) || []
       }
 
-      const result: Job<T>[] = []
+      if (jobIds.length === 0) return []
 
-      for (const jobId of jobIds) {
-        const job = await this.getJob(jobId)
-        if (job) {
-          result.push(job)
+      // Hydrate in parallel chunks of 50 to minimize latency while bounding memory
+      const result: Job<T>[] = []
+      const chunkSize = 50
+      for (let i = 0; i < jobIds.length; i += chunkSize) {
+        const chunk = jobIds.slice(i, i + chunkSize)
+        const hydrated = await Promise.all(chunk.map(id => this.getJob(id)))
+        for (const job of hydrated) {
+          if (job) result.push(job)
         }
       }
 
       return result
     }
     catch (err) {
-      this.logger.error(`Error getting jobs with status ${status} from queue ${this.name}: ${(err as Error).message}`)
+      this.logger.error(`Error getting jobs with status ${status} from queue ${this.name}: ${toError(err).message}`)
       return []
     }
   }
 
   /**
-   * Get job counts
+   * Get job counts across all statuses in parallel.
    */
   async getJobCounts(): Promise<Record<JobStatus, number>> {
     try {
-      const statuses: JobStatus[] = ['waiting', 'active', 'completed', 'failed', 'delayed', 'paused']
-      const counts: Record<JobStatus, number> = {} as Record<JobStatus, number>
+      const [waiting, active, completed, failed, delayed, pausedList, pausedFlag] = await Promise.all([
+        this.redisClient.send('LLEN', [this.getKey('waiting')]),
+        this.redisClient.send('LLEN', [this.getKey('active')]),
+        this.redisClient.send('LLEN', [this.getKey('completed')]),
+        this.redisClient.send('LLEN', [this.getKey('failed')]),
+        this.redisClient.send('ZCARD', [this.getKey('delayed')]),
+        this.redisClient.send('LLEN', [this.getKey('paused')]),
+        this.redisClient.exists(this.getKey('meta:paused')),
+      ])
 
-      for (const status of statuses) {
-        let count = 0
-        if (status === 'delayed') {
-          count = await this.redisClient.send('ZCARD', [this.getKey(status)]) as number
-        }
-        else if (status === 'paused') {
-          const exists = await this.redisClient.exists(this.getKey(status))
-          count = exists ? 1 : 0
-        }
-        else {
-          count = await this.redisClient.send('LLEN', [this.getKey(status)]) as number
-        }
-        counts[status] = count
+      const pausedJobs = Number(pausedList) || 0
+      return {
+        waiting: Number(waiting) || 0,
+        active: Number(active) || 0,
+        completed: Number(completed) || 0,
+        failed: Number(failed) || 0,
+        delayed: Number(delayed) || 0,
+        paused: pausedJobs > 0 ? pausedJobs : (pausedFlag ? 1 : 0),
       }
-
-      return counts
     }
     catch (err) {
-      this.logger.error(`Error getting job counts for queue ${this.name}: ${(err as Error).message}`)
+      this.logger.error(`Error getting job counts for queue ${this.name}: ${toError(err).message}`)
       return {
         waiting: 0,
         active: 0,
@@ -694,26 +756,26 @@ export class Queue<T = any> {
   }
 
   /**
-   * Clear all jobs from the queue
+   * Clear all jobs from the queue using non-blocking SCAN + chunked UNLINK.
    */
   async empty(): Promise<void> {
-    try {
-      const keys = await this.redisClient.keys(`${this.keyPrefix}:*`)
+    await this.ensureReady()
+    const keys = await scanKeys(this.redisClient, `${this.keyPrefix}:*`)
 
-      if (keys.length) {
-        await this.redisClient.send('DEL', keys)
+    const chunkSize = 200
+    for (let i = 0; i < keys.length; i += chunkSize) {
+      const batch = keys.slice(i, i + chunkSize)
+      try {
+        await this.redisClient.send('UNLINK', batch)
       }
+      catch {
+        await this.redisClient.send('DEL', batch)
+      }
+    }
 
-      this.logger.info(`Queue ${this.name} emptied`)
-    }
-    catch (err) {
-      this.logger.error(`Error emptying queue ${this.name}: ${(err as Error).message}`)
-    }
+    this.logger.info(`Queue ${this.name} emptied`)
   }
 
-  /**
-   * Check Redis connection health
-   */
   async ping(): Promise<boolean> {
     try {
       await this.ensureReady()
@@ -721,43 +783,32 @@ export class Queue<T = any> {
       return response === 'PONG'
     }
     catch (error) {
-      this.logger.error(`Connection error: ${(error as Error).message}`)
+      this.logger.error(`Connection error: ${toError(error).message}`)
       return false
     }
   }
 
-  /**
-   * Convert key name to prefixed key
-   */
   getKey(name: string): string {
     return `${this.keyPrefix}:${name}`
   }
 
-  /**
-   * Get the job key
-   */
   getJobKey(jobId: string): string {
     return `${this.keyPrefix}:job:${jobId}`
   }
 
   /**
-   * Check if the queue is rate limited for a specific key
+   * Check whether the queue is currently rate limited (read-only peek; does not consume a token).
    */
   async isRateLimited(key?: string, data?: T): Promise<{ limited: boolean, resetIn: number }> {
     if (!this.limiter) {
       return { limited: false, resetIn: 0 }
     }
 
-    let result: RateLimitResult
+    await this.ensureReady()
 
-    if (key) {
-      // Use explicit key if provided
-      result = await this.limiter.checkByKey(key)
-    }
-    else {
-      // Use data with keyPrefix from limiter options
-      result = await this.limiter.check(data)
-    }
+    const result: RateLimitResult = key
+      ? await this.limiter.peekByKey(key)
+      : await this.limiter.peek(data)
 
     return {
       limited: result.limited,
@@ -766,75 +817,57 @@ export class Queue<T = any> {
   }
 
   /**
-   * Process a job with a distributed lock to prevent race conditions
-   * @param jobId The job ID
-   * @param handler The processing function
+   * Process a job with a distributed lock scoped to this queue and aligned with its lease.
    */
   async processJobWithLock(jobId: string, handler: (job: Job<T>) => Promise<any>): Promise<any> {
-    // If locks are disabled, just process the job directly
+    const job = await this.getJob(jobId)
+    if (!job) return null
+
     if (!this.lock) {
-      const job = await this.getJob(jobId)
-      if (!job)
-        return null
       return handler(job)
     }
 
-    // Get a lock for this specific job
     const lockResource = `job:${jobId}`
+    const duration = Number(job.opts.lease) > 0 ? Number(job.opts.lease) : this.stalledThreshold
+
+    const token = await this.lock.acquire(lockResource, {
+      duration,
+      retries: 3,
+      retryDelay: 100,
+    })
+
+    if (!token) {
+      throw new LockContentionError(jobId)
+    }
 
     try {
-      // Try to get the lock with a reasonable timeout and retries
-      return await this.lock.withLock(lockResource, async () => {
-        // Now we have the lock, fetch the job and process it
-        const job = await this.getJob(jobId)
-        if (!job)
-          return null
-
-        // Process the job with the lock held
-        this.logger.debug(`Processing job ${jobId} with distributed lock`)
-        return handler(job)
-      }, {
-        duration: 30000, // 30 second lock
-        retries: 3, // Try 3 times to get the lock
-        retryDelay: 200, // 200ms between retries
-      })
+      this.logger.debug(`Processing job ${jobId} with distributed lock`)
+      return await handler(job)
     }
-    catch (error) {
-      this.logger.error(`Failed to acquire lock for job ${jobId}: ${(error as Error).message}`)
-      throw error
+    finally {
+      await this.lock.release(lockResource, token).catch((err) => {
+        this.logger.warn(`Failed to release lock for job ${jobId}: ${toError(err).message}`)
+      })
     }
   }
 
-  /**
-   * Get the distributed lock instance
-   */
   getLock(): DistributedLock | null {
     return this.lock
   }
 
-  /**
-   * Schedule a recurring job using cron syntax
-   * @param options Cron job options including the cron expression
-   * @returns The scheduled job ID
-   */
   async scheduleCron(options: CronJobOptions): Promise<string> {
+    await this.ensureReady()
     if (!this.cronScheduler) {
       throw new Error('Cron scheduler not initialized')
     }
-
     return this.cronScheduler.schedule(options)
   }
 
-  /**
-   * Unschedule a cron job
-   * @param jobId The ID of the job to unschedule
-   * @returns True if successfully unscheduled
-   */
   async unscheduleCron(jobId: string): Promise<boolean> {
+    await this.ensureReady()
     if (!this.cronScheduler) {
       throw new Error('Cron scheduler not initialized')
     }
-
     return this.cronScheduler.unschedule(jobId)
   }
 
@@ -845,254 +878,195 @@ export class Queue<T = any> {
     return this.deadLetterQueue
   }
 
-  /**
-   * Get default dead letter queue options
-   */
   getDefaultDeadLetterOptions(): DeadLetterQueueOptions | undefined {
     return this.defaultDeadLetterOptions
   }
 
-  /**
-   * Move a job to the dead letter queue
-   */
   async moveToDeadLetter(jobId: string, reason: string): Promise<boolean> {
     const job = await this.getJob(jobId)
     if (!job) {
       return false
     }
-
     const dlq = this.getDeadLetterQueue()
     await dlq.moveToDeadLetter(job, reason)
     return true
   }
 
-  /**
-   * Get jobs from the dead letter queue
-   */
   async getDeadLetterJobs(start = 0, end = -1): Promise<Job<T>[]> {
     const dlq = this.getDeadLetterQueue()
     return dlq.getJobs(start, end)
   }
 
-  /**
-   * Republish a job from the dead letter queue
-   */
   async republishDeadLetterJob(jobId: string, options: { resetRetries?: boolean } = {}): Promise<Job<T> | null> {
     const dlq = this.getDeadLetterQueue()
     return dlq.republishJob(jobId, options)
   }
 
-  /**
-   * Remove a job from the dead letter queue
-   */
   async removeDeadLetterJob(jobId: string): Promise<boolean> {
     const dlq = this.getDeadLetterQueue()
     return dlq.removeJob(jobId)
   }
 
-  /**
-   * Clear the dead letter queue
-   */
   async clearDeadLetterQueue(): Promise<void> {
     const dlq = this.getDeadLetterQueue()
     return dlq.clear()
   }
 
   /**
-   * Remove multiple jobs from the queue in a single operation
-   * @param jobIds Array of job IDs to remove
-   * @returns Number of jobs successfully removed
+   * Atomically remove multiple jobs from the queue (also unblocking their dependents).
    */
   async bulkRemove(jobIds: string[]): Promise<number> {
-    if (!jobIds.length)
-      return 0
+    if (!jobIds.length) return 0
+    await this.ensureReady()
 
-    try {
-      let removedCount = 0
-
-      for (const jobId of jobIds) {
-        const jobKey = this.getJobKey(jobId)
-
-        const exists = await this.redisClient.exists(jobKey)
-        if (!exists)
-          continue
-
-        // Remove from all possible lists
-        const statusLists = ['active', 'waiting', 'completed', 'failed', 'dependency-wait']
-        for (const list of statusLists) {
-          await this.redisClient.send('LREM', [this.getKey(list), '0', jobId])
-          await this.redisClient.send('SREM', [this.getKey(list), jobId])
-        }
-
-        await this.redisClient.send('ZREM', [this.getKey('delayed'), jobId])
-
-        const dependentKey = `${jobKey}:dependents`
-        await this.redisClient.send('DEL', [jobKey, dependentKey])
-
-        removedCount++
-        this.events.emitJobRemoved(jobId)
-      }
-
-      this.logger.debug(`Bulk removed ${removedCount} jobs from queue ${this.name}`)
-      return removedCount
+    let removedCount = 0
+    for (const jobId of jobIds) {
+      const exists = await this.redisClient.exists(this.getJobKey(jobId))
+      if (!exists) continue
+      await this.removeJob(jobId)
+      removedCount += 1
     }
-    catch (err) {
-      this.logger.error(`Error in bulk remove operation for queue ${this.name}: ${(err as Error).message}`)
-      return 0
-    }
+
+    this.logger.debug(`Bulk removed ${removedCount} jobs from queue ${this.name}`)
+    return removedCount
   }
 
   /**
-   * Pause multiple jobs (move them from waiting/delayed to paused state)
-   * @param jobIds Array of job IDs to pause
-   * @returns Number of jobs successfully paused
+   * Atomically pause multiple jobs (moves them from waiting/delayed into per-job paused list).
    */
   async bulkPause(jobIds: string[]): Promise<number> {
-    if (!jobIds.length)
-      return 0
+    if (!jobIds.length) return 0
+    await this.ensureReady()
 
-    try {
-      let pausedCount = 0
-
-      for (const jobId of jobIds) {
-        const jobKey = this.getJobKey(jobId)
-
-        const exists = await this.redisClient.exists(jobKey)
-        if (!exists)
-          continue
-
-        const isWaiting = await this.redisClient.send('LREM', [this.getKey('waiting'), '0', jobId])
-        const isDelayed = await this.redisClient.send('ZREM', [this.getKey('delayed'), jobId])
-
-        if ((isWaiting && Number(isWaiting) > 0) || (isDelayed && Number(isDelayed) > 0)) {
-          await this.redisClient.send('LPUSH', [this.getKey('paused'), jobId])
-          await this.redisClient.send('HSET', [jobKey, 'status', 'paused'])
-          pausedCount++
-          this.logger.debug(`Job ${jobId} paused`)
-        }
+    let pausedCount = 0
+    for (const jobId of jobIds) {
+      const paused = await scriptLoader.execCommand(
+        this.redisClient,
+        'bulkPauseJob',
+        [
+          this.getKey('waiting'),
+          this.getKey('delayed'),
+          this.getKey('paused'),
+          this.getJobKey(jobId),
+        ],
+        [jobId],
+      )
+      if (Number(paused) === 1) {
+        pausedCount += 1
       }
+    }
 
-      this.logger.debug(`Bulk paused ${pausedCount} jobs in queue ${this.name}`)
-      return pausedCount
-    }
-    catch (err) {
-      this.logger.error(`Error in bulk pause operation for queue ${this.name}: ${(err as Error).message}`)
-      return 0
-    }
+    this.logger.debug(`Bulk paused ${pausedCount} jobs in queue ${this.name}`)
+    return pausedCount
   }
 
   /**
-   * Resume multiple paused jobs (move them from paused to waiting state)
-   * @param jobIds Array of job IDs to resume
-   * @returns Number of jobs successfully resumed
+   * Atomically resume multiple paused jobs (restoring delayed score if still in the future).
    */
   async bulkResume(jobIds: string[]): Promise<number> {
-    if (!jobIds.length)
-      return 0
+    if (!jobIds.length) return 0
+    await this.ensureReady()
 
-    try {
-      let resumedCount = 0
-
-      for (const jobId of jobIds) {
-        const jobKey = this.getJobKey(jobId)
-
-        const exists = await this.redisClient.exists(jobKey)
-        if (!exists)
-          continue
-
-        const isPaused = await this.redisClient.send('LREM', [this.getKey('paused'), '0', jobId])
-
-        if (isPaused && Number(isPaused) > 0) {
-          await this.redisClient.send('LPUSH', [this.getKey('waiting'), jobId])
-          await this.redisClient.send('HSET', [jobKey, 'status', 'waiting'])
-          resumedCount++
-          this.logger.debug(`Job ${jobId} resumed`)
-        }
+    const now = Date.now().toString()
+    let resumedCount = 0
+    for (const jobId of jobIds) {
+      const resumed = await scriptLoader.execCommand(
+        this.redisClient,
+        'bulkResumeJob',
+        [
+          this.getKey('paused'),
+          this.getKey('waiting'),
+          this.getKey('delayed'),
+          this.getJobKey(jobId),
+        ],
+        [jobId, now],
+      )
+      if (Number(resumed) === 1) {
+        resumedCount += 1
       }
+    }
 
-      this.logger.debug(`Bulk resumed ${resumedCount} jobs in queue ${this.name}`)
-      return resumedCount
-    }
-    catch (err) {
-      this.logger.error(`Error in bulk resume operation for queue ${this.name}: ${(err as Error).message}`)
-      return 0
-    }
+    this.logger.debug(`Bulk resumed ${resumedCount} jobs in queue ${this.name}`)
+    return resumedCount
   }
 
   /**
-   * Add a job class to the queue
+   * Add a job class to the queue (serializing plain payload data for safe Redis round-trips).
    */
   async dispatchJob(job: JobContract, ...args: any[]): Promise<Job<any>> {
+    const payload: Record<string, any> = {}
+    for (const [key, value] of Object.entries(job)) {
+      if (key === 'job' || key === 'middleware' || typeof value === 'function') continue
+      payload[key] = value
+    }
+
     const jobData = {
       class: job.constructor.name,
       method: 'handle',
       args,
-      job,
+      payload,
     }
 
+    const uniqueId = job.uniqueId?.()
     const jobOptions: JobOptions = {
       delay: job.delay,
       attempts: job.tries,
       timeout: job.timeout,
       backoff: job.backoff,
-      jobId: job.uniqueId?.(),
-      removeOnComplete: true,
+      jobId: uniqueId,
+      removeOnComplete: false,
       removeOnFail: false,
     }
 
     this.logger.debug(`Adding job ${job.constructor.name} to queue ${this.name}`)
-
     return this.add(jobData as T, jobOptions)
   }
 
-  /**
-   * Process job classes with the enhanced processor
-   */
-  processJobs(concurrency: number = 1): void {
+  processJobs(concurrency = 1): void {
     this.process(concurrency, async (job) => {
-      return this.jobProcessor.processWithTimeout(job, (job.data as any).job?.timeout)
+      const dataTimeout = (job.data && typeof job.data === 'object') ? (job.data as any).payload?.timeout ?? (job.data as any).job?.timeout : undefined
+      return this.jobProcessor.processWithTimeout(job, job.opts.timeout ?? dataTimeout)
     })
 
     this.logger.info(`Started processing jobs on queue ${this.name} with concurrency ${concurrency}`)
   }
 
-  /**
-   * Add multiple jobs as a batch
-   */
   async addJobBatch(jobs: JobContract[], batchOptions?: {
     batchId?: string
     allowFailures?: boolean
   }): Promise<Job<any>[]> {
-    const batchId = batchOptions?.batchId || `batch_${Date.now()}_${Math.random().toString(36).substring(2)}`
-
+    const batchId = batchOptions?.batchId || `batch_${generateId()}`
     this.logger.info(`Adding job batch ${batchId} with ${jobs.length} jobs`)
 
-    const jobPromises = jobs.map(async (job, index) => {
+    return Promise.all(jobs.map(async (job, index) => {
+      const payload: Record<string, any> = {}
+      for (const [key, value] of Object.entries(job)) {
+        if (key === 'job' || key === 'middleware' || typeof value === 'function') continue
+        payload[key] = value
+      }
+
+      const uniqueId = job.uniqueId?.()
       const jobData = {
         class: job.constructor.name,
         method: 'handle',
         args: [] as any[],
-        job,
+        payload,
         batchId,
         batchIndex: index,
       }
 
-      const jobOptions: JobOptions = {
+      return this.add(jobData as T, {
         delay: job.delay,
         attempts: job.tries,
         timeout: job.timeout,
         backoff: job.backoff,
-        jobId: job.uniqueId?.() ? `${batchId}_${job.uniqueId()}` : undefined,
-      }
-
-      return this.add(jobData as T, jobOptions)
-    })
-
-    return Promise.all(jobPromises)
+        jobId: uniqueId ? `${batchId}_${uniqueId}` : undefined,
+      })
+    }))
   }
 
   /**
-   * Retry a failed job
+   * Retry a failed job (works for both standard jobs and job classes).
    */
   async retryJob(jobId: string, newArgs?: any[]): Promise<Job<any> | null> {
     const job = await this.getJob(jobId)
@@ -1101,31 +1075,26 @@ export class Queue<T = any> {
       return null
     }
 
-    const jobData = job.data
-    if (!this.isJobClass(jobData)) {
-      this.logger.warn(`Job ${jobId} is not a job class`)
-      return null
+    if (newArgs && this.isJobClass(job.data)) {
+      const updatedData = { ...(job.data as Record<string, any>), args: newArgs }
+      await this.redisClient.send('HSET', [this.getJobKey(jobId), 'data', JSON.stringify(updatedData)])
+      job.data = updatedData as T
     }
 
-    // Update args if provided
-    if (newArgs) {
-      (jobData as any).args = newArgs
+    const retried = await job.retry()
+    if (retried) {
+      return job
     }
 
-    // Remove the original job
-    await job.remove()
-
-    // Re-add the job
-    return this.add(jobData, {
-      attempts: job.opts.attempts,
-      timeout: job.opts.timeout,
-      backoff: job.opts.backoff,
+    // Fallback: re-enqueue preserving all job options before removing original
+    const newJob = await this.add(job.data, {
+      ...job.opts,
+      jobId: undefined,
     })
+    await job.remove()
+    return newJob
   }
 
-  /**
-   * Get failed job classes
-   */
   async getFailedJobClasses(): Promise<Array<{
     job: Job<any>
     jobClass: string
@@ -1133,7 +1102,6 @@ export class Queue<T = any> {
     failedAt: number
   }>> {
     const failedJobs = await this.getJobs('failed')
-
     return failedJobs
       .filter(job => this.isJobClass(job.data))
       .map(job => ({
@@ -1144,9 +1112,6 @@ export class Queue<T = any> {
       }))
   }
 
-  /**
-   * Get job statistics for job classes
-   */
   async getJobClassStats(): Promise<{
     byClass: Record<string, {
       total: number
@@ -1161,35 +1126,30 @@ export class Queue<T = any> {
       pending: number
     }
   }> {
-    const [waiting, active, completed, failed] = await Promise.all([
+    const [waiting, active, delayed, paused, completed, failed] = await Promise.all([
       this.getJobs('waiting'),
       this.getJobs('active'),
+      this.getJobs('delayed'),
+      this.getJobs('paused'),
       this.getJobs('completed'),
       this.getJobs('failed'),
     ])
 
-    const allJobs = [...waiting, ...active, ...completed, ...failed]
+    const allJobs = [...waiting, ...active, ...delayed, ...paused, ...completed, ...failed]
     const jobClasses = allJobs.filter(job => this.isJobClass(job.data))
 
-    const byClass: Record<string, any> = {}
+    const byClass: Record<string, { total: number, completed: number, failed: number, pending: number }> = {}
     let totalCompleted = 0
     let totalFailed = 0
     let totalPending = 0
 
     for (const job of jobClasses) {
       const className = (job.data as any).class
-
       if (!byClass[className]) {
-        byClass[className] = {
-          total: 0,
-          completed: 0,
-          failed: 0,
-          pending: 0,
-        }
+        byClass[className] = { total: 0, completed: 0, failed: 0, pending: 0 }
       }
 
       byClass[className].total++
-
       if (job.finishedOn) {
         if (job.failedReason) {
           byClass[className].failed++
@@ -1218,28 +1178,26 @@ export class Queue<T = any> {
   }
 
   private isJobClass(data: any): boolean {
-    return (
+    return Boolean(
       data
       && typeof data === 'object'
-      && data.class
-      && data.method
-      && data.job
-      && typeof data.job.handle === 'function'
+      && typeof data.class === 'string'
+      && typeof data.method === 'string'
+      && (data.payload !== undefined || data.job !== undefined),
     )
   }
 
-  /**
-   * Clear all job classes (both pending and completed)
-   */
   async clearJobClasses(): Promise<void> {
-    const [waiting, active, completed, failed] = await Promise.all([
+    const [waiting, active, delayed, paused, completed, failed] = await Promise.all([
       this.getJobs('waiting'),
       this.getJobs('active'),
+      this.getJobs('delayed'),
+      this.getJobs('paused'),
       this.getJobs('completed'),
       this.getJobs('failed'),
     ])
 
-    const allJobs = [...waiting, ...active, ...completed, ...failed]
+    const allJobs = [...waiting, ...active, ...delayed, ...paused, ...completed, ...failed]
     const jobClassIds = allJobs
       .filter(job => this.isJobClass(job.data))
       .map(job => job.id)
@@ -1248,23 +1206,5 @@ export class Queue<T = any> {
       await this.bulkRemove(jobClassIds)
       this.logger.info(`Cleared ${jobClassIds.length} job classes from queue ${this.name}`)
     }
-  }
-
-  /**
-   * Pause processing of job classes (keeps other jobs running)
-   */
-  async pauseJobClasses(): Promise<void> {
-    // This would require more advanced queue management
-    // For now, we'll just log the intent
-    this.logger.info(`Job class processing paused for queue ${this.name}`)
-  }
-
-  /**
-   * Resume processing of job classes
-   */
-  async resumeJobClasses(): Promise<void> {
-    // This would require more advanced queue management
-    // For now, we'll just log the intent
-    this.logger.info(`Job class processing resumed for queue ${this.name}`)
   }
 }

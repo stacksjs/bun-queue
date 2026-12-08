@@ -1,236 +1,319 @@
 import type { RedisClient } from 'bun'
+import type { Job } from './job'
 import type { Queue } from './queue'
-import type { Batch, BatchOptions, Job } from './types'
+import type { Batch, BatchOptions, JobStatus } from './types'
+import { scriptLoader } from './commands'
 import { createLogger } from './logger'
-import { generateId, mergeOptions } from './utils'
+import { generateId, normalizeHash, toError } from './utils'
 
 export class BatchProcessor<T = any> {
   private readonly queue: Queue<T>
   private readonly redisClient: RedisClient
-  private readonly keyPrefix: string
-  private readonly logger = createLogger()
+  private readonly logger = createLogger('batch')
+  private readonly defaultTtlSeconds: number
 
-  constructor(queue: Queue<T>) {
+  constructor(queue: Queue<T>, options: { ttlSeconds?: number } = {}) {
     this.queue = queue
     this.redisClient = queue.redisClient
-    this.keyPrefix = queue.keyPrefix
+    this.defaultTtlSeconds = options.ttlSeconds ?? 7 * 24 * 60 * 60 // 7 days default retention
+    if ('getLogLevel' in queue && typeof queue.getLogLevel === 'function') {
+      this.logger.setLevel(queue.getLogLevel())
+    }
   }
 
   /**
-   * Create a new batch of jobs
+   * Create a new batch of jobs stored in Redis without enqueuing them on normal `waiting`,
+   * preserving exact input order via a Redis List.
    */
-  async createBatch(jobs: T[], options?: BatchOptions): Promise<Batch<T>> {
+  async createBatch(jobsData: T[], options?: BatchOptions): Promise<Batch<T>> {
+    await this.queue.ensureReady()
     const batchId = generateId()
     const timestamp = Date.now()
-    const opts = mergeOptions(options) as BatchOptions
+    const opts: BatchOptions = { ...options }
 
-    // Add all jobs to the queue first
-    const jobIds: string[] = []
-
-    for (const jobData of jobs) {
-      const job = await this.queue.add(jobData, {
-        ...opts,
-        // Don't process these jobs through normal queue
-        // They'll be processed as part of the batch
-        delay: opts.delay || 0,
-      })
-
-      jobIds.push(job.id)
-    }
-
-    // Store batch metadata and job associations atomically
     const batchKey = this.getBatchKey(batchId)
     const batchJobsKey = this.getBatchJobsKey(batchId)
-    const lua = `
-      redis.call('HMSET', KEYS[1], 'id', ARGV[1], 'timestamp', ARGV[2], 'status', 'waiting', 'opts', ARGV[3])
-      for i = 4, #ARGV do
-        redis.call('SADD', KEYS[2], ARGV[i])
-      end
-      return 1
-    `
-    await this.redisClient.send('EVAL', [
-      lua, '2', batchKey, batchJobsKey,
-      batchId, timestamp.toString(), JSON.stringify(opts), ...jobIds,
-    ])
+    const createdJobs: Job<T>[] = []
 
-    // Emit batch added event
-    this.queue.events.emit('batchAdded', batchId, jobIds)
+    try {
+      // Strip any top-level jobId so individual batch jobs never collide on the same key
+      const { jobId: _ignoredJobId, batchSize: _bs, processTimeout: _pt, ...perJobOpts } = opts
 
-    // Return the batch
-    return {
-      id: batchId,
-      jobs: await this.getBatchJobs(batchId),
-      opts,
-      timestamp,
-      status: 'waiting',
+      for (const jobData of jobsData) {
+        const job = await this.queue.addBatchJob(jobData, perJobOpts)
+        createdJobs.push(job)
+      }
+
+      const jobIds = createdJobs.map(j => j.id)
+
+      await this.redisClient.send('HSET', [
+        batchKey,
+        'id',
+        batchId,
+        'timestamp',
+        timestamp.toString(),
+        'status',
+        'waiting',
+        'progress',
+        '0',
+        'opts',
+        JSON.stringify(opts),
+      ])
+
+      // Store ordered job IDs in a Redis List in bounded chunks
+      const chunkSize = 200
+      for (let i = 0; i < jobIds.length; i += chunkSize) {
+        await this.redisClient.send('RPUSH', [batchJobsKey, ...jobIds.slice(i, i + chunkSize)])
+      }
+
+      await this.redisClient.send('SADD', [this.getBatchesSetKey(), batchId])
+
+      if (this.defaultTtlSeconds > 0) {
+        await this.redisClient.send('EXPIRE', [batchKey, this.defaultTtlSeconds.toString()])
+        if (jobIds.length > 0) {
+          await this.redisClient.send('EXPIRE', [batchJobsKey, this.defaultTtlSeconds.toString()])
+        }
+      }
+
+      this.queue.events.emitBatchAdded(batchId, jobIds)
+      this.logger.debug(`Created batch ${batchId} with ${jobIds.length} jobs`)
+
+      return {
+        id: batchId,
+        jobs: createdJobs,
+        opts,
+        timestamp,
+        status: 'waiting',
+        progress: 0,
+      }
+    }
+    catch (err) {
+      // Clean up any jobs created prior to failure
+      for (const job of createdJobs) {
+        await this.queue.removeJob(job.id).catch(() => {})
+      }
+      throw toError(err)
     }
   }
 
   /**
-   * Process a batch of jobs
+   * Atomically claim and process a batch (honoring `batchSize` chunking and `processTimeout`).
    */
-  async processBatch<R = any>(batchId: string, handler: (jobs: Job<T>[]) => Promise<R[]>): Promise<R[]> {
-    // Get batch info
+  async processBatch<R = any>(
+    batchId: string,
+    handler: (jobs: Job<T>[]) => Promise<R[]>,
+  ): Promise<R[]> {
     const batchKey = this.getBatchKey(batchId)
-    const exists = await this.redisClient.exists(batchKey)
+    const now = Date.now()
 
-    if (!exists) {
-      throw new Error(`Batch ${batchId} not found`)
+    const claimed = Number(await scriptLoader.execCommand(
+      this.redisClient,
+      'batchClaim',
+      [batchKey],
+      [now.toString()],
+    ))
+
+    if (claimed !== 1) {
+      const existing = await this.getBatch(batchId)
+      if (!existing) {
+        throw new Error(`Batch ${batchId} not found`)
+      }
+      throw new Error(`Batch ${batchId} cannot be processed from status "${existing.status}"`)
     }
 
-    // Update batch status to active
-    await this.redisClient.send('HSET', [
-      batchKey,
-      'status',
-      'active',
-      'processingAt',
-      Date.now().toString(),
-    ])
+    const batch = await this.getBatch(batchId)
+    const jobs = await this.getBatchJobs(batchId)
 
-    try {
-      // Get all jobs in the batch
-      const jobs = await this.getBatchJobs(batchId)
-
-      if (jobs.length === 0) {
-        this.logger.warn(`Batch ${batchId} has no jobs`)
-        return []
-      }
-
-      // Process the batch
-      this.logger.debug(`Processing batch ${batchId} with ${jobs.length} jobs`)
-
-      // Call the handler with all jobs
-      const results = await handler(jobs)
-
-      // Mark batch as completed
+    // Empty batch completes cleanly instead of staying stuck in 'active'
+    if (jobs.length === 0) {
+      const finishedAt = Date.now()
       await this.redisClient.send('HSET', [
         batchKey,
         'status',
         'completed',
+        'progress',
+        '100',
         'finishedAt',
-        Date.now().toString(),
+        finishedAt.toString(),
       ])
-
-      // Emit batch completed event
-      this.queue.events.emit('batchCompleted', batchId, results)
-
-      return results
+      this.queue.events.emitBatchCompleted(batchId, [])
+      return []
     }
-    catch (error) {
-      // Mark batch as failed
+
+    const chunkSize = batch?.opts?.batchSize && batch.opts.batchSize > 0
+      ? Math.floor(batch.opts.batchSize)
+      : jobs.length
+    const timeoutMs = batch?.opts?.processTimeout && batch.opts.processTimeout > 0
+      ? batch.opts.processTimeout
+      : undefined
+
+    const runHandler = async (): Promise<R[]> => {
+      const allResults: R[] = []
+      for (let i = 0; i < jobs.length; i += chunkSize) {
+        const chunk = jobs.slice(i, i + chunkSize)
+        const chunkResults = await handler(chunk)
+        allResults.push(...(Array.isArray(chunkResults) ? chunkResults : []))
+
+        const progress = Math.min(100, Math.round(((i + chunk.length) / jobs.length) * 100))
+        await this.setBatchProgress(batchId, progress)
+      }
+      return allResults
+    }
+
+    let results: R[]
+    let timeoutHandle: ReturnType<typeof setTimeout> | null = null
+
+    try {
+      if (timeoutMs !== undefined) {
+        const timeoutPromise = new Promise<never>((_, reject) => {
+          timeoutHandle = setTimeout(() => reject(new Error(`Batch ${batchId} timed out after ${timeoutMs}ms`)), timeoutMs)
+          if (typeof timeoutHandle.unref === 'function') timeoutHandle.unref()
+        })
+        results = await Promise.race([runHandler(), timeoutPromise])
+      }
+      else {
+        results = await runHandler()
+      }
+    }
+    catch (rawError) {
+      const error = toError(rawError)
+      const finishedAt = Date.now()
+
       await this.redisClient.send('HSET', [
         batchKey,
         'status',
         'failed',
         'finishedAt',
-        Date.now().toString(),
+        finishedAt.toString(),
         'error',
-        (error as Error).message,
+        error.message,
       ])
 
-      // Emit batch failed event
-      this.queue.events.emit('batchFailed', batchId, [error as Error])
+      for (const job of jobs) {
+        await job.moveToFailed(error).catch(() => {})
+      }
 
+      this.queue.events.emitBatchFailed(batchId, [error])
       throw error
     }
-  }
-
-  /**
-   * Get all jobs associated with a batch
-   */
-  async getBatchJobs(batchId: string): Promise<Job<T>[]> {
-    const jobIds = await this.redisClient.smembers(this.getBatchJobsKey(batchId))
-    const jobs: Job<T>[] = []
-
-    for (const jobId of jobIds) {
-      const job = await this.queue.getJob(jobId)
-      if (job) {
-        jobs.push(job)
-      }
+    finally {
+      if (timeoutHandle) clearTimeout(timeoutHandle)
     }
 
-    return jobs
+    // Mark batch & individual jobs completed OUTSIDE handler try/catch
+    const finishedAt = Date.now()
+    await this.redisClient.send('HSET', [
+      batchKey,
+      'status',
+      'completed',
+      'progress',
+      '100',
+      'finishedAt',
+      finishedAt.toString(),
+    ])
+
+    for (let i = 0; i < jobs.length; i++) {
+      await jobs[i].moveToCompleted(results[i] ?? null).catch(() => {})
+    }
+
+    this.queue.events.emitBatchCompleted(batchId, results)
+    return results
   }
 
   /**
-   * Get batch by id
+   * Get all jobs in a batch in exact creation order.
+   */
+  async getBatchJobs(batchId: string): Promise<Job<T>[]> {
+    const jobIds = await this.redisClient.send('LRANGE', [this.getBatchJobsKey(batchId), '0', '-1']) as string[]
+    if (!jobIds || jobIds.length === 0) return []
+
+    const hydrated = await Promise.all(jobIds.map(id => this.queue.getJob(id)))
+    return hydrated.filter((j): j is Job<T> => j !== null)
+  }
+
+  /**
+   * Get batch metadata and ordered jobs.
    */
   async getBatch(batchId: string): Promise<Batch<T> | null> {
     const batchKey = this.getBatchKey(batchId)
-    const exists = await this.redisClient.exists(batchKey)
+    const raw = await this.redisClient.send('HGETALL', [batchKey])
+    const batchData = normalizeHash(raw)
+    if (!batchData) return null
 
-    if (!exists) {
-      return null
+    const jobs = await this.getBatchJobs(batchId)
+    let opts: BatchOptions = {}
+    try {
+      opts = batchData.opts ? JSON.parse(batchData.opts) : {}
     }
-
-    const rawBatchData = await this.redisClient.hgetall(batchKey)
-
-    if (!rawBatchData) {
-      return null
-    }
-
-    // Handle both array format (ioredis send) and object format (Bun/ioredis hgetall)
-    let batchData: Record<string, string>
-    if (Array.isArray(rawBatchData)) {
-      batchData = {}
-      for (let i = 0; i < rawBatchData.length; i += 2) {
-        batchData[rawBatchData[i] as string] = rawBatchData[i + 1] as string
-      }
-    }
-    else {
-      batchData = rawBatchData as Record<string, string>
+    catch {
+      opts = {}
     }
 
     return {
       id: batchId,
-      jobs: await this.getBatchJobs(batchId),
-      opts: JSON.parse(batchData.opts || '{}'),
-      timestamp: Number.parseInt(batchData.timestamp || '0'),
-      status: batchData.status as any,
-      processingAt: batchData.processingAt ? Number.parseInt(batchData.processingAt) : undefined,
-      finishedAt: batchData.finishedAt ? Number.parseInt(batchData.finishedAt) : undefined,
+      jobs,
+      opts,
+      timestamp: Number.parseInt(batchData.timestamp || '0', 10) || 0,
+      status: (batchData.status as JobStatus) || 'waiting',
+      processingAt: batchData.processingAt ? Number.parseInt(batchData.processingAt, 10) : undefined,
+      finishedAt: batchData.finishedAt ? Number.parseInt(batchData.finishedAt, 10) : undefined,
+      progress: batchData.progress !== undefined ? Number.parseInt(batchData.progress, 10) || 0 : undefined,
+      error: batchData.error || undefined,
     }
   }
 
   /**
-   * Set batch progress
+   * List all batches tracked on this queue.
+   */
+  async getAllBatches(): Promise<Batch<T>[]> {
+    const batchIds = await this.redisClient.send('SMEMBERS', [this.getBatchesSetKey()]) as string[]
+    if (!batchIds || batchIds.length === 0) return []
+
+    const results = await Promise.all(batchIds.map(id => this.getBatch(id)))
+    return results.filter((b): b is Batch<T> => b !== null)
+  }
+
+  /**
+   * Update progress for an existing batch (0–100).
    */
   async setBatchProgress(batchId: string, progress: number): Promise<void> {
-    await this.redisClient.send('HSET', [
-      this.getBatchKey(batchId),
-      'progress',
-      progress.toString(),
-    ])
-    this.queue.events.emit('batchProgress', batchId, progress)
-  }
-
-  /**
-   * Remove a batch and all its jobs
-   */
-  async removeBatch(batchId: string): Promise<void> {
-    const jobs = await this.getBatchJobs(batchId)
-
-    // Remove all jobs first
-    for (const job of jobs) {
-      await this.queue.removeJob(job.id)
+    if (!Number.isFinite(progress) || progress < 0 || progress > 100) {
+      throw new Error('Batch progress must be a finite number between 0 and 100')
     }
 
-    // Remove batch data atomically
-    const lua = `
-      redis.call('DEL', KEYS[1])
-      redis.call('DEL', KEYS[2])
-      return 1
-    `
-    await this.redisClient.send('EVAL', [
-      lua, '2', this.getBatchKey(batchId), this.getBatchJobsKey(batchId),
-    ])
+    const batchKey = this.getBatchKey(batchId)
+    const exists = await this.redisClient.exists(batchKey)
+    if (!exists) {
+      throw new Error(`Batch ${batchId} not found`)
+    }
+
+    await this.redisClient.send('HSET', [batchKey, 'progress', Math.round(progress).toString()])
+    this.queue.events.emitBatchProgress(batchId, Math.round(progress))
+  }
+
+  async removeBatch(batchId: string): Promise<void> {
+    const batchKey = this.getBatchKey(batchId)
+    const batchJobsKey = this.getBatchJobsKey(batchId)
+    const jobIds = await this.redisClient.send('LRANGE', [batchJobsKey, '0', '-1']) as string[]
+
+    if (jobIds?.length) {
+      await this.queue.bulkRemove(jobIds)
+    }
+
+    await this.redisClient.send('DEL', [batchKey, batchJobsKey])
+    await this.redisClient.send('SREM', [this.getBatchesSetKey(), batchId])
+    this.logger.debug(`Removed batch ${batchId}`)
   }
 
   private getBatchKey(batchId: string): string {
-    return `${this.keyPrefix}:batch:${batchId}`
+    return `${this.queue.keyPrefix}:batch:${batchId}`
   }
 
   private getBatchJobsKey(batchId: string): string {
-    return `${this.keyPrefix}:batch:${batchId}:jobs`
+    return `${this.queue.keyPrefix}:batch:${batchId}:jobs`
+  }
+
+  private getBatchesSetKey(): string {
+    return `${this.queue.keyPrefix}:batches`
   }
 }

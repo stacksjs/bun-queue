@@ -1,6 +1,25 @@
 import type { Queue } from './queue'
 import type { JobOptions } from './types'
-import { parseJob } from './utils'
+import { scriptLoader } from './commands'
+import { normalizeHash, parseJob, toError } from './utils'
+
+function encodeRemoveMode(option: boolean | number | undefined): string {
+  if (option === true) return '1'
+  if (typeof option === 'number' && Number.isFinite(option) && option >= 0) {
+    return `cap:${Math.floor(option)}`
+  }
+  return '0'
+}
+
+function safeJsonStringify(value: unknown, fallback = 'null'): string {
+  try {
+    const serialized = JSON.stringify(value)
+    return serialized === undefined ? fallback : serialized
+  }
+  catch {
+    return fallback
+  }
+}
 
 export class Job<T = any> {
   queue: Queue<T>
@@ -12,6 +31,7 @@ export class Job<T = any> {
   delay: number
   timestamp: number
   attemptsMade: number
+  stalledCount: number
   stacktrace: string[]
   returnvalue: any
   finishedOn?: number
@@ -19,6 +39,8 @@ export class Job<T = any> {
   heartbeatAt?: number
   failedReason?: string
   dependencies?: string[]
+  /** Internal active lease token owned by the currently executing worker attempt. */
+  leaseToken?: string
 
   constructor(queue: Queue<T>, jobId: string) {
     this.queue = queue
@@ -30,38 +52,18 @@ export class Job<T = any> {
     this.delay = 0
     this.timestamp = 0
     this.attemptsMade = 0
+    this.stalledCount = 0
     this.stacktrace = []
     this.returnvalue = null
     this.dependencies = []
   }
 
   /**
-   * Refresh job data from Redis
+   * Populate job fields directly from an already-fetched Redis hash.
    */
-  async refresh(): Promise<void> {
-    const jobKey = this.queue.getJobKey(this.id)
-    const jobData = await this.queue.redisClient.send('HGETALL', [jobKey])
-
-    if (!jobData || (Array.isArray(jobData) && jobData.length === 0) || (typeof jobData === 'object' && Object.keys(jobData).length === 0)) {
-      throw new Error(`Job ${this.id} not found`)
-    }
-
-    // Bun's RedisClient returns an object, ioredis returns a flat array
-    let jobObj: Record<string, string>
-    if (Array.isArray(jobData)) {
-      jobObj = {}
-      for (let i = 0; i < jobData.length; i += 2) {
-        jobObj[jobData[i] as string] = jobData[i + 1] as string
-      }
-    }
-    else {
-      jobObj = jobData as Record<string, string>
-    }
-
-    const parsed = parseJob(jobObj)
-    if (!parsed) {
-      throw new Error(`Job ${this.id} not found`)
-    }
+  hydrateFromHash(rawHash: Record<string, string>): boolean {
+    const parsed = parseJob(rawHash)
+    if (!parsed) return false
 
     this.data = parsed.data
     this.name = parsed.name
@@ -70,38 +72,47 @@ export class Job<T = any> {
     this.delay = parsed.delay
     this.timestamp = parsed.timestamp
     this.attemptsMade = parsed.attemptsMade
+    this.stalledCount = parsed.stalledCount
     this.stacktrace = parsed.stacktrace
     this.returnvalue = parsed.returnvalue
     this.finishedOn = parsed.finishedOn
     this.processedOn = parsed.processedOn
     this.heartbeatAt = parsed.heartbeatAt
     this.failedReason = parsed.failedReason
-    this.dependencies = parsed.dependencies || []
+    this.dependencies = parsed.dependencies
+    return true
   }
 
   /**
-   * Prove the job's worker alive, so the stalled-job checker leaves it running.
-   *
-   * The worker calls this on a timer while the handler runs. A handler that
-   * blocks the event loop for longer than the stall threshold (a long native
-   * call, a synchronous loop) runs no timers, so it should call this between
-   * phases itself. Returns false when the job is no longer active - the checker
-   * already returned it to the queue - so the handler can stop early.
+   * Refresh job data from Redis.
    */
-  async heartbeat(): Promise<boolean> {
+  async refresh(): Promise<void> {
+    const jobKey = this.queue.getJobKey(this.id)
+    const raw = await this.queue.redisClient.send('HGETALL', [jobKey])
+    const jobObj = normalizeHash(raw)
+
+    if (!jobObj || !this.hydrateFromHash(jobObj)) {
+      throw new Error(`Job ${this.id} not found`)
+    }
+  }
+
+  /**
+   * Prove the job's worker alive so the stalled-job checker leaves it running.
+   * Returns false when the job is no longer active or its lease was taken over.
+   */
+  async heartbeat(leaseToken?: string): Promise<boolean> {
     const now = Date.now()
-    const lua = `
-      if not redis.call('LPOS', KEYS[1], ARGV[1]) then return 0 end
-      redis.call('HSET', KEYS[2], 'heartbeatAt', ARGV[2])
-      return 1
-    `
-    const renewed = await this.queue.redisClient.send('EVAL', [
-      lua, '2',
-      this.queue.getKey('active'),
-      this.queue.getJobKey(this.id),
-      this.id,
-      now.toString(),
-    ])
+    const token = leaseToken ?? this.leaseToken ?? ''
+    const renewed = await scriptLoader.execCommand(
+      this.queue.redisClient,
+      'heartbeat',
+      [
+        this.queue.getKey('active'),
+        this.queue.getKey('active-leases'),
+        this.queue.getJobKey(this.id),
+      ],
+      [this.id, now.toString(), token],
+    )
     if (Number(renewed) !== 1)
       return false
     this.heartbeatAt = now
@@ -109,172 +120,271 @@ export class Job<T = any> {
   }
 
   /**
-   * Update job progress
+   * Update job progress (0–100).
    */
   async updateProgress(progress: number): Promise<void> {
-    if (progress < 0 || progress > 100) {
-      throw new Error('Progress must be between 0 and 100')
+    if (!Number.isFinite(progress) || progress < 0 || progress > 100) {
+      throw new Error('Progress must be a finite number between 0 and 100')
     }
-
-    this.progress = progress
 
     const jobKey = this.queue.getJobKey(this.id)
     await this.queue.redisClient.send('HSET', [jobKey, 'progress', progress.toString()])
+    this.progress = progress
 
-    // Emit progress event
     if (this.queue.events) {
       this.queue.events.emitJobProgress(this.id, progress)
     }
   }
 
   /**
-   * Move job to completed
+   * Atomically move job to completed (honoring `removeOnComplete` and lease fencing).
    */
-  async moveToCompleted(returnvalue: any = null): Promise<void> {
+  async moveToCompleted(returnvalue: any = null, leaseToken?: string): Promise<boolean> {
     const jobKey = this.queue.getJobKey(this.id)
     const now = Date.now()
+    const token = leaseToken ?? this.leaseToken ?? ''
+    const removeMode = encodeRemoveMode(this.opts.removeOnComplete)
+    const serializedReturn = safeJsonStringify(returnvalue, 'null')
 
-    // Use Lua for atomicity without MULTI (avoids nested MULTI on shared connection)
-    const lua = `
-      redis.call('LREM', KEYS[1], 0, ARGV[1])
-      redis.call('LPUSH', KEYS[2], ARGV[1])
-      redis.call('HMSET', KEYS[3], 'finishedOn', ARGV[2], 'returnvalue', ARGV[3])
-      return 1
-    `
-    await this.queue.redisClient.send('EVAL', [
-      lua, '3',
-      this.queue.getKey('active'),
-      this.queue.getKey('completed'),
-      jobKey,
-      this.id,
-      now.toString(),
-      JSON.stringify(returnvalue),
-    ])
+    const moved = await scriptLoader.execCommand(
+      this.queue.redisClient,
+      'moveToCompleted',
+      [
+        this.queue.getKey('active'),
+        this.queue.getKey('completed'),
+        jobKey,
+        this.queue.getKey('active-leases'),
+      ],
+      [this.id, now.toString(), serializedReturn, token, removeMode],
+    )
+
+    if (Number(moved) !== 1) {
+      return false
+    }
 
     this.finishedOn = now
     this.returnvalue = returnvalue
+    this.failedReason = undefined
 
-    // Emit completion event
     if (this.queue.events) {
       this.queue.events.emitJobCompleted(this.id, returnvalue)
     }
 
-    // Update any dependent jobs - move them to waiting if all dependencies are met
-    await this.processDependents()
+    // Isolate dependent unblocking so a transient Redis error never fails an already-completed job
+    try {
+      await this.processDependents()
+    }
+    catch (depErr) {
+      this.queue.events?.emitError(toError(depErr))
+    }
+
+    return true
   }
 
   /**
-   * Move job to failed
+   * Atomically move job to failed (terminal failure; honors `removeOnFail` and lease fencing).
    */
-  async moveToFailed(err: Error, failedReason?: string): Promise<void> {
+  async moveToFailed(err: unknown, failedReason?: string, leaseToken?: string): Promise<boolean> {
+    const normalizedErr = toError(err)
     const jobKey = this.queue.getJobKey(this.id)
+    const token = leaseToken ?? this.leaseToken ?? ''
+    const removeMode = encodeRemoveMode(this.opts.removeOnFail)
 
-    // Update stacktrace
-    const stacktrace = this.stacktrace || []
-    stacktrace.push(err.stack || err.message)
-
-    // Trim stacktrace to last 10 items
-    if (stacktrace.length > 10) {
-      stacktrace.splice(0, stacktrace.length - 10)
+    const nextStacktrace = [...(this.stacktrace || []), normalizedErr.stack || normalizedErr.message]
+    if (nextStacktrace.length > 10) {
+      nextStacktrace.splice(0, nextStacktrace.length - 10)
     }
 
+    const reason = failedReason || normalizedErr.message || 'Job failed'
     const now = Date.now()
 
-    // Use Lua for atomicity without MULTI (avoids nested MULTI on shared connection)
-    const lua = `
-      redis.call('LREM', KEYS[1], 0, ARGV[1])
-      redis.call('LPUSH', KEYS[2], ARGV[1])
-      redis.call('HMSET', KEYS[3], 'finishedOn', ARGV[2], 'failedReason', ARGV[3], 'stacktrace', ARGV[4], 'attemptsMade', ARGV[5])
-      return 1
-    `
-    await this.queue.redisClient.send('EVAL', [
-      lua, '3',
-      this.queue.getKey('active'),
-      this.queue.getKey('failed'),
-      jobKey,
-      this.id,
-      now.toString(),
-      failedReason || err.message,
-      JSON.stringify(stacktrace),
-      (this.attemptsMade + 1).toString(),
-    ])
+    const newAttempts = await scriptLoader.execCommand(
+      this.queue.redisClient,
+      'moveToFailed',
+      [
+        this.queue.getKey('active'),
+        this.queue.getKey('failed'),
+        jobKey,
+        this.queue.getKey('active-leases'),
+      ],
+      [this.id, now.toString(), reason, safeJsonStringify(nextStacktrace, '[]'), token, removeMode],
+    )
+
+    if (Number(newAttempts) === 0 && token !== '') {
+      return false
+    }
 
     this.finishedOn = now
-    this.failedReason = failedReason || err.message
-    this.stacktrace = stacktrace
-    this.attemptsMade += 1
+    this.failedReason = reason
+    this.stacktrace = nextStacktrace
+    this.attemptsMade = Number(newAttempts) || (this.attemptsMade + 1)
 
-    // Emit failure event
     if (this.queue.events) {
-      this.queue.events.emitJobFailed(this.id, err)
+      this.queue.events.emitJobFailed(this.id, normalizedErr)
     }
+
+    return true
   }
 
   /**
-   * Retry a failed job
+   * Atomically move a failed active attempt to the delayed set for backoff retry
+   * without touching the `failed` list or setting `finishedOn`.
    */
-  async retry(): Promise<void> {
+  async moveToDelayedRetry(err: unknown, processAt: number, leaseToken?: string): Promise<boolean> {
+    const normalizedErr = toError(err)
     const jobKey = this.queue.getJobKey(this.id)
+    const token = leaseToken ?? this.leaseToken ?? ''
 
-    // Remove from failed list
-    await this.queue.redisClient.send('LREM', [this.queue.getKey('failed'), '0', this.id])
+    const nextStacktrace = [...(this.stacktrace || []), normalizedErr.stack || normalizedErr.message]
+    if (nextStacktrace.length > 10) {
+      nextStacktrace.splice(0, nextStacktrace.length - 10)
+    }
 
-    // Reset job state
-    await this.queue.redisClient.send('HMSET', [
-      jobKey,
-      'finishedOn',
-      '',
-      'failedReason',
-      '',
-      'processedOn',
-      '',
-    ])
+    const reason = normalizedErr.message || 'Job failed'
+    const newAttempts = await scriptLoader.execCommand(
+      this.queue.redisClient,
+      'moveToDelayedRetry',
+      [
+        this.queue.getKey('active'),
+        this.queue.getKey('delayed'),
+        jobKey,
+        this.queue.getKey('active-leases'),
+      ],
+      [this.id, Math.floor(processAt).toString(), reason, safeJsonStringify(nextStacktrace, '[]'), token],
+    )
 
-    // Add back to waiting list
-    await this.queue.redisClient.send('LPUSH', [this.queue.getKey('waiting'), this.id])
+    if (Number(newAttempts) === 0 && token !== '') {
+      return false
+    }
+
+    this.finishedOn = undefined
+    this.processedOn = undefined
+    this.heartbeatAt = undefined
+    this.failedReason = reason
+    this.stacktrace = nextStacktrace
+    this.attemptsMade = Number(newAttempts) || (this.attemptsMade + 1)
+    return true
   }
 
   /**
-   * Remove the job
+   * Atomically move a failed active attempt immediately back to the waiting list
+   * without touching the `failed` list or setting `finishedOn`.
+   */
+  async retryImmediately(err: unknown, leaseToken?: string): Promise<boolean> {
+    const normalizedErr = toError(err)
+    const jobKey = this.queue.getJobKey(this.id)
+    const token = leaseToken ?? this.leaseToken ?? ''
+
+    const nextStacktrace = [...(this.stacktrace || []), normalizedErr.stack || normalizedErr.message]
+    if (nextStacktrace.length > 10) {
+      nextStacktrace.splice(0, nextStacktrace.length - 10)
+    }
+
+    const reason = normalizedErr.message || 'Job failed'
+    const newAttempts = await scriptLoader.execCommand(
+      this.queue.redisClient,
+      'retryImmediate',
+      [
+        this.queue.getKey('active'),
+        this.queue.getKey('waiting'),
+        jobKey,
+        this.queue.getKey('active-leases'),
+      ],
+      [this.id, reason, safeJsonStringify(nextStacktrace, '[]'), token],
+    )
+
+    if (Number(newAttempts) === 0 && token !== '') {
+      return false
+    }
+
+    this.finishedOn = undefined
+    this.processedOn = undefined
+    this.heartbeatAt = undefined
+    this.failedReason = reason
+    this.stacktrace = nextStacktrace
+    this.attemptsMade = Number(newAttempts) || (this.attemptsMade + 1)
+    return true
+  }
+
+  /**
+   * Atomically retry a job currently in the `failed` list.
+   */
+  async retry(): Promise<boolean> {
+    const jobKey = this.queue.getJobKey(this.id)
+    const retried = await scriptLoader.execCommand(
+      this.queue.redisClient,
+      'retryFailedJob',
+      [
+        this.queue.getKey('failed'),
+        this.queue.getKey('waiting'),
+        jobKey,
+      ],
+      [this.id],
+    )
+
+    if (Number(retried) !== 1) {
+      return false
+    }
+
+    this.finishedOn = undefined
+    this.failedReason = undefined
+    this.processedOn = undefined
+    this.heartbeatAt = undefined
+    return true
+  }
+
+  /**
+   * Remove the job from the queue.
    */
   async remove(): Promise<void> {
     await this.queue.removeJob(this.id)
   }
 
   /**
-   * Process dependent jobs after this job completes
+   * Process dependent jobs after this job succeeds, unblocking each dependent
+   * at most once via atomic SREM.
    */
   private async processDependents(): Promise<void> {
     const dependentKey = `${this.queue.getJobKey(this.id)}:dependents`
-    const dependents = await this.queue.redisClient.send('SMEMBERS', [dependentKey])
+    const dependents = await this.queue.redisClient.send('SMEMBERS', [dependentKey]) as string[]
 
     if (!dependents || dependents.length === 0) {
       return
     }
 
-    // Check each dependent job
     for (const depJobId of dependents) {
-      // Check if all dependencies of this dependent job are completed
-      const depJob = await this.queue.getJob(depJobId as string)
-      if (!depJob || !depJob.dependencies) {
+      const dependentJob = await this.queue.getJob(depJobId)
+      if (!dependentJob || !dependentJob.dependencies?.length) {
         continue
       }
 
-      // Check if all dependencies are completed
-      let allDependenciesCompleted = true
-      for (const dependency of depJob.dependencies) {
-        const depJob = await this.queue.getJob(dependency)
-        if (depJob && !depJob.finishedOn) {
-          allDependenciesCompleted = false
+      let allDependenciesSucceeded = true
+      for (const dependencyId of dependentJob.dependencies) {
+        if (dependencyId === this.id) continue
+        const prereq = await this.queue.getJob(dependencyId)
+        if (prereq && (!prereq.finishedOn || prereq.failedReason)) {
+          allDependenciesSucceeded = false
           break
         }
       }
 
-      if (allDependenciesCompleted) {
-        // All dependencies are now completed, move to waiting
-        await this.queue.redisClient.send('SREM', [this.queue.getKey('dependency-wait'), depJobId])
-        await this.queue.redisClient.send('LPUSH', [this.queue.getKey('waiting'), depJobId])
+      if (allDependenciesSucceeded) {
+        const processAt = dependentJob.opts.delay && dependentJob.opts.delay > 0
+          ? Date.now() + dependentJob.opts.delay
+          : 0
+        await scriptLoader.execCommand(
+          this.queue.redisClient,
+          'unblockDependent',
+          [
+            this.queue.getKey('dependency-wait'),
+            this.queue.getKey('waiting'),
+            this.queue.getKey('delayed'),
+          ],
+          [depJobId, processAt.toString(), dependentJob.opts.lifo ? '1' : '0'],
+        )
       }
     }
+
+    await this.queue.redisClient.send('DEL', [dependentKey])
   }
 }

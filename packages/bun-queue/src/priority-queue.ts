@@ -1,15 +1,16 @@
 import type { RedisClient } from 'bun'
 import type { JobEvents } from './events'
 import type { JobOptions, JobStatus, PriorityLevel, PriorityQueueOptions, QueueConfig } from './types'
+import { scriptLoader } from './commands'
 import { Job } from './job'
 import { createLogger } from './logger'
 import { Queue } from './queue'
 import { DEFAULT_PRIORITY_LEVEL, MAX_PRIORITY_LEVELS } from './types'
-import { generateId } from './utils'
+import { generateId, mergeOptions, toError } from './utils'
 
 /**
- * PriorityQueue implements a queue with priority support
- * It maintains separate priority queues and processes higher priority jobs first
+ * PriorityQueue maintains separate priority buckets and drains higher priority
+ * levels into the worker's waiting queue first using atomic Lua transfers.
  */
 export class PriorityQueue<T = any> {
   name: string
@@ -19,461 +20,364 @@ export class PriorityQueue<T = any> {
   events: JobEvents
 
   private readonly baseQueue: Queue<T>
+  private readonly defaultJobOptions: JobOptions | undefined
   private readonly priorityLevels: number
   private readonly defaultPriorityLevel: number
-  private readonly dynamicReordering: boolean
-  private readonly reorderInterval: number
-  private reorderTimer: NodeJS.Timeout | null = null
   private readonly logger = createLogger('priority')
-  private jobMoverTimer: NodeJS.Timeout | null = null
+  private jobMoverTimer: ReturnType<typeof setInterval> | null = null
+  private moverInFlight: Promise<void> | null = null
+  private closed = false
 
   constructor(
     name: string,
     priorityOptions: PriorityQueueOptions = {},
     queueOptions?: QueueConfig,
   ) {
-    // Create the underlying queue
-    this.baseQueue = new Queue<T>(name, queueOptions as any)
+    this.baseQueue = new Queue<T>(name, queueOptions)
+    this.defaultJobOptions = queueOptions?.defaultJobOptions
 
-    // Copy basic properties from the underlying queue
     this.name = this.baseQueue.name
     this.prefix = this.baseQueue.prefix
     this.redisClient = this.baseQueue.redisClient
     this.keyPrefix = this.baseQueue.keyPrefix
     this.events = this.baseQueue.events
+    this.logger.setLevel(this.baseQueue.getLogLevel())
 
-    // Set up priority queue options
-    this.priorityLevels = priorityOptions.levels || MAX_PRIORITY_LEVELS
-    this.defaultPriorityLevel = priorityOptions.defaultLevel || DEFAULT_PRIORITY_LEVEL
-    this.dynamicReordering = priorityOptions.dynamicReordering || false
-    this.reorderInterval = priorityOptions.reorderInterval || 5000 // Default: check every 5 seconds
+    this.priorityLevels = priorityOptions.levels ?? MAX_PRIORITY_LEVELS
+    this.defaultPriorityLevel = priorityOptions.defaultLevel ?? DEFAULT_PRIORITY_LEVEL
 
-    // Validate options
-    if (this.priorityLevels <= 0) {
-      throw new Error('Priority levels must be greater than 0')
+    if (!Number.isInteger(this.priorityLevels) || this.priorityLevels <= 0) {
+      throw new Error('Priority levels must be a positive integer')
     }
 
-    if (this.defaultPriorityLevel < 0 || this.defaultPriorityLevel >= this.priorityLevels) {
+    if (!Number.isInteger(this.defaultPriorityLevel) || this.defaultPriorityLevel < 0 || this.defaultPriorityLevel >= this.priorityLevels) {
       throw new Error(`Default priority level must be between 0 and ${this.priorityLevels - 1}`)
     }
 
     this.logger.info(`Priority queue created with ${this.priorityLevels} priority levels, default level: ${this.defaultPriorityLevel}`)
-
-    // Start dynamic reordering if enabled
-    if (this.dynamicReordering) {
-      this.startDynamicReordering()
-      this.logger.info('Dynamic reordering enabled')
-    }
   }
 
   /**
-   * Add a job to the priority queue
+   * Add a job to the priority queue (higher numeric priority executes first).
    */
   async add(data: T, options?: JobOptions): Promise<Job<T>> {
-    // Get priority from options or use default
-    const priority = options?.priority ?? this.defaultPriorityLevel
+    await this.baseQueue.ensureReady()
 
-    // Validate priority
-    if (priority < 0 || priority >= this.priorityLevels) {
+    const opts = mergeOptions(options, this.defaultJobOptions)
+    const priority = opts.priority ?? this.defaultPriorityLevel
+
+    if (!Number.isInteger(priority) || priority < 0 || priority >= this.priorityLevels) {
       throw new Error(`Priority level must be between 0 and ${this.priorityLevels - 1}`)
     }
 
-    // Use the parent add method but customize where the job goes
-    const opts = {
-      ...options,
-      priority,
+    opts.priority = priority
+
+    // Check queue rate limiter if configured
+    const rateCheck = await this.baseQueue.isRateLimited(undefined, data)
+    if (rateCheck.limited) {
+      opts.delay = Math.max(opts.delay ?? 0, Math.max(rateCheck.resetIn, 1))
     }
 
     try {
       const jobId = opts.jobId || generateId()
       const timestamp = Date.now()
-
-      // Store the job
       const jobKey = this.getJobKey(jobId)
 
-      // Store the job data with priority
-      await this.redisClient.send('HMSET', [
-        jobKey,
+      if (opts.jobId && await this.redisClient.exists(jobKey)) {
+        const existing = await this.getJob(jobId)
+        if (existing) return existing
+      }
+
+      const dependencies = opts.dependsOn
+        ? (Array.isArray(opts.dependsOn) ? opts.dependsOn : [opts.dependsOn])
+        : undefined
+
+      const delayMs = opts.delay && opts.delay > 0 ? opts.delay : 0
+      const fields: string[] = [
         'id',
         jobId,
         'name',
         this.name,
         'data',
-        JSON.stringify(data),
+        JSON.stringify(data === undefined ? null : data),
         'timestamp',
         timestamp.toString(),
         'delay',
-        (opts.delay || 0).toString(),
+        delayMs.toString(),
         'opts',
         JSON.stringify(opts),
         'attemptsMade',
+        '0',
+        'stalledCount',
         '0',
         'progress',
         '0',
         'priority',
         priority.toString(),
-      ])
-
-      // Handle dependencies if any
-      const dependencies = opts.dependsOn
-        ? (Array.isArray(opts.dependsOn) ? opts.dependsOn : [opts.dependsOn])
-        : undefined
-
+      ]
       if (dependencies && dependencies.length > 0) {
-        // Store the dependencies with the job
-        await this.redisClient.send('HSET', [
-          jobKey,
-          'dependencies',
-          JSON.stringify(dependencies),
-        ])
+        fields.push('dependencies', JSON.stringify(dependencies))
+      }
 
-        // Check if all dependencies exist
-        const dependencyKeys = dependencies.map(depId => this.getJobKey(depId))
+      await this.redisClient.send('HSET', [jobKey, ...fields])
 
-        for (const depKey of dependencyKeys) {
-          const exists = await this.redisClient.exists(depKey)
-          if (!exists) {
-            this.logger.warn(`Dependency job ${depKey} does not exist for job ${jobId}`)
-            break
-          }
+      let hasPendingDependency = false
+      if (dependencies && dependencies.length > 0) {
+        await this.redisClient.send('SADD', [this.getKey('dependency-wait'), jobId])
+        for (const depId of dependencies) {
+          await this.redisClient.send('SADD', [`${this.getJobKey(depId)}:dependents`, jobId])
         }
-
-        // Check if any dependency is not yet completed
-        let hasPendingDependency = false
         for (const depId of dependencies) {
           const depJob = await this.getJob(depId)
-          if (depJob && !depJob.finishedOn) {
+          if (depJob && (!depJob.finishedOn || depJob.failedReason)) {
             hasPendingDependency = true
             break
           }
         }
-
-        // Store job ID in a dependency waiting set for each dependency
-        for (const depId of dependencies) {
-          const dependentKey = `${this.getJobKey(depId)}:dependents`
-          await this.redisClient.send('SADD', [dependentKey, jobId])
-        }
-
-        // Add to dependency wait list if dependencies are not completed
-        if (hasPendingDependency) {
-          await this.redisClient.send('SADD', [this.getKey('dependency-wait'), jobId])
-
-          const job = new Job<T>(this.baseQueue, jobId)
-          await job.refresh()
-          this.events.emitJobAdded(jobId, this.name)
-          return job
+        if (!hasPendingDependency) {
+          await this.redisClient.send('SREM', [this.getKey('dependency-wait'), jobId])
         }
       }
 
-      // If we have a delay, add to delayed set
-      if (opts.delay && opts.delay > 0) {
-        const processAt = timestamp + opts.delay
-        await this.redisClient.send('ZADD', [
-          this.getKey('delayed'),
-          processAt.toString(),
-          jobId,
-        ])
-
-        this.events.emitJobDelayed(jobId, opts.delay)
-      }
-      else {
-        // Add to the appropriate priority queue
-        const priorityKey = this.getPriorityKey(priority)
-        const pushCmd = opts.lifo ? 'RPUSH' : 'LPUSH'
-        await this.redisClient.send(pushCmd, [priorityKey, jobId])
+      if (!hasPendingDependency) {
+        if (delayMs > 0) {
+          const processAt = timestamp + delayMs
+          await this.redisClient.send('ZADD', [this.getKey('delayed'), processAt.toString(), jobId])
+        }
+        else {
+          // FIFO uses RPUSH + LPOP; LIFO uses LPUSH + LPOP
+          const pushCmd = opts.lifo ? 'LPUSH' : 'RPUSH'
+          await this.redisClient.send(pushCmd, [this.getPriorityKey(priority), jobId])
+        }
       }
 
-      // Get the job with full details
       const job = new Job<T>(this.baseQueue, jobId)
-      await job.refresh()
+      job.name = this.name
+      job.data = data
+      job.opts = opts
+      job.delay = delayMs
+      job.timestamp = timestamp
+      job.dependencies = dependencies ? [...dependencies] : []
 
       this.events.emitJobAdded(jobId, this.name)
+      if (delayMs > 0 && !hasPendingDependency) {
+        this.events.emitJobDelayed(jobId, delayMs)
+      }
+
       return job
     }
-    catch (error) {
-      this.logger.error(`Error adding job to priority queue: ${(error as Error).message}`)
+    catch (err) {
+      const error = toError(err)
+      this.logger.error(`Error adding job to priority queue ${this.name}: ${error.message}`)
+      this.events.emitError(error)
       throw error
     }
   }
 
   /**
-   * Process jobs with a given handler function and concurrency
+   * Atomically update a pending job's priority level (no wipe-and-rewrite races).
    */
-  process(concurrency: number, handler: (job: Job<T>) => Promise<any>): void {
-    // Create a custom worker that will process jobs by priority
+  async updateJobPriority(jobId: string, newPriority: PriorityLevel): Promise<boolean> {
+    await this.baseQueue.ensureReady()
 
-    // First, start the job mover to ensure priority jobs are moved to the waiting queue
-    this.startJobMover()
-
-    // Then, process jobs using the base queue
-    this.baseQueue.process(concurrency, handler)
-
-    // Start dynamic reordering if enabled
-    if (this.dynamicReordering && !this.reorderTimer) {
-      this.startDynamicReordering()
+    if (!Number.isInteger(newPriority) || newPriority < 0 || newPriority >= this.priorityLevels) {
+      throw new Error(`Priority level must be between 0 and ${this.priorityLevels - 1}`)
     }
+
+    const job = await this.getJob(jobId)
+    if (!job) return false
+
+    const oldPriority = job.opts.priority ?? this.defaultPriorityLevel
+    if (oldPriority === newPriority) return true
+
+    const updatedOpts = { ...job.opts, priority: newPriority }
+    const moved = await scriptLoader.execCommand(
+      this.redisClient,
+      'changePriority',
+      [
+        this.getPriorityKey(oldPriority),
+        this.getPriorityKey(newPriority),
+        this.getJobKey(jobId),
+      ],
+      [jobId, JSON.stringify(updatedOpts), job.opts.lifo ? '1' : '0'],
+    )
+
+    if (Number(moved) === 1) {
+      await this.redisClient.send('HSET', [this.getJobKey(jobId), 'priority', newPriority.toString()])
+      return true
+    }
+
+    return false
   }
 
   /**
-   * Close the priority queue and cleanup
+   * Process jobs in strict highest-to-lowest priority order.
+   */
+  process(concurrency: number, handler: (job: Job<T>) => Promise<any>): void {
+    // Drain initial priority buckets before starting the worker so highest-priority
+    // jobs are immediately available in strict order
+    void this.moveJobsToWaiting().then(() => {
+      if (this.closed) return
+      this.baseQueue.process(concurrency, handler)
+      this.startJobMover()
+    })
+  }
+
+  /**
+   * Stop processing jobs and release all timers/resources.
    */
   async close(): Promise<void> {
-    // Stop reordering timer if running
-    if (this.reorderTimer) {
-      clearInterval(this.reorderTimer)
-      this.reorderTimer = null
-    }
+    this.closed = true
 
-    // Stop job mover timer if running
     if (this.jobMoverTimer) {
       clearInterval(this.jobMoverTimer)
       this.jobMoverTimer = null
     }
 
-    // Close the underlying queue (which also stops the worker)
+    if (this.moverInFlight) {
+      await this.moverInFlight.catch(() => {})
+    }
+
     await this.baseQueue.close()
   }
 
-  /**
-   * Get job by ID - delegated to underlying queue
-   */
   async getJob(jobId: string): Promise<Job<T> | null> {
     return this.baseQueue.getJob(jobId)
   }
 
-  /**
-   * Forward other common queue methods to the underlying queue
-   */
-  async removeJob(jobId: string): Promise<void> {
-    return this.baseQueue.removeJob(jobId)
+  async pause(): Promise<void> {
+    return this.baseQueue.pause()
   }
 
-  async getJobs(status: JobStatus, start = 0, end = -1): Promise<Job<T>[]> {
-    // Get jobs from the standard queue
-    const standardJobs = await this.baseQueue.getJobs(status, start, end)
+  async resume(): Promise<void> {
+    return this.baseQueue.resume()
+  }
 
-    // If we're not looking for waiting jobs, just return standard jobs
+  async removeJob(jobId: string): Promise<void> {
+    await this.baseQueue.ensureReady()
+    await Promise.all(
+      Array.from({ length: this.priorityLevels }, (_, p) =>
+        this.redisClient.send('LREM', [this.getPriorityKey(p), '0', jobId])),
+    )
+    await this.baseQueue.removeJob(jobId)
+  }
+
+  /**
+   * Get jobs by status with accurate slice pagination across priority levels.
+   */
+  async getJobs(status: JobStatus, start = 0, end = -1): Promise<Job<T>[]> {
     if (status !== 'waiting') {
-      return standardJobs
+      return this.baseQueue.getJobs(status, start, end)
     }
 
-    // For waiting status, we need to also check priority queues
-    const priorityJobs: Job<T>[] = []
+    // Collect waiting job IDs in priority order (already-staged waiting first, then priority levels high -> low)
+    const allIds: string[] = []
+    const stagedIds = await this.redisClient.send('LRANGE', [this.getKey('waiting'), '0', '-1']) as string[]
+    if (stagedIds?.length) allIds.push(...stagedIds)
 
     for (let priority = this.priorityLevels - 1; priority >= 0; priority--) {
-      const priorityKey = this.getPriorityKey(priority)
-      const jobIds = await this.redisClient.send('LRANGE', [priorityKey, start.toString(), end.toString()])
-
-      if (jobIds && jobIds.length > 0) {
-        for (const jobId of jobIds) {
-          const job = await this.getJob(jobId)
-          if (job) {
-            priorityJobs.push(job)
-          }
-        }
-      }
+      const bucketIds = await this.redisClient.send('LRANGE', [this.getPriorityKey(priority), '0', '-1']) as string[]
+      if (bucketIds?.length) allIds.push(...bucketIds)
     }
 
-    // Combine all jobs
-    return [...priorityJobs, ...standardJobs]
+    const len = allIds.length
+    if (len === 0) return []
+    const s = start < 0 ? Math.max(0, len + start) : start
+    const e = end < 0 ? len + end : Math.min(len - 1, end)
+    if (s > e || s >= len) return []
+
+    const pageIds = allIds.slice(s, e + 1)
+    const jobs = await Promise.all(pageIds.map(id => this.getJob(id)))
+    return jobs.filter((j): j is Job<T> => j !== null)
   }
 
   async getJobCounts(): Promise<Record<JobStatus, number>> {
-    // Get job counts from the regular queue
-    const baseJobCounts = await this.baseQueue.getJobCounts()
+    const counts = await this.baseQueue.getJobCounts()
+    const bucketCounts = await Promise.all(
+      Array.from({ length: this.priorityLevels }, (_, p) =>
+        this.redisClient.send('LLEN', [this.getPriorityKey(p)])),
+    )
 
-    // Add in counts for our priority queues
-    const waitingJobs = baseJobCounts.waiting || 0
-    let priorityJobs = 0
-
-    for (let priority = 0; priority < this.priorityLevels; priority++) {
-      const priorityKey = this.getPriorityKey(priority)
-      const countResult = await this.redisClient.send('LLEN', [priorityKey])
-      const count = typeof countResult === 'string' ? Number.parseInt(countResult, 10) : Number(countResult)
-      priorityJobs += count
+    let priorityWaiting = 0
+    for (const c of bucketCounts) {
+      priorityWaiting += Number(c) || 0
     }
-
-    return {
-      ...baseJobCounts,
-      waiting: waitingJobs + priorityJobs,
-    }
+    counts.waiting += priorityWaiting
+    return counts
   }
 
   async empty(): Promise<void> {
-    // Empty regular queue
     await this.baseQueue.empty()
-
-    // Empty priority queues using Lua for atomicity
-    const keys: string[] = []
-    for (let priority = 0; priority < this.priorityLevels; priority++) {
-      keys.push(this.getPriorityKey(priority))
-    }
-    if (keys.length > 0) {
-      const lua = `for i = 1, #KEYS do redis.call('DEL', KEYS[i]) end return 1`
-      await this.redisClient.send('EVAL', [lua, keys.length.toString(), ...keys])
-    }
   }
 
-  /**
-   * Move jobs from priority queues to the standard waiting queue
-   * This allows the standard worker to process them in priority order
-   */
-  private async moveJobsToWaiting(): Promise<void> {
-    // Check priority queues from highest to lowest
-    for (let priority = this.priorityLevels - 1; priority >= 0; priority--) {
-      const priorityKey = this.getPriorityKey(priority)
-
-      // See if there are any jobs in this priority queue
-      const lengthResult = await this.redisClient.send('LLEN', [priorityKey])
-      const length = typeof lengthResult === 'string' ? Number.parseInt(lengthResult, 10) : Number(lengthResult)
-
-      if (length && length > 0) {
-        // Get all jobs from this priority level
-        const jobIds = await this.redisClient.send('LRANGE', [priorityKey, '0', '-1'])
-
-        if (jobIds && jobIds.length > 0) {
-          // Move jobs to the front of the waiting queue atomically
-          const waitingKey = this.getKey('waiting')
-          const lua = `
-            redis.call('DEL', KEYS[1])
-            for i = #ARGV, 1, -1 do
-              redis.call('LPUSH', KEYS[2], ARGV[i])
-            end
-            return 1
-          `
-          await this.redisClient.send('EVAL', [
-            lua, '2', priorityKey, waitingKey,
-            ...jobIds,
-          ])
-        }
-      }
-    }
+  async ping(): Promise<boolean> {
+    return this.baseQueue.ping()
   }
 
-  /**
-   * Start a timer to periodically move jobs from priority queues to the waiting queue
-   */
-  private startJobMover(): void {
-    // Move jobs immediately to start
-    this.moveJobsToWaiting().catch(err =>
-      this.logger.error(`Error moving priority jobs to waiting: ${(err as Error).message}`),
-    )
-
-    // Then set up interval to do it periodically (faster than the worker tick)
-    this.jobMoverTimer = setInterval(() => {
-      this.moveJobsToWaiting().catch(err =>
-        this.logger.error(`Error moving priority jobs to waiting: ${(err as Error).message}`),
-      )
-    }, 25) // Faster than the standard worker tick (50ms)
-  }
-
-  /**
-   * Dynamically reorder jobs based on priority
-   */
-  private async reorderJobs(): Promise<void> {
-    try {
-      this.logger.debug('Running dynamic job reordering')
-
-      // Get all waiting jobs across all priority queues
-      const allJobIds: string[] = []
-      const jobPriorities: Record<string, number> = {}
-
-      for (let priority = 0; priority < this.priorityLevels; priority++) {
-        const priorityKey = this.getPriorityKey(priority)
-        const jobIds = await this.redisClient.send('LRANGE', [priorityKey, '0', '-1'])
-
-        if (jobIds && jobIds.length > 0) {
-          for (const jobId of jobIds) {
-            allJobIds.push(jobId)
-            jobPriorities[jobId] = priority
-          }
-        }
-      }
-
-      // If no jobs to reorder, we're done
-      if (allJobIds.length === 0) {
-        return
-      }
-
-      // Get current job details and recompute priorities
-      const jobsToRequeue: Array<{ jobId: string, priority: number }> = []
-      for (const jobId of allJobIds) {
-        const job = await this.getJob(jobId)
-
-        if (job) {
-          // Get current priority from job options (it may have changed)
-          const currentPriority = job.opts.priority ?? this.defaultPriorityLevel
-
-          // If priority changed, update our tracking
-          if (currentPriority !== jobPriorities[jobId]) {
-            jobPriorities[jobId] = currentPriority
-          }
-
-          jobsToRequeue.push({ jobId, priority: jobPriorities[jobId] })
-        }
-      }
-
-      // Reorder atomically using Lua
-      // KEYS: all priority queue keys
-      // ARGV: pairs of [priority_index, jobId] for requeuing
-      const priorityKeys: string[] = []
-      for (let priority = 0; priority < this.priorityLevels; priority++) {
-        priorityKeys.push(this.getPriorityKey(priority))
-      }
-
-      const luaArgs: string[] = []
-      for (const { jobId, priority } of jobsToRequeue) {
-        luaArgs.push(priority.toString(), jobId)
-      }
-
-      const lua = `
-        for i = 1, #KEYS do redis.call('DEL', KEYS[i]) end
-        for i = 1, #ARGV, 2 do
-          local pIdx = tonumber(ARGV[i]) + 1
-          redis.call('RPUSH', KEYS[pIdx], ARGV[i+1])
-        end
-        return 1
-      `
-      await this.redisClient.send('EVAL', [
-        lua, priorityKeys.length.toString(), ...priorityKeys, ...luaArgs,
-      ])
-
-      this.logger.debug(`Reordered ${allJobIds.length} jobs across ${this.priorityLevels} priority levels`)
-    }
-    catch (error) {
-      this.logger.error(`Error during job reordering: ${(error as Error).message}`)
-    }
-  }
-
-  /**
-   * Start the dynamic reordering timer
-   */
-  private startDynamicReordering(): void {
-    if (this.reorderTimer) {
-      clearInterval(this.reorderTimer)
-    }
-
-    this.reorderTimer = setInterval(() => this.reorderJobs(), this.reorderInterval)
-  }
-
-  /**
-   * Get a Redis key scoped to this queue
-   */
   getKey(name: string): string {
     return this.baseQueue.getKey(name)
   }
 
-  /**
-   * Get a Redis key for a job
-   */
   getJobKey(jobId: string): string {
     return this.baseQueue.getJobKey(jobId)
   }
 
+  getPriorityKey(level: PriorityLevel): string {
+    return `${this.keyPrefix}:priority:${level}`
+  }
+
   /**
-   * Get the Redis key for a specific priority level
+   * Atomically drain priority buckets from highest to lowest into `waiting`
+   * using `LPOP` -> `RPUSH`, ensuring highest priority executes FIRST with zero data loss.
    */
-  private getPriorityKey(priority: PriorityLevel): string {
-    return `${this.keyPrefix}:priority:${priority}`
+  async moveJobsToWaiting(batchSize = 100): Promise<void> {
+    if (this.closed) return
+    try {
+      for (let priority = this.priorityLevels - 1; priority >= 0; priority--) {
+        if (this.closed) break
+        await scriptLoader.execCommand(
+          this.redisClient,
+          'priorityMoveBatch',
+          [this.getPriorityKey(priority), this.getKey('waiting')],
+          [batchSize.toString()],
+        )
+      }
+    }
+    catch (err) {
+      this.logger.error(`Error moving priority jobs to waiting: ${toError(err).message}`)
+    }
+  }
+
+  private startJobMover(): void {
+    if (this.jobMoverTimer) {
+      clearInterval(this.jobMoverTimer)
+      this.jobMoverTimer = null
+    }
+
+    this.jobMoverTimer = setInterval(() => {
+      if (this.closed || this.moverInFlight) return
+      const run = this.moveJobsToWaiting().finally(() => {
+        if (this.moverInFlight === run) {
+          this.moverInFlight = null
+        }
+      })
+      this.moverInFlight = run
+    }, 20)
+
+    if (typeof this.jobMoverTimer.unref === 'function') {
+      this.jobMoverTimer.unref()
+    }
+  }
+
+  async getPriorityCounts(): Promise<Record<PriorityLevel, number>> {
+    const counts: Record<PriorityLevel, number> = {}
+    const lengths = await Promise.all(
+      Array.from({ length: this.priorityLevels }, (_, p) =>
+        this.redisClient.send('LLEN', [this.getPriorityKey(p)])),
+    )
+    for (let i = 0; i < this.priorityLevels; i++) {
+      counts[i] = Number(lengths[i]) || 0
+    }
+    return counts
   }
 }
