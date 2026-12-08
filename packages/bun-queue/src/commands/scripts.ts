@@ -45,6 +45,7 @@ export type ScriptName =
   | 'jobUpdateField'
   | 'jobLog'
   | 'jobGetState'
+  | 'busBatchRecordOutcome'
 
 export const BUNDLED_SCRIPTS: Record<ScriptName, BundledScript> = {
   /**
@@ -1419,6 +1420,83 @@ if redis.call('LPOS', KEYS[8], id) then
   return 'failed'
 end
 return 'unknown'
+`.trim(),
+  },
+
+  /**
+   * Atomically record a Bus.batch() job outcome across processes, deduplicate by jobId,
+   * enforce allowFailures/allowedFailures auto-cancellation, mark finishedAt/status,
+   * and pop the next concurrency-gated job spec if withConcurrency(n) is active.
+   * KEYS[1] = bus-batch hash
+   * KEYS[2] = bus-batch failed jobIds set
+   * KEYS[3] = bus-batch pending-queue list (for withConcurrency sliding window)
+   * KEYS[4] = bus-batch recorded jobIds set (dedup)
+   * ARGV[1] = jobId
+   * ARGV[2] = failed ('1' or '0')
+   * ARGV[3] = nowMs
+   * Returns: { recorded (0|1), processedJobs, failedJobs, totalJobs, status, finishedAt, nextJobSpec }
+   */
+  busBatchRecordOutcome: {
+    name: 'busBatchRecordOutcome',
+    numberOfKeys: 4,
+    lua: `
+if redis.call('EXISTS', KEYS[1]) == 0 then
+  return { 0 }
+end
+local jobId = ARGV[1]
+local isFailed = ARGV[2] == '1'
+local nowStr = ARGV[3]
+
+if redis.call('SADD', KEYS[4], jobId) == 0 then
+  return { 0 }
+end
+
+local processedJobs = redis.call('HINCRBY', KEYS[1], 'processedJobs', 1)
+local failedJobs = tonumber(redis.call('HGET', KEYS[1], 'failedJobs')) or 0
+if isFailed then
+  failedJobs = redis.call('HINCRBY', KEYS[1], 'failedJobs', 1)
+  redis.call('SADD', KEYS[2], jobId)
+end
+
+local totalJobs = tonumber(redis.call('HGET', KEYS[1], 'totalJobs')) or 0
+local allowFailures = redis.call('HGET', KEYS[1], 'allowFailures') == '1'
+local allowedFailuresRaw = redis.call('HGET', KEYS[1], 'allowedFailures')
+local allowedFailures = allowedFailuresRaw and tonumber(allowedFailuresRaw) or nil
+local status = redis.call('HGET', KEYS[1], 'status') or 'waiting'
+local finishedAt = redis.call('HGET', KEYS[1], 'finishedAt') or ''
+
+local exceeded = isFailed and ((not allowFailures) or (allowedFailures ~= nil and failedJobs > allowedFailures))
+if exceeded and status ~= 'cancelled' then
+  status = 'cancelled'
+  finishedAt = nowStr
+  redis.call('HSET', KEYS[1], 'status', 'cancelled', 'cancelledAt', nowStr, 'finishedAt', nowStr, 'progress', '100')
+  redis.call('DEL', KEYS[3])
+elseif processedJobs >= totalJobs then
+  if status ~= 'cancelled' then
+    status = (failedJobs > 0 and not allowFailures) and 'failed' or 'completed'
+  end
+  if finishedAt == '' then
+    finishedAt = nowStr
+  end
+  redis.call('HSET', KEYS[1], 'status', status, 'finishedAt', finishedAt, 'progress', '100')
+  redis.call('DEL', KEYS[3])
+else
+  local pct = totalJobs > 0 and math.floor((processedJobs * 100) / totalJobs) or 100
+  if status == 'waiting' then
+    status = 'active'
+  end
+  redis.call('HSET', KEYS[1], 'status', status, 'progress', tostring(pct))
+end
+
+local nextSpec = ''
+if status ~= 'cancelled' and finishedAt == '' then
+  local popped = redis.call('LPOP', KEYS[3])
+  if popped then
+    nextSpec = popped
+  end
+end
+
+return { 1, processedJobs, failedJobs, totalJobs, status, finishedAt, nextSpec }
 `.trim(),
   },
 }

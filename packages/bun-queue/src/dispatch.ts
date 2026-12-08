@@ -1,7 +1,8 @@
 import type { Job } from './job'
 import type { JobContract } from './job-base'
 import type { BackoffOptions } from './types'
-import { registerHandler } from './job-registry'
+import { registerHandler, unregisterHandler } from './job-registry'
+import { JobMiddlewareStack } from './middleware'
 import { serializeJobContract } from './queue'
 import { getQueueManager } from './queue-manager'
 import { generateId } from './utils'
@@ -138,7 +139,7 @@ export class DispatchableChain implements DispatchChain {
     if (typeof job.dispatchSync === 'function') {
       return job.dispatchSync(...this.args)
     }
-    return job.handle(...this.args)
+    return executeContractSync(job, this.args)
   }
 
   async dispatchIf(condition: boolean): Promise<Job<any> | null> {
@@ -165,11 +166,42 @@ export async function dispatch(job: JobContract, ...args: any[]): Promise<Job<an
   return queue.dispatchJob(job, ...args)
 }
 
+async function executeContractSync(job: JobContract, args: any[]): Promise<any> {
+  const run = async (): Promise<any> => {
+    const mwProp = (job as any).middleware
+    const rawMw = typeof mwProp === 'function' ? mwProp.call(job) : mwProp
+    const middlewares = Array.isArray(rawMw) ? rawMw : []
+    if (middlewares.length > 0) {
+      return new JobMiddlewareStack(job, middlewares).execute(() => Promise.resolve(job.handle(...args)))
+    }
+    return job.handle(...args)
+  }
+
+  const timeoutMs = Number(job.timeout)
+  if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
+    let timer: ReturnType<typeof setTimeout> | null = null
+    try {
+      return await Promise.race([
+        run(),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error(`Job timed out after ${timeoutMs}ms`)), timeoutMs)
+          if (typeof timer.unref === 'function') timer.unref()
+        }),
+      ])
+    }
+    finally {
+      if (timer) clearTimeout(timer)
+    }
+  }
+
+  return run()
+}
+
 export async function dispatchSync(job: JobContract, ...args: any[]): Promise<any> {
   if (typeof job.dispatchSync === 'function') {
     return job.dispatchSync(...args)
   }
-  return job.handle(...args)
+  return executeContractSync(job, args)
 }
 
 export async function dispatchIf(condition: boolean, job: JobContract, ...args: any[]): Promise<Job<any> | null> {
@@ -200,37 +232,76 @@ export function chain(job: JobContract, ...args: any[]): DispatchChain {
 }
 
 /**
- * Dispatch jobs sequentially by wiring `dependsOn` between consecutive jobs so
- * job N+1 executes only after job N succeeds.
+ * Dispatch jobs sequentially so job N+1 executes ONLY after job N succeeds, and
+ * fails/stops downstream jobs if an upstream job permanently fails.
+ * Supports both single-queue chains (via native `dependsOn` + `onDependencyFail: 'fail'`)
+ * and cross-queue chains (via atomic `_chainNext` continuation dispatched on completion).
  */
 export async function dispatchChain(jobs: JobContract[]): Promise<Job<any>[]> {
   if (jobs.length === 0) return []
 
   const manager = getQueueManager()
-  const dispatched: Job<any>[] = []
-  let previousJobId: string | undefined
+  const targets = jobs.map(job => ({
+    job,
+    conn: job.connection || manager.getDefaultConnection(),
+    queueName: job.queue || 'default',
+  }))
 
-  for (const job of jobs) {
-    const conn = job.connection || manager.getDefaultConnection()
-    const queue = manager.connection(conn).queue(job.queue || 'default')
+  const firstTarget = targets[0]
+  const allSameQueue = targets.every(t => t.conn === firstTarget.conn && t.queueName === firstTarget.queueName)
 
-    const queued = await queue.add(
-      serializeJobContract(job, []),
-      {
+  if (allSameQueue) {
+    const queue = manager.connection(firstTarget.conn).queue(firstTarget.queueName)
+    const dispatched: Job<any>[] = []
+    let previousJobId: string | undefined
+
+    for (const { job } of targets) {
+      const queued = await queue.add(
+        serializeJobContract(job, []),
+        {
+          delay: job.delay,
+          attempts: job.tries,
+          timeout: job.timeout,
+          backoff: job.backoff,
+          jobId: job.uniqueId?.(),
+          dependsOn: previousJobId,
+          onDependencyFail: 'fail',
+        },
+      )
+
+      dispatched.push(queued)
+      previousJobId = queued.id
+    }
+
+    return dispatched
+  }
+
+  // Cross-queue chain: nest remaining steps in `_chainNext` so step N+1 is dispatched onto its
+  // target queue ONLY when step N completes (and never runs if step N fails).
+  const buildSpec = (idx: number): Record<string, any> => {
+    const { job, conn, queueName } = targets[idx]
+    const extra: Record<string, any> = {}
+    if (idx + 1 < targets.length) {
+      extra._chainNext = buildSpec(idx + 1)
+    }
+    return {
+      connection: conn,
+      queue: queueName,
+      data: serializeJobContract(job, [], extra),
+      opts: {
         delay: job.delay,
         attempts: job.tries,
         timeout: job.timeout,
         backoff: job.backoff,
         jobId: job.uniqueId?.(),
-        dependsOn: previousJobId,
       },
-    )
-
-    dispatched.push(queued)
-    previousJobId = queued.id
+    }
   }
 
-  return dispatched
+  const rootSpec = buildSpec(0)
+  const rootQueue = manager.connection(rootSpec.connection).queue(rootSpec.queue)
+  const rootJob = await rootQueue.add(rootSpec.data, rootSpec.opts)
+  return [rootJob]
 }
 
 /**
@@ -268,21 +339,27 @@ export async function dispatchFunction(
 ): Promise<Job<QueuedClosure>> {
   const handlerName = `fn:${fn.name || 'anonymous'}:${generateId()}`
   registerHandler(handlerName, fn)
-  const manager = getQueueManager()
-  const queue = manager.connection(options.connection).queue<QueuedClosure>(options.queue || 'default')
-  return queue.add(
-    {
-      type: 'handler',
-      handlerName,
-      args,
-      ephemeral: true,
-    },
-    {
-      delay: options.delay,
-      attempts: options.attempts,
-      timeout: options.timeout,
-    },
-  )
+  try {
+    const manager = getQueueManager()
+    const queue = manager.connection(options.connection).queue<QueuedClosure>(options.queue || 'default')
+    return await queue.add(
+      {
+        type: 'handler',
+        handlerName,
+        args,
+        ephemeral: true,
+      },
+      {
+        delay: options.delay,
+        attempts: options.attempts,
+        timeout: options.timeout,
+      },
+    )
+  }
+  catch (err) {
+    unregisterHandler(handlerName)
+    throw err
+  }
 }
 
 // Re-export the unified Batch builder from `./jobs/bus` so there is only ONE batch API

@@ -19,6 +19,13 @@ export class LockContentionError extends Error {
   }
 }
 
+export interface WorkerClaimGate {
+  /** Try to synchronously reserve up to `max` execution permits before claiming from Redis. */
+  tryReserve: (max: number) => number
+  /** Release `count` previously reserved permits (default 1). */
+  release: (count?: number) => void
+}
+
 export class Worker<T = any> {
   queue: Queue<T>
   concurrency: number
@@ -29,6 +36,7 @@ export class Worker<T = any> {
   private microtaskQueued = false
   private microtaskBurst = 0
   private readonly activeControllers = new Map<string, AbortController>()
+  private readonly claimGate?: WorkerClaimGate
   private inFlightPoll: Promise<void> | null = null
   private idleDelayMs = 10
   private readonly minPollDelayMs = 10
@@ -40,6 +48,7 @@ export class Worker<T = any> {
     queue: Queue<T>,
     concurrency: number,
     handler: (job: Job<T>, signal?: AbortSignal) => Promise<any>,
+    options?: { claimGate?: WorkerClaimGate },
   ) {
     if (!Number.isFinite(concurrency) || concurrency <= 0) {
       throw new Error('Concurrency must be greater than 0')
@@ -47,6 +56,7 @@ export class Worker<T = any> {
     this.queue = queue
     this.concurrency = Math.floor(concurrency)
     this.handler = handler
+    this.claimGate = options?.claimGate
     this.processing = new Map()
     this.running = false
     this.timer = null
@@ -198,12 +208,18 @@ export class Worker<T = any> {
    * Atomically promote due delayed jobs AND claim available prioritized/waiting jobs in 1 RTT.
    */
   private async processJobs(): Promise<number> {
+    let reserved = 0
     try {
       if (!this.running) return 0
 
       const availableSlots = this.concurrency - this.processing.size
       if (availableSlots <= 0)
         return 0
+
+      const claimLimit = this.claimGate ? this.claimGate.tryReserve(availableSlots) : availableSlots
+      if (claimLimit <= 0)
+        return 0
+      reserved = this.claimGate ? claimLimit : 0
 
       const leaseToken = generateId()
       const now = Date.now()
@@ -219,11 +235,21 @@ export class Worker<T = any> {
           this.queue.getKey('prioritized'),
           this.queue.getKey('delayed-priorities'),
         ],
-        [availableSlots.toString(), now.toString(), leaseToken, '100'],
+        [claimLimit.toString(), now.toString(), leaseToken, '100'],
       ) as string[]
 
-      if (!claimed || claimed.length === 0)
+      if (!claimed || claimed.length === 0) {
+        if (reserved > 0) {
+          this.claimGate?.release(reserved)
+          reserved = 0
+        }
         return 0
+      }
+
+      if (reserved > claimed.length) {
+        this.claimGate?.release(reserved - claimed.length)
+      }
+      reserved = 0
 
       let started = 0
       for (const jobId of claimed) {
@@ -234,13 +260,16 @@ export class Worker<T = any> {
           prevController?.abort(new Error('Job reclaimed'))
         }
         this.queue.events?.emitJobActive(jobId)
-        this.processJob(jobId, leaseToken, now)
+        this.processJob(jobId, leaseToken, now, Boolean(this.claimGate))
         started += 1
       }
 
       return started
     }
     catch (err) {
+      if (reserved > 0) {
+        this.claimGate?.release(reserved)
+      }
       this.logger.error(`Error processing jobs: ${toError(err).message}`)
       return 0
     }
@@ -250,7 +279,7 @@ export class Worker<T = any> {
    * Process a single claimed job with lease fencing, heartbeats, AbortSignal,
    * timeout, retry backoff, and dead-letter support.
    */
-  private processJob(jobId: string, leaseToken: string, claimedAt: number): void {
+  private processJob(jobId: string, leaseToken: string, claimedAt: number, holdsGatePermit = false): void {
     let promise!: Promise<void>
     promise = (async () => {
       let job: Job<T> | null = null
@@ -383,6 +412,9 @@ export class Worker<T = any> {
         }
       }
       finally {
+        if (holdsGatePermit) {
+          this.claimGate?.release(1)
+        }
         if (this.processing.get(jobId) === promise) {
           this.processing.delete(jobId)
         }

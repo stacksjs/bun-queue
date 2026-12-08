@@ -2,38 +2,38 @@ import type { RedisClient } from 'bun'
 import type { Job } from './job'
 import type { Queue } from './queue'
 import type { Group, GroupOptions, JobOptions } from './types'
+import type { WorkerClaimGate } from './worker'
 import { scriptLoader } from './commands'
 import { createLogger } from './logger'
 import { normalizeHash } from './utils'
 import { Worker } from './worker'
 
 /**
- * Permit-handoff async semaphore: guarantees `active` never exceeds `max` even
- * when a synchronous `acquire()` races with a microtask wake-up from `release()`.
+ * Pre-claim concurrency permit pool for QueueGroup: reserves permits BEFORE a worker
+ * pops jobs into `active`, preventing false timeouts, cross-node starvation, and
+ * non-cancellable shutdown waits.
  */
-class AsyncSemaphore {
+class GroupPermitPool implements WorkerClaimGate {
   private active = 0
-  private readonly waiters: Array<() => void> = []
+  private readonly workers: Worker<any>[] = []
 
   constructor(private readonly max: number) {}
 
-  async acquire(): Promise<void> {
-    if (this.active < this.max) {
-      this.active += 1
-      return
-    }
-    // Permit is transferred directly by `release()` before resolving; do NOT increment again.
-    await new Promise<void>(resolve => this.waiters.push(resolve))
+  registerWorker(worker: Worker<any>): void {
+    this.workers.push(worker)
   }
 
-  release(): void {
-    const next = this.waiters.shift()
-    if (next) {
-      // Hand off active permit directly to next waiter (active count stays unchanged)
-      next()
-    }
-    else {
-      this.active = Math.max(0, this.active - 1)
+  tryReserve(requested: number): number {
+    const avail = Math.max(0, this.max - this.active)
+    const granted = Math.min(avail, Math.max(0, requested))
+    this.active += granted
+    return granted
+  }
+
+  release(count = 1): void {
+    this.active = Math.max(0, this.active - Math.max(0, count))
+    for (const w of this.workers) {
+      w.wake()
     }
   }
 }
@@ -211,11 +211,11 @@ export class QueueGroup<T = any> {
     }
 
     const maxConcurrency = Math.max(1, group.maxConcurrency)
-    const semaphore = new AsyncSemaphore(maxConcurrency)
+    const permitPool = new GroupPermitPool(maxConcurrency)
     const workers: Worker<T>[] = []
 
-    // Distribute per-queue claim cap fairly while allowing burst up to maxConcurrency
-    const perQueueConcurrency = Math.max(1, Math.min(maxConcurrency, Math.ceil(maxConcurrency / Math.max(1, group.queues.length)) + 1))
+    // Each queue worker can burst up to maxConcurrency, bounded strictly by the shared pre-claim permit pool
+    const perQueueConcurrency = maxConcurrency
 
     for (const queueName of group.queues) {
       const queue = this.queues.get(queueName)
@@ -225,15 +225,13 @@ export class QueueGroup<T = any> {
       }
 
       await queue.ensureReady()
-      const worker = new Worker<T>(queue, perQueueConcurrency, async (job) => {
-        await semaphore.acquire()
-        try {
-          return await handler(job, queueName)
-        }
-        finally {
-          semaphore.release()
-        }
-      })
+      const worker = new Worker<T>(
+        queue,
+        perQueueConcurrency,
+        async job => handler(job, queueName),
+        { claimGate: permitPool },
+      )
+      permitPool.registerWorker(worker)
       worker.start()
       workers.push(worker)
     }

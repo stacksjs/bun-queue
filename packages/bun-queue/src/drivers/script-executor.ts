@@ -872,5 +872,55 @@ export function executeBundledScriptSync(
       if (ops.lpos(failedKey, id) !== null) return 'failed'
       return 'unknown'
     }
+
+    case 'busBatchRecordOutcome': {
+      const [batchKey, failedSetKey, pendingQueueKey, recordedSetKey] = keys
+      const [jobId, failedFlag, nowStr] = args
+      if (ops.exists(batchKey) === 0) return [0]
+      if (ops.sadd(recordedSetKey, jobId) === 0) return [0]
+
+      const isFailed = failedFlag === '1'
+      const processedJobs = ops.hincrby(batchKey, 'processedJobs', 1)
+      let failedJobs = toFiniteNumber(ops.hget(batchKey, 'failedJobs')) ?? 0
+      if (isFailed) {
+        failedJobs = ops.hincrby(batchKey, 'failedJobs', 1)
+        ops.sadd(failedSetKey, jobId)
+      }
+
+      const totalJobs = toFiniteNumber(ops.hget(batchKey, 'totalJobs')) ?? 0
+      const allowFailures = ops.hget(batchKey, 'allowFailures') === '1'
+      const allowedFailures = toFiniteNumber(ops.hget(batchKey, 'allowedFailures'))
+      let status = ops.hget(batchKey, 'status') || 'waiting'
+      let finishedAt = ops.hget(batchKey, 'finishedAt') || ''
+
+      const exceeded = isFailed && (!allowFailures || (allowedFailures !== null && failedJobs > allowedFailures))
+      if (exceeded && status !== 'cancelled') {
+        status = 'cancelled'
+        finishedAt = nowStr
+        ops.hset(batchKey, 'status', 'cancelled', 'cancelledAt', nowStr, 'finishedAt', nowStr, 'progress', '100')
+        ops.del(pendingQueueKey)
+      }
+      else if (processedJobs >= totalJobs) {
+        if (status !== 'cancelled') {
+          status = (failedJobs > 0 && !allowFailures) ? 'failed' : 'completed'
+        }
+        if (finishedAt === '') finishedAt = nowStr
+        ops.hset(batchKey, 'status', status, 'finishedAt', finishedAt, 'progress', '100')
+        ops.del(pendingQueueKey)
+      }
+      else {
+        const pct = totalJobs > 0 ? Math.floor((processedJobs * 100) / totalJobs) : 100
+        if (status === 'waiting') status = 'active'
+        ops.hset(batchKey, 'status', status, 'progress', String(pct))
+      }
+
+      let nextSpec = ''
+      if (status !== 'cancelled' && finishedAt === '') {
+        const popped = ops.lpop(pendingQueueKey)
+        if (popped !== null) nextSpec = popped
+      }
+
+      return [1, processedJobs, failedJobs, totalJobs, status, finishedAt, nextSpec]
+    }
   }
 }

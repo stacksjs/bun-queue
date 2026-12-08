@@ -1,5 +1,7 @@
+import type { RedisClient } from 'bun'
 import type { Job } from '../job'
 import type { JobContract } from '../job-base'
+import { scriptLoader } from '../commands'
 import { dispatch, dispatchAfter, dispatchChain, dispatchIf, dispatchSync, dispatchUnless } from '../dispatch'
 import { serializeJobContract } from '../queue'
 import { getQueueManager } from '../queue-manager'
@@ -80,10 +82,82 @@ function getBusBatchesSetKey(queueKeyPrefix: string): string {
   return `${queueKeyPrefix}:bus-batches`
 }
 
+interface PendingBatchJobSpec {
+  connection: string
+  queue: string
+  data: Record<string, any>
+  opts: Record<string, any>
+}
+
+export interface BusBatchOutcomeResult {
+  recorded: boolean
+  processedJobs: number
+  failedJobs: number
+  totalJobs: number
+  status: string
+  finishedAt?: number
+}
+
+/**
+ * Atomically record a Bus.batch job outcome in Redis (safe across multiple worker processes)
+ * and dispatch the next concurrency-gated job if `withConcurrency(n)` is active.
+ */
+export async function recordBusBatchJobOutcome(
+  redisClient: RedisClient,
+  batchKey: string,
+  jobId: string,
+  failed: boolean,
+): Promise<BusBatchOutcomeResult | null> {
+  const res = await scriptLoader.execCommand(
+    redisClient,
+    'busBatchRecordOutcome',
+    [
+      batchKey,
+      `${batchKey}:failed`,
+      `${batchKey}:pending-queue`,
+      `${batchKey}:recorded`,
+    ],
+    [jobId, failed ? '1' : '0', String(Date.now())],
+  ) as any[]
+
+  if (!Array.isArray(res) || Number(res[0]) !== 1) {
+    return null
+  }
+
+  const processedJobs = Number(res[1]) || 0
+  const failedJobs = Number(res[2]) || 0
+  const totalJobs = Number(res[3]) || 0
+  const status = String(res[4] || 'active')
+  const finishedAtRaw = res[5] ? Number(res[5]) : undefined
+  const nextSpecRaw = typeof res[6] === 'string' ? res[6] : ''
+
+  if (nextSpecRaw) {
+    try {
+      const spec = JSON.parse(nextSpecRaw) as PendingBatchJobSpec
+      const manager = getQueueManager()
+      const targetQueue = manager.connection(spec.connection).queue(spec.queue)
+      await targetQueue.ensureReady()
+      await targetQueue.add(spec.data, spec.opts)
+    }
+    catch {
+      // Isolate next-wave dispatch errors so outcome recording still settles cleanly
+    }
+  }
+
+  return {
+    recorded: true,
+    processedJobs,
+    failedJobs,
+    totalJobs,
+    status,
+    finishedAt: Number.isFinite(finishedAtRaw) ? finishedAtRaw : undefined,
+  }
+}
+
 /**
  * Unified event-driven JobBatch using a dedicated `:bus-batch:` Redis namespace
- * (never colliding with `BatchProcessor`'s `:batch:` schema), atomic Redis counters,
- * race-free pre-dispatch ID tracking, and zero JS Thenable footguns.
+ * (never colliding with `BatchProcessor`'s `:batch:` schema), cross-process atomic
+ * Lua outcome recording, real `withConcurrency(n)` sliding window, and zero JS Thenable footguns.
  */
 export class JobBatch implements PendingBatch {
   private readonly jobs: JobContract[] = []
@@ -94,6 +168,7 @@ export class JobBatch implements PendingBatch {
   private readonly catchCallbacks: Array<(batch: BusBatch, error: Error) => void | Promise<void>> = []
   private readonly finallyCallbacks: Array<(batch: BusBatch) => void | Promise<void>> = []
   private readonly unsubscribers: Array<() => void> = []
+  private dispatched = false
 
   constructor(options?: string | BusBatchOptions) {
     if (typeof options === 'string') {
@@ -191,6 +266,11 @@ export class JobBatch implements PendingBatch {
   }
 
   async dispatch(): Promise<BusBatch> {
+    if (this.dispatched) {
+      throw new Error('Batch has already been dispatched')
+    }
+    this.dispatched = true
+
     const batchId = `batch_${generateId()}`
     const manager = getQueueManager()
     const defaultConnName = this.batchOptions.connection || manager.getDefaultConnection()
@@ -198,14 +278,55 @@ export class JobBatch implements PendingBatch {
     const primaryQueue = manager.connection(defaultConnName).queue(defaultQueueName)
     const batchKey = getBusBatchKey(primaryQueue.keyPrefix, batchId)
     const batchesSetKey = getBusBatchesSetKey(primaryQueue.keyPrefix)
+    const failedSetKey = `${batchKey}:failed`
+    const pendingQueueKey = `${batchKey}:pending-queue`
+    const recordedSetKey = `${batchKey}:recorded`
     const ttlSeconds = this.batchOptions.ttlSeconds ?? 7 * 24 * 60 * 60
+
+    // Deduplicate identical uniqueIds within the same batch so totalJobs matches dispatched jobs
+    const specs: Array<{ spec: PendingBatchJobSpec, targetQueue: typeof primaryQueue }> = []
+    const seenJobIds = new Set<string>()
+    for (const job of this.jobs) {
+      const cloned = clonePreservingPrototype(job) as BatchableJob
+      const targetConnName = this.batchOptions.connection || cloned.connection || defaultConnName
+      const targetQueueName = this.batchOptions.queue || cloned.queue || defaultQueueName
+      cloned.connection = targetConnName
+      cloned.queue = targetQueueName
+      cloned.batchId = batchId
+
+      const preJobId = cloned.uniqueId?.() || generateId()
+      if (seenJobIds.has(preJobId)) continue
+      seenJobIds.add(preJobId)
+
+      const targetQueue = manager.connection(targetConnName).queue(targetQueueName)
+      const serialized = serializeJobContract(cloned, [], { batchId, batchKey })
+      specs.push({
+        targetQueue,
+        spec: {
+          connection: targetConnName,
+          queue: targetQueueName,
+          data: serialized,
+          opts: {
+            delay: cloned.delay,
+            attempts: cloned.tries,
+            timeout: cloned.timeout ?? this.batchOptions.timeout,
+            backoff: cloned.backoff,
+            jobId: preJobId,
+            removeOnComplete: false,
+            removeOnFail: false,
+          },
+        },
+      })
+    }
+
+    const totalJobs = specs.length
 
     const batchState: BusBatch = {
       id: batchId,
       name: this.batchOptions.name,
-      total: this.jobs.length,
-      totalJobs: this.jobs.length,
-      pendingJobs: this.jobs.length,
+      total: totalJobs,
+      totalJobs,
+      pendingJobs: totalJobs,
       processedJobs: 0,
       failedJobs: 0,
       failedJobIds: [],
@@ -233,33 +354,45 @@ export class JobBatch implements PendingBatch {
           'cancelledAt',
           String(batchState.cancelledAt.getTime()),
         ]).catch(() => {})
+        await primaryQueue.redisClient.send('DEL', [pendingQueueKey]).catch(() => {})
         this.cleanupListeners()
       },
       delete: async (): Promise<void> => {
         this.cleanupListeners()
-        await primaryQueue.redisClient.send('DEL', [batchKey]).catch(() => {})
+        await primaryQueue.redisClient.send('DEL', [batchKey, failedSetKey, pendingQueueKey, recordedSetKey]).catch(() => {})
         await primaryQueue.redisClient.send('SREM', [batchesSetKey, batchId]).catch(() => {})
       },
     }
 
     await primaryQueue.ensureReady()
-    await primaryQueue.redisClient.send('HSET', [
-      batchKey,
+    const hashFields: string[] = [
       'id',
       batchId,
       'name',
       this.batchOptions.name || batchId,
       'status',
-      this.jobs.length === 0 ? 'completed' : 'waiting',
+      totalJobs === 0 ? 'completed' : 'waiting',
       'totalJobs',
-      String(this.jobs.length),
+      String(totalJobs),
       'processedJobs',
       '0',
       'failedJobs',
       '0',
+      'allowFailures',
+      this.batchOptions.allowFailures ? '1' : '0',
+      'options',
+      JSON.stringify(this.batchOptions),
       'timestamp',
       String(batchState.createdAt.getTime()),
-    ])
+    ]
+    if (this.batchOptions.allowedFailures !== undefined) {
+      hashFields.push('allowedFailures', String(this.batchOptions.allowedFailures))
+    }
+    if (this.batchOptions.concurrency !== undefined) {
+      hashFields.push('concurrency', String(this.batchOptions.concurrency))
+    }
+
+    await primaryQueue.redisClient.send('HSET', [batchKey, ...hashFields])
     await primaryQueue.redisClient.send('SADD', [batchesSetKey, batchId])
     if (ttlSeconds > 0) {
       await primaryQueue.redisClient.send('EXPIRE', [batchKey, String(Math.ceil(ttlSeconds))])
@@ -267,37 +400,23 @@ export class JobBatch implements PendingBatch {
 
     await this.invokeCallbacks(this.beforeCallbacks, batchState)
 
-    if (this.jobs.length === 0) {
+    if (totalJobs === 0) {
       batchState.finishedAt = new Date()
       await this.invokeCallbacks(this.successCallbacks, batchState)
       await this.invokeCallbacks(this.finallyCallbacks, batchState)
       return batchState
     }
 
-    const trackedJobIds = new Set<string>()
+    const trackedJobIds = new Set<string>(specs.map(s => String(s.spec.opts.jobId)))
     let finalized = false
 
     const finalizeBatch = async (): Promise<void> => {
       if (finalized) return
       finalized = true
-      batchState.finishedAt = new Date()
+      if (!batchState.finishedAt) {
+        batchState.finishedAt = new Date()
+      }
       this.cleanupListeners()
-
-      const finalStatus = batchState.cancelled()
-        ? 'cancelled'
-        : batchState.hasFailures() && !this.batchOptions.allowFailures
-          ? 'failed'
-          : 'completed'
-
-      await primaryQueue.redisClient.send('HSET', [
-        batchKey,
-        'status',
-        finalStatus,
-        'finishedAt',
-        String(batchState.finishedAt.getTime()),
-        'progress',
-        '100',
-      ]).catch(() => {})
 
       // Never invoke successCallbacks if batch was cancelled (e.g. exceeded allowedFailures)
       if (!batchState.cancelled() && (!batchState.hasFailures() || Boolean(this.batchOptions.allowFailures))) {
@@ -306,40 +425,52 @@ export class JobBatch implements PendingBatch {
       await this.invokeCallbacks(this.finallyCallbacks, batchState)
     }
 
-    const onCompleted = (jobId: string): void => {
+    const handleJobOutcome = async (jobId: string, failed: boolean, error?: Error): Promise<void> => {
       if (!trackedJobIds.has(jobId) || finalized) return
       trackedJobIds.delete(jobId)
+
+      // Idempotent atomic Redis recording (safe if Queue.onJobCompleted/Failed also invokes it)
+      await recordBusBatchJobOutcome(primaryQueue.redisClient, batchKey, jobId, failed).catch(() => {})
+
       batchState.processedJobs += 1
       batchState.pendingJobs = Math.max(0, batchState.pendingJobs - 1)
-      void primaryQueue.redisClient.send('HINCRBY', [batchKey, 'processedJobs', '1']).catch(() => {})
-      void this.invokeCallbacks(this.progressCallbacks, batchState)
+
+      if (failed) {
+        batchState.failedJobs += 1
+        batchState.failedJobIds.push(jobId)
+        if (error) {
+          await this.invokeCatchCallbacks(batchState, error)
+        }
+        const maxAllowed = this.batchOptions.allowedFailures
+        const exceededFailures = !this.batchOptions.allowFailures
+          || (maxAllowed !== undefined && batchState.failedJobs > maxAllowed)
+
+        if (exceededFailures) {
+          await batchState.cancel()
+          await finalizeBatch()
+          return
+        }
+      }
+      else {
+        await this.invokeCallbacks(this.progressCallbacks, batchState)
+      }
+
       if (batchState.pendingJobs === 0) {
-        void finalizeBatch()
+        await finalizeBatch()
       }
     }
 
+    const onCompleted = (jobId: string): void => {
+      void handleJobOutcome(jobId, false)
+    }
+
     const onFailed = (jobId: string, error: Error): void => {
+      void handleJobOutcome(jobId, true, error)
+    }
+
+    const onRemoved = (jobId: string): void => {
       if (!trackedJobIds.has(jobId) || finalized) return
-      trackedJobIds.delete(jobId)
-      batchState.failedJobs += 1
-      batchState.failedJobIds.push(jobId)
-      batchState.processedJobs += 1
-      batchState.pendingJobs = Math.max(0, batchState.pendingJobs - 1)
-      void primaryQueue.redisClient.send('HINCRBY', [batchKey, 'processedJobs', '1']).catch(() => {})
-      void primaryQueue.redisClient.send('HINCRBY', [batchKey, 'failedJobs', '1']).catch(() => {})
-
-      void this.invokeCatchCallbacks(batchState, error)
-
-      const maxAllowed = this.batchOptions.allowedFailures
-      const exceededFailures = !this.batchOptions.allowFailures
-        || (maxAllowed !== undefined && batchState.failedJobs > maxAllowed)
-
-      if (exceededFailures) {
-        void batchState.cancel().then(() => finalizeBatch())
-      }
-      else if (batchState.pendingJobs === 0) {
-        void finalizeBatch()
-      }
+      void handleJobOutcome(jobId, true, new Error(`Job ${jobId} was removed`))
     }
 
     // Track subscriptions per unique target queue (respecting individual job custom queues)
@@ -350,44 +481,52 @@ export class JobBatch implements PendingBatch {
       subscribedQueues.add(key)
       targetQueue.events.on('jobCompleted', onCompleted)
       targetQueue.events.on('jobFailed', onFailed)
+      targetQueue.events.on('jobRemoved', onRemoved)
       this.unsubscribers.push(
         () => targetQueue.events.off('jobCompleted', onCompleted),
         () => targetQueue.events.off('jobFailed', onFailed),
+        () => targetQueue.events.off('jobRemoved', onRemoved),
       )
     }
 
+    const rawConcurrency = this.batchOptions.concurrency
+    const concurrencyCap = typeof rawConcurrency === 'number' && Number.isFinite(rawConcurrency) && rawConcurrency > 0
+      ? Math.floor(rawConcurrency)
+      : totalJobs
+
+    const initialWave = specs.slice(0, concurrencyCap)
+    const queuedWave = specs.slice(concurrencyCap)
+
     try {
-      for (const job of this.jobs) {
-        const cloned = clonePreservingPrototype(job) as BatchableJob
-        const targetConnName = this.batchOptions.connection || cloned.connection || defaultConnName
-        const targetQueueName = this.batchOptions.queue || cloned.queue || defaultQueueName
-        cloned.connection = targetConnName
-        cloned.queue = targetQueueName
-        cloned.batchId = batchId
+      // Ensure target queues are ready and subscribed BEFORE pushing overflow or enqueuing wave 1
+      for (const item of specs) {
+        await item.targetQueue.ensureReady()
+        ensureSubscribed(item.targetQueue)
+      }
 
-        const targetQueue = manager.connection(targetConnName).queue(targetQueueName)
-        await targetQueue.ensureReady()
-        ensureSubscribed(targetQueue)
+      if (queuedWave.length > 0) {
+        await primaryQueue.redisClient.send('RPUSH', [
+          pendingQueueKey,
+          ...queuedWave.map(item => JSON.stringify(item.spec)),
+        ])
+        if (ttlSeconds > 0) {
+          await primaryQueue.redisClient.send('EXPIRE', [pendingQueueKey, String(Math.ceil(ttlSeconds))])
+        }
+      }
 
-        // Pre-allocate jobId & register BEFORE enqueue so ultra-fast workers never beat `trackedJobIds.add()`
-        const preJobId = cloned.uniqueId?.() || generateId()
-        trackedJobIds.add(preJobId)
+      for (const item of initialWave) {
+        await item.targetQueue.add(item.spec.data, item.spec.opts)
+      }
 
-        const serialized = serializeJobContract(cloned, [], { batchId })
-        await targetQueue.add(serialized, {
-          delay: cloned.delay,
-          attempts: cloned.tries,
-          timeout: cloned.timeout ?? this.batchOptions.timeout,
-          backoff: cloned.backoff,
-          jobId: preJobId,
-          removeOnComplete: false,
-          removeOnFail: false,
-        })
+      if (ttlSeconds > 0) {
+        await primaryQueue.redisClient.send('EXPIRE', [recordedSetKey, String(Math.ceil(ttlSeconds))]).catch(() => {})
+        await primaryQueue.redisClient.send('EXPIRE', [failedSetKey, String(Math.ceil(ttlSeconds))]).catch(() => {})
       }
     }
     catch (rawError) {
       const error = toError(rawError)
       this.cleanupListeners()
+      await primaryQueue.redisClient.send('DEL', [pendingQueueKey]).catch(() => {})
       await this.invokeCatchCallbacks(batchState, error)
       await this.invokeCallbacks(this.finallyCallbacks, batchState)
       throw error
@@ -445,7 +584,10 @@ export class Bus {
     const queue = manager.connection(connectionName).queue(queueName)
     await queue.ensureReady()
     const batchKey = getBusBatchKey(queue.keyPrefix, batchId)
-    const raw = await queue.redisClient.send('HGETALL', [batchKey])
+    const [raw, failedIdsRaw] = await Promise.all([
+      queue.redisClient.send('HGETALL', [batchKey]),
+      queue.redisClient.send('SMEMBERS', [`${batchKey}:failed`]),
+    ])
     const data = normalizeHash(raw)
     if (!data) return null
 
@@ -455,6 +597,17 @@ export class Bus {
     const createdMs = Number.parseInt(data.timestamp || '0', 10) || Date.now()
     const finishedMs = data.finishedAt ? Number.parseInt(data.finishedAt, 10) : undefined
     const cancelledMs = data.cancelledAt ? Number.parseInt(data.cancelledAt, 10) : undefined
+    const failedJobIds = Array.isArray(failedIdsRaw) ? failedIdsRaw.map(String) : []
+
+    let parsedOptions: BusBatchOptions = { name: data.name || undefined, queue: queueName, connection: connectionName }
+    if (data.options) {
+      try {
+        parsedOptions = { ...parsedOptions, ...JSON.parse(data.options) }
+      }
+      catch {
+        // ignore malformed persisted options
+      }
+    }
 
     const found: BusBatch = {
       id: batchId,
@@ -464,8 +617,8 @@ export class Bus {
       pendingJobs: Math.max(0, totalJobs - processedJobs),
       processedJobs,
       failedJobs,
-      failedJobIds: [],
-      options: { name: data.name || undefined, queue: queueName, connection: connectionName },
+      failedJobIds,
+      options: parsedOptions,
       createdAt: new Date(createdMs),
       cancelledAt: cancelledMs ? new Date(cancelledMs) : (data.status === 'cancelled' ? new Date() : undefined),
       finishedAt: finishedMs ? new Date(finishedMs) : undefined,
@@ -485,9 +638,15 @@ export class Bus {
         const now = Date.now()
         found.cancelledAt = new Date(now)
         await queue.redisClient.send('HSET', [batchKey, 'status', 'cancelled', 'cancelledAt', String(now)])
+        await queue.redisClient.send('DEL', [`${batchKey}:pending-queue`]).catch(() => {})
       },
       delete: async () => {
-        await queue.redisClient.send('DEL', [batchKey])
+        await queue.redisClient.send('DEL', [
+          batchKey,
+          `${batchKey}:failed`,
+          `${batchKey}:pending-queue`,
+          `${batchKey}:recorded`,
+        ])
         await queue.redisClient.send('SREM', [getBusBatchesSetKey(queue.keyPrefix), batchId])
       },
     }

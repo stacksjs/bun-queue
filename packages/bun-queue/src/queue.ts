@@ -514,13 +514,91 @@ export class Queue<T = any> {
     }
   }
 
+  private async releaseUniqueLockIfPresent(job: Job<T>): Promise<void> {
+    const data = job.data as Record<string, any> | null | undefined
+    if (!data || typeof data !== 'object') return
+    const uniqueKey = typeof data._uniqueKey === 'string' ? data._uniqueKey : ''
+    const uniqueToken = typeof data._uniqueToken === 'string' ? data._uniqueToken : ''
+    if (!uniqueKey || !uniqueToken) return
+    await scriptLoader.execCommand(
+      this.redisClient,
+      'lockRelease',
+      [uniqueKey],
+      [uniqueToken],
+    ).catch(() => {})
+  }
+
+  private async recordBusBatchIfPresent(job: Job<T>, failed: boolean): Promise<void> {
+    const data = job.data as Record<string, any> | null | undefined
+    if (!data || typeof data !== 'object') return
+    const batchKey = typeof data.batchKey === 'string' ? data.batchKey : ''
+    if (!batchKey) return
+
+    const res = await scriptLoader.execCommand(
+      this.redisClient,
+      'busBatchRecordOutcome',
+      [
+        batchKey,
+        `${batchKey}:failed`,
+        `${batchKey}:pending-queue`,
+        `${batchKey}:recorded`,
+      ],
+      [job.id, failed ? '1' : '0', String(Date.now())],
+    ).catch(() => null) as any[] | null
+
+    const nextSpecRaw = Array.isArray(res) && Number(res[0]) === 1 && typeof res[6] === 'string' ? res[6] : ''
+    if (!nextSpecRaw) return
+
+    try {
+      const spec = JSON.parse(nextSpecRaw) as { connection?: string, queue: string, data: any, opts?: JobOptions }
+      if (spec.queue === this.name) {
+        await this.add(spec.data, spec.opts)
+      }
+      else {
+        const { getQueueManager } = await import('./queue-manager')
+        const targetQueue = getQueueManager().connection(spec.connection).queue(spec.queue)
+        await targetQueue.ensureReady()
+        await targetQueue.add(spec.data, spec.opts)
+      }
+    }
+    catch (err) {
+      this.logger.warn(`Failed to dispatch next batch concurrency wave for job ${job.id}: ${toError(err).message}`)
+    }
+  }
+
+  private async dispatchChainContinuationIfPresent(job: Job<T>): Promise<void> {
+    const data = job.data as Record<string, any> | null | undefined
+    if (!data || typeof data !== 'object' || !data._chainNext) return
+    const nextSpec = data._chainNext as { connection?: string, queue: string, data: any, opts?: JobOptions }
+    if (!nextSpec || typeof nextSpec.queue !== 'string') return
+
+    try {
+      if (nextSpec.queue === this.name) {
+        await this.add(nextSpec.data, nextSpec.opts)
+      }
+      else {
+        const { getQueueManager } = await import('./queue-manager')
+        const targetQueue = getQueueManager().connection(nextSpec.connection).queue(nextSpec.queue)
+        await targetQueue.ensureReady()
+        await targetQueue.add(nextSpec.data, nextSpec.opts)
+      }
+    }
+    catch (err) {
+      this.logger.warn(`Failed to dispatch cross-queue chain continuation after job ${job.id}: ${toError(err).message}`)
+    }
+  }
+
   /**
-   * Internal callback invoked by Worker when a job succeeds (for metrics & recurring cron/repeat jobs).
+   * Internal callback invoked by Worker when a job succeeds (for metrics, unique lock release,
+   * cross-process Bus.batch tracking, cross-queue chains, and recurring cron/repeat jobs).
    */
   async onJobCompleted(job: Job<T>): Promise<void> {
     const durationMs = (job.finishedOn && job.processedOn) ? Math.max(0, job.finishedOn - job.processedOn) : undefined
     const waitMs = (job.processedOn && job.timestamp) ? Math.max(0, job.processedOn - job.timestamp) : undefined
     this.metrics?.trackJobCompleted(durationMs, waitMs)
+    await this.releaseUniqueLockIfPresent(job)
+    await this.recordBusBatchIfPresent(job, false)
+    await this.dispatchChainContinuationIfPresent(job)
     if (job.opts.repeat && this.cronScheduler) {
       await this.cronScheduler.scheduleNextOccurrence(job)
     }
@@ -532,6 +610,8 @@ export class Queue<T = any> {
   async onJobFailed(job: Job<T>): Promise<void> {
     const durationMs = (job.finishedOn && job.processedOn) ? Math.max(0, job.finishedOn - job.processedOn) : undefined
     this.metrics?.trackJobFailed(durationMs)
+    await this.releaseUniqueLockIfPresent(job)
+    await this.recordBusBatchIfPresent(job, true)
     // Keep recurring cron/repeat schedules alive even after a single terminal failure
     if (job.opts.repeat && this.cronScheduler) {
       await this.cronScheduler.scheduleNextOccurrence(job).catch((err) => {
@@ -1318,22 +1398,72 @@ export class Queue<T = any> {
 
   /**
    * Add a job class to the queue (serializing plain payload data for safe Redis round-trips).
+   * Enforces `uniqueId()` / `uniqueFor` via a TTL-backed lock released upon completion/failure
+   * instead of permanently occupying `jobId` (preventing permanent ShouldBeUnique deadlocks).
    */
   async dispatchJob(job: JobContract, ...args: any[]): Promise<Job<any>> {
-    const jobData = serializeJobContract(job, args)
+    await this.ensureReady()
     const uniqueId = job.uniqueId?.()
+    const extra: Record<string, any> = {}
+    let uniqueLockKey: string | undefined
+    let uniqueLockToken: string | undefined
+
+    if (uniqueId) {
+      uniqueLockKey = `${this.keyPrefix}:unique:${uniqueId}`
+      const jobId = generateId()
+      uniqueLockToken = jobId
+      const uniqueForSec = typeof (job as any).uniqueFor === 'number' && Number.isFinite((job as any).uniqueFor) && (job as any).uniqueFor > 0
+        ? (job as any).uniqueFor
+        : 3600
+      const ttlMs = Math.max(1000, Math.floor(uniqueForSec * 1000))
+
+      const acquired = await this.redisClient.send('SET', [
+        uniqueLockKey,
+        uniqueLockToken,
+        'NX',
+        'PX',
+        ttlMs.toString(),
+      ])
+
+      if (acquired !== 'OK') {
+        const existingId = await this.redisClient.get(uniqueLockKey)
+        if (existingId) {
+          const existing = await this.getJob(existingId)
+          if (existing) {
+            return existing
+          }
+          // Existing job hash was already deleted while lock lingered; return lightweight handle
+          const stub = new Job<T>(this, existingId)
+          stub.name = this.name
+          return stub
+        }
+      }
+
+      extra._uniqueKey = uniqueLockKey
+      extra._uniqueToken = uniqueLockToken
+    }
+
+    const jobData = serializeJobContract(job, args, extra)
     const jobOptions: JobOptions = {
       delay: job.delay,
       attempts: job.tries,
       timeout: job.timeout,
       backoff: job.backoff,
-      jobId: uniqueId,
+      jobId: uniqueLockToken,
       removeOnComplete: false,
       removeOnFail: false,
     }
 
     this.logger.debug(`Adding job ${job.constructor.name} to queue ${this.name}`)
-    return this.add(jobData as T, jobOptions)
+    try {
+      return await this.add(jobData as T, jobOptions)
+    }
+    catch (err) {
+      if (uniqueLockKey && uniqueLockToken) {
+        await scriptLoader.execCommand(this.redisClient, 'lockRelease', [uniqueLockKey], [uniqueLockToken]).catch(() => {})
+      }
+      throw err
+    }
   }
 
   processJobs(concurrency = 1): void {
