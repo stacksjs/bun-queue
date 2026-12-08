@@ -41,30 +41,36 @@ worker.start()
 
 ## Worker Configuration
 
-### Configuration Options
+### QueueWorker Configuration Options
 
 ```typescript
 interface WorkerOptions {
+  connection?: string
+  queue?: string | string[]
+  name?: string
   // Number of concurrent jobs to process
   concurrency?: number
-
-  // Start processing immediately
-  autostart?: boolean
-
-  // Lock duration for jobs (ms)
-  lockDuration?: number
-
-  // How often to renew lock (ms)
-  lockRenewTime?: number
-
-  // How often to check for stalled jobs (ms)
-  stalledInterval?: number
-
-  // Max stalled count before job fails
-  maxStalledCount?: number
-
-  // Drain mode - stop after current jobs
-  drainDelay?: number
+  // Multi-queue scheduling strategy: 'priority' | 'round-robin' | 'weighted'
+  queueStrategy?: 'priority' | 'round-robin' | 'weighted'
+  // Memory limit in MB before graceful stop (0 = unlimited)
+  memory?: number
+  // Per-job timeout in milliseconds (0 = no timeout)
+  timeout?: number
+  // Sleep time in milliseconds when queues are empty
+  sleep?: number
+  // Default max attempts per job
+  maxTries?: number
+  // Stop automatically once queues are empty
+  stopWhenEmpty?: boolean
+  // Stop after processing N jobs (0 = unlimited)
+  maxJobs?: number
+  // Stop after running N seconds (0 = unlimited)
+  maxTime?: number
+  // Rest delay between jobs in ms
+  rest?: number
+  // Worker-level middleware stack
+  middleware?: JobMiddleware[]
+  logLevel?: 'debug' | 'info' | 'warn' | 'error' | 'silent'
 }
 ```
 
@@ -440,4 +446,4 @@ queue.process(5, async (job) => {
 
 - Learn about [Failed Jobs](/guide/failed)
 - Configure [Cron Jobs](/guide/cron)
-- Explore [Rate Limiting](/rate-limiting)
+- Explore [Rate Limiting](/guide/rate-limiting)

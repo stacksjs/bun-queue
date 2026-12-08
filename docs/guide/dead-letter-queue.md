@@ -79,7 +79,7 @@ const dlq = new DeadLetterQueue(mainQueue, {
 ### Getting DLQ Name
 
 ```typescript
-const dlqName = dlq.getQueueName()
+const dlqName = dlq.name
 console.log(dlqName) // 'orders-dead-letter'
 ```
 
@@ -159,7 +159,7 @@ const paymentQueue = new Queue('payments', {
   }
 })
 
-paymentQueue.on('jobMovedToDeadLetter', async (jobId, dlqName, reason) => {
+paymentQueue.events.on('jobMovedToDeadLetter', async (jobId, dlqName, reason) => {
   const job = await paymentQueue.getJob(jobId)
 
   // Send alert to operations team
@@ -244,4 +244,4 @@ async function retryFailedPayments(dlq: DeadLetterQueue) {
 
 - Learn about [rate limiting](./rate-limiting.md)
 - Configure [distributed locks](./distributed-locks.md)
-- Set up [cron jobs](./cron-jobs.md)
+- Set up [cron jobs](./cron.md)

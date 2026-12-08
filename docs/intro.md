@@ -1,13 +1,13 @@
 # Introduction
 
-bun-queue is a fast, reliable, and type-safe Redis-backed job queue built specifically for Bun. It's inspired by Laravel's Queue system and BullMQ, bringing the best of both worlds to the TypeScript ecosystem.
+bun-queue is a fast, reliable, and type-safe job queue built specifically for Bun with native support for **Redis**, **Valkey**, **Dragonfly**, **SQLite (`database`)**, and **in-memory (`memory`)** drivers. It's inspired by Laravel's Queue system and BullMQ, bringing the best of both worlds to the TypeScript ecosystem.
 
 ## Why bun-queue
 
-- **Built for Bun**: Optimized specifically for Bun's runtime
-- **Redis-backed**: Reliable job persistence with Redis for distributed processing
-- **Type-safe**: Full TypeScript support with type inference
-- **Feature-rich**: Priority queues, cron jobs, dead letter queues, and more
+- **Built for Bun**: Optimized specifically for Bun's runtime (`Bun.RedisClient` + `bun:sqlite`)
+- **5 Storage Drivers**: Redis, Valkey, Dragonfly, local SQLite (`database`), and zero-infrastructure `memory`
+- **Type-safe**: Full TypeScript support with type inference and `Symbol.asyncDispose` (`await using`)
+- **Production-ready**: Priority queues, `FlowProducer` job trees, TTL deduplication, job deadlines, `cancelJob()`, `maxQueueSize` backpressure, OpenTelemetry hooks, DST-aware cron jobs, and dead letter queues
 - **Easy to use**: Simple API inspired by Laravel's elegant queue system
 
 ## Core Features
@@ -81,10 +81,10 @@ emailQueue.process(5, async (job) => {
 ## Next Steps
 
 - [Installation](/install) - Get started with bun-queue
-- [Creating Jobs](/creating-jobs) - Learn how to add jobs to the queue
-- [Workers](/workers) - Process jobs with workers
-- [Priority Queues](/priority-queues) - Process jobs by importance
-- [Cron Jobs](/cron-jobs) - Schedule recurring jobs
+- [Creating Jobs](/guide/jobs) - Learn how to add jobs to the queue
+- [Workers](/guide/workers) - Process jobs with workers
+- [Priority Queues](/guide/priority) - Process jobs by importance
+- [Cron Jobs](/guide/cron) - Schedule recurring jobs
 - [API Reference](/api-reference) - Complete API documentation
 
 ## Changelog

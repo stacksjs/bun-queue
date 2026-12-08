@@ -195,5 +195,5 @@ await requestQueue.add({
 ## Next Steps
 
 - Configure [distributed locks](./distributed-locks.md)
-- Set up [cron jobs](./cron-jobs.md)
+- Set up [cron jobs](./cron.md)
 - Learn about [dead letter queues](./dead-letter-queue.md)

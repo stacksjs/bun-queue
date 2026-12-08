@@ -108,7 +108,7 @@ const jobId = await scheduler.schedule({
   },
 
   // Optional: timezone
-  timezone: 'America/New*York',
+  timezone: 'America/New_York',
 
   // Optional: start date
   startDate: new Date('2024-01-01'),
@@ -141,7 +141,7 @@ Schedule jobs in a specific timezone:
 ```typescript
 await scheduler.schedule({
   cronExpression: '0 9 * * *', // 9 AM
-  timezone: 'America/Los*Angeles', // Pacific Time
+  timezone: 'America/Los_Angeles', // Pacific Time
   data: { task: 'morning-report' },
 })
 
@@ -154,10 +154,10 @@ await scheduler.schedule({
 
 Common timezones:
 
-- `America/New*York` (Eastern)
+- `America/New_York` (Eastern)
 - `America/Chicago` (Central)
 - `America/Denver` (Mountain)
-- `America/Los*Angeles` (Pacific)
+- `America/Los_Angeles` (Pacific)
 - `Europe/London`
 - `Europe/Paris`
 - `Asia/Tokyo`
@@ -263,7 +263,7 @@ queue.process(1, async (job) => {
 ```typescript
 await scheduler.schedule({
   cronExpression: '0 9 * * 1', // Monday 9 AM
-  timezone: 'America/New*York',
+  timezone: 'America/New_York',
   data: {
     task: 'weekly-report',
     recipients: ['team@company.com'],
@@ -452,16 +452,17 @@ await scheduler.schedule({
 ### 3. Handle Overlapping Executions
 
 ```typescript
-import { DistributedLock } from '@stacksjs/bun-queue'
+const queue = new Queue('scheduled', { distributedLock: true })
 
 queue.process(1, async (job) => {
-  const lock = new DistributedLock(queue)
+  const lock = queue.getLock()!
+  const resource = `task:${job.data.task}`
 
-  const acquired = await lock.acquire(`task:${job.data.task}`, {
-    ttl: 300000, // 5 minutes
+  const token = await lock.acquire(resource, {
+    duration: 300000, // 5 minutes
   })
 
-  if (!acquired) {
+  if (!token) {
     console.log('Previous execution still running, skipping')
     return { skipped: true }
   }
@@ -469,7 +470,7 @@ queue.process(1, async (job) => {
   try {
     return await performTask(job.data)
   } finally {
-    await lock.release(`task:${job.data.task}`)
+    await lock.release(resource, token)
   }
 })
 ```
@@ -481,7 +482,7 @@ queue.process(1, async (job) => {
   const startTime = Date.now()
 
   console.log({
-    event: 'scheduled*job*start',
+    event: 'scheduled_job_start',
     jobId: job.id,
     task: job.data.task,
     scheduledFor: new Date(job.timestamp),
@@ -492,7 +493,7 @@ queue.process(1, async (job) => {
   const result = await performTask(job.data)
 
   console.log({
-    event: 'scheduled*job*complete',
+    event: 'scheduled_job_complete',
     jobId: job.id,
     duration: Date.now() - startTime,
   })
@@ -504,5 +505,5 @@ queue.process(1, async (job) => {
 ## Next Steps
 
 - Learn about [Failed Job Handling](/guide/failed)
-- Explore [Priority Queues](/priority-queues)
-- Configure [Rate Limiting](/rate-limiting)
+- Explore [Priority Queues](/guide/priority)
+- Configure [Rate Limiting](/guide/rate-limiting)

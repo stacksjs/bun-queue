@@ -449,5 +449,5 @@ setInterval(() => {
 ## Next Steps
 
 - Configure [Cron Jobs](/guide/cron)
-- Learn about [Dead Letter Queues](/dead-letter-queues)
-- Explore [Rate Limiting](/rate-limiting)
+- Learn about [Dead Letter Queues](/guide/dead-letter-queue)
+- Explore [Rate Limiting](/guide/rate-limiting)

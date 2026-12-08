@@ -138,19 +138,19 @@ emailQueue.process(5, async (job) => {
 Listen to job lifecycle events:
 
 ```typescript
-emailQueue.on('jobCompleted', (jobId, result) => {
+emailQueue.events.on('jobCompleted', (jobId, result) => {
   console.log(`Job ${jobId} completed with result:`, result)
 })
 
-emailQueue.on('jobFailed', (jobId, error) => {
+emailQueue.events.on('jobFailed', (jobId, error) => {
   console.error(`Job ${jobId} failed:`, error)
 })
 
-emailQueue.on('jobProgress', (jobId, progress) => {
+emailQueue.events.on('jobProgress', (jobId, progress) => {
   console.log(`Job ${jobId} progress: ${progress}%`)
 })
 
-emailQueue.on('jobStalled', (jobId) => {
+emailQueue.events.on('jobStalled', (jobId) => {
   console.warn(`Job ${jobId} stalled`)
 })
 ```

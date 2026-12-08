@@ -277,4 +277,4 @@ await queue.add(
 
 - Learn about [job prioritization](./priority.md)
 - Configure [rate limiting](./rate-limiting.md)
-- Set up [cron jobs](./cron-jobs.md)
+- Set up [cron jobs](./cron.md)

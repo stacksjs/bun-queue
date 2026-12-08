@@ -47,13 +47,28 @@ const clusterInfo = await queue.getClusterInfo()
 import { Queue } from '@stacksjs/bun-queue'
 
 const queue = new Queue('production-tasks', {
-  // Redis connection
+  // Storage driver: 'redis' (default) | 'dragonfly' | 'valkey' | 'database' | 'memory'
+  driver: 'redis',
+
+  // Redis connection (or dragonfly / valkey / database: { path } / memory: { store })
   redis: {
     url: process.env.REDIS_URL || 'redis://localhost:6379'
   },
 
-  // Key prefix
+  // Key prefix & optional Redis Cluster hash-tag wrapping
   prefix: 'myapp',
+  clusterHashTags: false,
+
+  // Queue capacity backpressure (optional)
+  maxQueueSize: 50000,
+  overflowPolicy: 'reject', // 'reject' | 'dropOldest'
+
+  // OpenTelemetry / observability lifecycle hooks (optional)
+  hooks: {
+    onBeforeProcess: (job) => { /* start span using job.traceparent */ },
+    onAfterProcess: (job, _result, durationMs) => { /* end span */ },
+    onError: (job, err) => { /* record exception */ },
+  },
 
   // Logging
   verbose: true,
@@ -127,9 +142,15 @@ const isHealthy = await queue.ping()
 console.log('Queue healthy:', isHealthy)
 ```
 
-### Close Queue
+### Close Queue (or Explicit Resource Management)
 
 ```typescript
 // Gracefully close the queue
 await queue.close()
+
+// Or use Explicit Resource Management (Symbol.asyncDispose)
+{
+  await using tempQueue = new Queue('ephemeral', { driver: 'memory' })
+  await tempQueue.add({ task: 'cleanup' })
+} // tempQueue.close() is called automatically on scope exit
 ```

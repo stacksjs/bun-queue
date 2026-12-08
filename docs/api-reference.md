@@ -1,31 +1,147 @@
 ---
 title: API Reference
-description: Complete API reference for all bun-queue classes and methods.
+description: Complete API reference for all bun-queue classes, options, and methods.
 ---
 
 # API Reference
+
+## Queue
+
+Core queue engine supporting `redis` (default), `valkey`, `dragonfly`, `database` (SQLite via `bun:sqlite`), and `memory` drivers. Supports `await using` (`Symbol.asyncDispose`).
+
+```typescript
+import { Queue } from '@stacksjs/bun-queue'
+
+await using queue = new Queue<{ email: string }>('emails', {
+  driver: 'redis', // 'redis' | 'valkey' | 'dragonfly' | 'database' | 'memory'
+  prefix: 'myapp',
+  maxQueueSize: 50_000,
+  overflowPolicy: 'reject', // 'reject' | 'dropOldest'
+  hooks: {
+    onBeforeAdd: (_data, _opts) => {},
+    onBeforeProcess: (job) => { /* start OTel span using job.traceparent */ },
+    onAfterProcess: (job, _result, _durationMs) => {},
+    onError: (job, _error) => {},
+  },
+})
+```
+
+### Methods
+
+```typescript
+// Enqueue single or bulk jobs
+await queue.add(data: T, options?: JobOptions): Promise<Job<T>>
+await queue.addBulk(jobs: Array<{ data: T, options?: JobOptions }>): Promise<Job<T>[]>
+
+// Process jobs with concurrency and cooperative AbortSignal
+queue.process(concurrency: number, handler: (job: Job<T>, signal?: AbortSignal) => Promise<any>): void
+
+// Read & batch-fetch jobs
+await queue.getJob(jobId: string): Promise<Job<T> | null>
+await queue.getJobs(status: JobStatus, start?: number, end?: number): Promise<Job<T>[]>
+await queue.getJobsBatch(jobIds: string[]): Promise<Array<Job<T> | null>>
+await queue.getJobCounts(): Promise<Record<JobStatus, number>>
+
+// Lifecycle, cancellation & cleanup
+await queue.cancelJob(jobId: string, reason?: string): Promise<boolean>
+await queue.removeJob(jobId: string): Promise<void>
+await queue.bulkRemove(jobIds: string[]): Promise<number>
+await queue.bulkPause(jobIds: string[]): Promise<number>
+await queue.bulkResume(jobIds: string[]): Promise<number>
+await queue.pause(): Promise<void>
+await queue.resume(): Promise<void>
+await queue.isPaused(): Promise<boolean>
+await queue.drain(options?: { delayed?: boolean }): Promise<void>
+await queue.empty(): Promise<void>
+await queue.obliterate(options?: { force?: boolean }): Promise<void>
+
+// Rate limiting, locks, cron, DLQ, metrics & health
+await queue.isRateLimited(key?: string, data?: T): Promise<{ limited: boolean, resetIn: number }>
+await queue.processJobWithLock(jobId: string, handler: (job: Job<T>) => Promise<any>): Promise<any>
+await queue.scheduleCron(options: CronJobOptions): Promise<string>
+await queue.unscheduleCron(jobId: string): Promise<boolean>
+queue.getCronScheduler(): CronScheduler
+queue.getDeadLetterQueue(): DeadLetterQueue<T>
+await queue.getDeadLetterJobs(start?: number, end?: number): Promise<Job<T>[]>
+queue.getLock(): DistributedLock | undefined
+await queue.getMetrics(): Promise<MetricsData | null>
+await queue.ping(): Promise<boolean>
+await queue.close(): Promise<void>
+```
+
+### JobOptions
+
+| Option | Type | Description |
+|--------|------|-------------|
+| `jobId` | `string` | Custom unique job ID |
+| `delay` | `number` | Delay in ms before job becomes eligible |
+| `attempts` | `number` | Max processing attempts (default: `3`) |
+| `backoff` | `BackoffOptions \| number[]` | `{ type: 'fixed' \| 'exponential', delay: number, jitter?: number }` or delay array |
+| `priority` | `number` | Higher number = higher priority |
+| `lifo` | `boolean` | Push to front of waiting list |
+| `timeout` | `number` | Execution timeout in ms (aborts `signal` on timeout) |
+| `lease` | `number` | Lease duration override in ms |
+| `ttl` | `number` | Relative expiration deadline in ms from enqueue |
+| `expiresAt` | `number` | Absolute epoch ms deadline; expired jobs fail with `JobExpiredError` before execution |
+| `deduplication` | `JobDeduplicationOptions` | `{ id: string, ttl?: number, extend?: boolean, replace?: boolean }` |
+| `dependsOn` | `string \| string[]` | Job ID(s) that must complete before this job runs |
+| `onDependencyFail` | `'wait' \| 'fail' \| 'ignore'` | Behavior when an upstream dependency fails |
+| `removeOnComplete` | `boolean \| number` | Delete on completion or retain last N jobs |
+| `removeOnFail` | `boolean \| number` | Delete on failure or retain last N jobs |
+| `deadLetter` | `boolean \| DeadLetterQueueOptions` | Per-job DLQ routing override |
+| `traceparent` / `tracestate` | `string` | W3C Trace Context headers propagated to workers |
+
+---
+
+## FlowProducer
+
+Create and inspect parent-child dependency job trees across one or more queues. Supports `await using` (`Symbol.asyncDispose`).
+
+```typescript
+import { FlowProducer } from '@stacksjs/bun-queue'
+
+await using flow = new FlowProducer({ driver: 'memory' })
+
+const tree = await flow.add({
+  name: 'publish-report',
+  queueName: 'reports',
+  data: { reportId: 'q4' },
+  children: [
+    { name: 'fetch-sales', queueName: 'etl', data: { region: 'us' } },
+    { name: 'fetch-sales', queueName: 'etl', data: { region: 'eu' } },
+  ],
+})
+
+// Inside the parent worker, read all child return values:
+// const childResults = await job.getChildrenValues()
+
+const hydrated = await flow.getFlow({ id: tree.job.id, queueName: 'reports' })
+```
+
+---
 
 ## Job
 
 Represents an individual queued job returned by `queue.add()` or `queue.getJob()`.
 
 ```typescript
-// Update job progress (0-100)
+// Progress, payload & structured logs
 await job.updateProgress(progress: number): Promise<void>
+await job.updateData(data: T): Promise<void>
+await job.log(message: string, maxLogs?: number): Promise<void>
+await job.getLogs(start?: number, end?: number): Promise<string[]>
 
-// Refresh the job's active lease heartbeat
+// State, dependencies & awaiting completion
+await job.getState(): Promise<JobState>
+await job.getDependencyValues(): Promise<Record<string, any>>
+await job.getChildrenValues(): Promise<Record<string, any>>
+await job.waitUntilFinished(timeoutMs?: number): Promise<any>
+
+// Lease & transitions
 await job.heartbeat(leaseMs?: number): Promise<boolean>
-
-// Move to completed
-await job.moveToCompleted(returnvalue?: any): Promise<void>
-
-// Move to failed
-await job.moveToFailed(err: Error, failedReason?: string): Promise<void>
-
-// Retry a failed job
+await job.moveToCompleted(returnvalue?: any, leaseToken?: string): Promise<boolean>
+await job.moveToFailed(err: Error, leaseToken?: string): Promise<boolean>
 await job.retry(): Promise<void>
-
-// Remove the job
 await job.remove(): Promise<void>
 ```
 
@@ -33,10 +149,10 @@ await job.remove(): Promise<void>
 
 ## JobBase
 
-Abstract base class for class-based jobs.
+Abstract base class for class-based jobs. Register classes with `registerJob(MyJob)` so distributed workers can rehydrate them safely.
 
 ```typescript
-import { JobBase } from '@stacksjs/bun-queue'
+import { JobBase, registerJob } from '@stacksjs/bun-queue'
 
 class MyJob extends JobBase {
   queue = 'emails'
@@ -52,6 +168,8 @@ class MyJob extends JobBase {
     return 'optional-unique-id'
   }
 }
+
+registerJob(MyJob)
 ```
 
 ### Properties
@@ -63,11 +181,11 @@ class MyJob extends JobBase {
 | `delay` | `number` | `0` | Delay in ms |
 | `tries` | `number` | `3` | Max attempts |
 | `timeout` | `number` | — | Timeout in ms |
-| `backoff` | `number[]` | — | Backoff delays |
-| `maxExceptions` | `number` | — | Max exceptions |
-| `middleware` | `JobMiddleware[]` | — | Middleware stack |
+| `backoff` | `number[]` | — | Backoff delays in ms |
+| `maxExceptions` | `number` | — | Max exceptions before terminal failure |
+| `middleware` | `JobMiddleware[] \| (() => JobMiddleware[])` | — | Middleware stack |
 | `tags` | `string[]` | — | Job tags |
-| `failOnTimeout` | `boolean` | — | Fail when timeout |
+| `failOnTimeout` | `boolean` | — | Fail immediately on timeout |
 
 ### Methods
 
@@ -100,36 +218,45 @@ await job.delete(): Promise<void>
 
 ---
 
-## Dispatch Functions
+## Dispatch Functions & Bus.batch()
 
-Standalone dispatch helpers.
+Standalone dispatch helpers (zero `eval`/`Function` serialization).
 
 ```typescript
 import {
+  batch,
+  Bus,
+  chain,
   dispatch,
-  dispatchSync,
-  dispatchIf,
-  dispatchUnless,
   dispatchAfter,
   dispatchChain,
   dispatchFunction,
-  chain,
-  batch,
+  dispatchHandler,
+  dispatchIf,
+  dispatchSync,
+  dispatchUnless,
+  registerHandler,
 } from '@stacksjs/bun-queue'
 
-await dispatch(job)
-await dispatchSync(job)
-await dispatchIf(condition, job)
-await dispatchUnless(condition, job)
-await dispatchAfter(delay, job)
+await dispatch(job, ...args)
+await dispatchSync(job, ...args)
+await dispatchIf(condition, job, ...args)
+await dispatchUnless(condition, job, ...args)
+await dispatchAfter(delayMs, job, ...args)
 await dispatchChain([job1, job2, job3])
-await dispatchFunction(fn, ...args)
+
+// Safe cross-process named handler dispatch
+registerHandler('send-digest', async (userId: string) => { /* ... */ })
+await dispatchHandler('send-digest', ['user-1'], { queue: 'emails', attempts: 3 })
+
+// In-process ephemeral function dispatch (args passed as array)
+await dispatchFunction(async (a: number, b: number) => a + b, [2, 3], { queue: 'math' })
 ```
 
 ### chain()
 
 ```typescript
-const result = await chain(job)
+const queuedJob = await chain(job)
   .onQueue('emails')
   .onConnection('redis')
   .delay(5000)
@@ -140,27 +267,34 @@ const result = await chain(job)
   .dispatch()
 ```
 
-### batch()
+### batch() / Bus.batch()
 
 ```typescript
-const result = await batch('my-batch')
-  .add(job1)
-  .add(job2)
-  .addMany([job3, job4])
+const jobBatch = await Bus.batch([job1, job2])
+  .name('my-batch')
   .allowFailures()
   .withConcurrency(5)
-  .withTimeout(60000)
   .onQueue('tasks')
+  .onSuccess(async (b) => { console.log('All succeeded:', b.id) })
+  .onFailure(async (b, err) => { console.error('Batch failed:', b.id, err) })
+  .onFinally(async (b) => { console.log('Finished:', b.progress()) })
   .dispatch()
 
-// result: { jobs, results, errors, failedCount, successCount }
+// Or via the batch() helper:
+const jobBatch2 = await batch('my-batch')
+  .add(job1)
+  .addMany([job2, job3])
+  .allowFailures()
+  .withConcurrency(5)
+  .onQueue('tasks')
+  .dispatch()
 ```
 
 ---
 
 ## BatchProcessor
 
-Process groups of jobs together.
+Process groups of jobs together with chunking, progress tracking, and cooperative cancellation.
 
 ```typescript
 import { BatchProcessor } from '@stacksjs/bun-queue'
@@ -171,13 +305,12 @@ const batchProc = new BatchProcessor(queue)
 ### Methods
 
 ```typescript
-// Create a batch
 await batchProc.createBatch(jobs: T[], options?: BatchOptions): Promise<Batch<T>>
-
-// Process a batch
-await batchProc.processBatch(batchId: string, handler: (jobs: Job<T>[]) => Promise<R[]>): Promise<R[]>
-
-// Get batch info
+await batchProc.processBatch(
+  batchId: string,
+  handler: (jobs: Job<T>[], signal?: AbortSignal) => Promise<R[]>,
+): Promise<R[]>
+await batchProc.cancelBatch(batchId: string): Promise<boolean>
 await batchProc.getBatch(batchId: string): Promise<Batch<T> | null>
 await batchProc.getBatchJobs(batchId: string): Promise<Job<T>[]>
 await batchProc.setBatchProgress(batchId: string, progress: number): Promise<void>
@@ -188,7 +321,7 @@ await batchProc.removeBatch(batchId: string): Promise<void>
 
 ## PriorityQueue
 
-Queue with multiple priority levels.
+Queue with multiple priority levels and optional dynamic aging/reordering.
 
 ```typescript
 import { PriorityQueue } from '@stacksjs/bun-queue'
@@ -205,7 +338,7 @@ const pq = new PriorityQueue('urgent-tasks', {
 
 ```typescript
 await pq.add(data: T, options?: JobOptions): Promise<Job<T>>
-pq.process(concurrency: number, handler: (job: Job<T>) => Promise<any>): void
+pq.process(concurrency: number, handler: (job: Job<T>, signal?: AbortSignal) => Promise<any>): void
 await pq.getJob(jobId: string): Promise<Job<T> | null>
 await pq.getJobs(status: JobStatus, start?: number, end?: number): Promise<Job<T>[]>
 await pq.getJobCounts(): Promise<Record<JobStatus, number>>
@@ -218,28 +351,55 @@ await pq.close(): Promise<void>
 
 ## DeadLetterQueue
 
-Stores permanently failed jobs for inspection.
+Stores permanently failed jobs with optional TTL retention and atomic `maxSize` capping.
 
 ```typescript
 const dlq = queue.getDeadLetterQueue()
 ```
 
-### Methods
+### Properties & Methods
 
 ```typescript
-dlq.getQueueName(): string
-await dlq.moveToDeadLetter(job: Job<T>, reason: string): Promise<string>
+dlq.name // e.g. 'orders-dead-letter'
+await dlq.count(): Promise<number>
+await dlq.moveToDeadLetter(job: Job<T>, reason: string): Promise<void>
+await dlq.getJob(jobId: string): Promise<Job<T> | null>
 await dlq.getJobs(start?: number, end?: number): Promise<Job<T>[]>
-await dlq.republishJob(jobId: string, options?: { resetRetries?: boolean }): Promise<Job<T> | null>
+await dlq.republishJob(jobId: string, options?: RepublishOptions): Promise<Job<T> | null>
+await dlq.republishAll(options?: RepublishOptions & { limit?: number }): Promise<{ republished: number, failed: number }>
+await dlq.pruneExpired(): Promise<number>
+await dlq.pruneOlderThan(maxAgeMs: number): Promise<number>
 await dlq.removeJob(jobId: string): Promise<boolean>
 await dlq.clear(): Promise<void>
 ```
 
 ---
 
+## CronScheduler
+
+Timezone- and DST-aware recurring scheduler with persistent schedule metadata, leader fencing, and `Symbol.asyncDispose`.
+
+```typescript
+const scheduler = queue.getCronScheduler()
+
+const id = await scheduler.schedule({
+  cronExpression: '0 9 * * MON-FRI',
+  timezone: 'America/New_York',
+  data: { task: 'daily-digest' },
+})
+
+await scheduler.pause(id)
+await scheduler.resume(id)
+await scheduler.triggerNow(id) // immediately enqueue one run
+const schedules = await scheduler.listSchedules()
+await scheduler.unschedule(id)
+```
+
+---
+
 ## DistributedLock
 
-Redis-based distributed locking.
+Redis-based distributed locking with monotonic fencing tokens.
 
 ```typescript
 const lock = queue.getLock()
@@ -251,19 +411,11 @@ const lock = new DistributedLock(redisClient, 'myapp:lock')
 ### Methods
 
 ```typescript
-// Acquire a lock (returns token or null)
 await lock.acquire(resource: string, options?: LockOptions): Promise<string | null>
-
-// Release a lock
+await lock.acquireWithFence(resource: string, options?: LockOptions): Promise<FencedLockResult | null>
 await lock.release(resource: string, token: string): Promise<boolean>
-
-// Check if locked
 await lock.isLocked(resource: string): Promise<boolean>
-
-// Extend lock duration
 await lock.extend(resource: string, token: string, duration: number): Promise<boolean>
-
-// Execute with automatic lock/unlock
 await lock.withLock(resource: string, fn: () => Promise<T>, options?: LockOptions): Promise<T>
 ```
 
@@ -272,7 +424,7 @@ await lock.withLock(resource: string, fn: () => Promise<T>, options?: LockOption
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
 | `duration` | `number` | `30000` | Lock duration (ms) |
-| `autoExtend` | `boolean` | `true` | Auto-extend |
+| `autoExtend` | `boolean` | `false` | Auto-extend while held |
 | `extendInterval` | `number` | — | Extension interval (ms) |
 | `retries` | `number` | `0` | Acquire retries |
 | `retryDelay` | `number` | `100` | Delay between retries (ms) |
@@ -306,7 +458,7 @@ await group.closeAll(): Promise<void>
 
 ## QueueObservable
 
-Monitor queues in real time.
+Monitor queues in real time. Supports `Symbol.asyncDispose`.
 
 ```typescript
 import { QueueObservable } from '@stacksjs/bun-queue'
@@ -317,13 +469,14 @@ const observable = new QueueObservable('myapp', redisClient)
 ### Methods
 
 ```typescript
+observable.registerQueues(...queues: Queue<any>[]): void
 await observable.createObservable(queues: Queue[], options?: ObservableOptions): Promise<Observable>
 await observable.startObservable(observableId: string): Promise<void>
 await observable.stopObservable(observableId: string): Promise<void>
 await observable.removeObservable(observableId: string): Promise<void>
 await observable.getAllObservables(): Promise<Observable[]>
 await observable.getObservable(observableId: string): Promise<Observable | null>
-await observable.getObservableStats(observableId: string): Promise<Record<string, any> | null>
+await observable.getObservableStats(observableId: string): Promise<ObservableStats | null>
 await observable.closeAll(): Promise<void>
 ```
 
@@ -331,7 +484,7 @@ await observable.closeAll(): Promise<void>
 
 ## RateLimiter
 
-Control job processing speed.
+Control job processing speed with an atomic sliding window.
 
 ```typescript
 import { RateLimiter } from '@stacksjs/bun-queue'
@@ -350,16 +503,31 @@ await limiter.check(data?: any): Promise<RateLimitResult>
 await limiter.checkByKey(key: string): Promise<RateLimitResult>
 
 // RateLimitResult: { limited: boolean, remaining: number, resetIn: number }
+// Note: queue.isRateLimited() performs a read-only peek returning { limited: boolean, resetIn: number }
+```
+
+---
+
+## Metrics
+
+Collect throughput, error rates, and latency quantiles (`p50`/`p95`/`p99`), export Prometheus text format, and persist snapshots to Redis.
+
+```typescript
+const metrics = queue.metrics
+const snapshot = await metrics?.getMetrics()
+const promText = metrics?.toPrometheus() // non-mutating Prometheus exposition format
+await metrics?.persistToRedis()
+await metrics?.loadFromRedis()
 ```
 
 ---
 
 ## QueueManager
 
-Manage multiple queue connections.
+Manage multiple queue connections. Supports `await using` (`Symbol.asyncDispose`).
 
 ```typescript
-import { getQueueManager, closeQueueManager } from '@stacksjs/bun-queue'
+import { closeQueueManager, getQueueManager } from '@stacksjs/bun-queue'
 
 const manager = getQueueManager({
   default: 'redis',
@@ -394,19 +562,23 @@ await closeQueueManager()
 
 ## Middleware
 
-Built-in middleware for job processing.
+Built-in composable middleware for `JobBase` and `QueueWorker`. **All middleware duration parameters are in seconds.**
 
 ```typescript
 import { middleware } from '@stacksjs/bun-queue'
 
 class MyJob extends JobBase {
   middleware = [
-    middleware.rateLimit(10, 1),                    // 10 per minute
-    middleware.unique(60000),                        // unique for 60s
-    middleware.throttle(5, 10000),                   // 5 per 10s
-    middleware.withoutOverlapping(30000),            // no concurrent runs
-    middleware.skipIf(() => isMaintenanceMode),      // conditional skip
-    middleware.onFailure((err, job) => notify(err)), // failure handler
+    middleware.rateLimit(10, 60),                       // 10 per 60 seconds
+    middleware.unique('invoice', 60),                   // unique for 60 seconds
+    middleware.throttle(5, 10),                         // 5 per 10 seconds
+    middleware.withoutOverlapping('sync', 30),          // 30-second overlap lock
+    middleware.circuitBreaker('billing-api', 5, 30),    // trip after 5 failures, 30s cooldown
+    middleware.throttlesExceptions(5, 60),              // 5 exceptions per 60 seconds
+    middleware.skipIf(() => isMaintenanceMode),         // conditional skip
+    middleware.skipIfBatchCancelled(),                  // skip if parent batch was cancelled
+    middleware.logging(),                               // structured start/completed/failed logs
+    middleware.onFailure((job, error) => notify(error)), // failure hook (job, error)
   ]
 
   async handle() { /* ... */ }
@@ -417,18 +589,22 @@ class MyJob extends JobBase {
 
 | Middleware | Factory | Description |
 |-----------|---------|-------------|
-| `RateLimitMiddleware` | `middleware.rateLimit(max, decayMinutes?, prefix?)` | Limit job rate |
-| `UniqueJobMiddleware` | `middleware.unique(ttl?)` | Prevent duplicate jobs |
-| `ThrottleMiddleware` | `middleware.throttle(allows, every, prefix?)` | Throttle execution |
-| `WithoutOverlappingMiddleware` | `middleware.withoutOverlapping(ttl?, releaseAfter?)` | Prevent concurrent execution |
-| `SkipIfMiddleware` | `middleware.skipIf(condition)` | Conditionally skip |
-| `FailureMiddleware` | `middleware.onFailure(callback)` | Custom failure handling |
+| `RateLimitMiddleware` | `middleware.rateLimit(keyOrMax, maxOrDecay, decaySeconds?)` | Limit job rate (window in seconds) |
+| `UniqueJobMiddleware` | `middleware.unique(keyPrefixOrTtl?, ttlSeconds?)` | Prevent duplicate jobs (TTL in seconds) |
+| `ThrottleMiddleware` | `middleware.throttle(max, everySeconds?, keyPrefix?)` | Throttle execution (interval in seconds) |
+| `WithoutOverlappingMiddleware` | `middleware.withoutOverlapping(keyOrExpire?, expireAfterSeconds?)` | Prevent concurrent execution (lock TTL in seconds) |
+| `CircuitBreakerMiddleware` | `middleware.circuitBreaker(keyName, failureThreshold?, cooldownSeconds?, windowSeconds?)` | Open/half-open circuit breaker |
+| `ThrottlesExceptionsMiddleware` | `middleware.throttlesExceptions(maxAttempts?, decaySeconds?)` | Back off repeated exceptions (window in seconds) |
+| `SkipIfMiddleware` | `middleware.skipIf(condition)` | Conditionally skip execution |
+| `SkipIfBatchCancelledMiddleware` | `middleware.skipIfBatchCancelled()` | Skip when parent batch is cancelled |
+| `LoggingMiddleware` | `middleware.logging(onLog?)` | Structured lifecycle logging |
+| `FailureMiddleware` | `middleware.onFailure((job, error) => ...)` | Custom failure handling hook |
 
 ---
 
 ## LeaderElection
 
-Elect a leader among distributed instances.
+Elect a leader among distributed instances with monotonic fencing terms. Supports `Symbol.asyncDispose`.
 
 ```typescript
 import { LeaderElection } from '@stacksjs/bun-queue'
@@ -443,6 +619,7 @@ const election = new LeaderElection(redisClient, {
 
 await election.start()
 election.isCurrentLeader()
+election.getCurrentTerm()
 await election.getCurrentLeader()
 await election.stop()
 ```
@@ -472,7 +649,7 @@ await coordinator.stop()
 
 ## JobEvents
 
-Event emitter for queue lifecycle events.
+Event emitter for queue lifecycle events (accessed via `queue.events`).
 
 ```typescript
 queue.events.on('jobAdded', (jobId, name) => {})
@@ -513,6 +690,12 @@ queue.events.on('jobRepublishedFromDeadLetter', (jobId, originalQueue) => {})
 
 ```typescript
 type JobStatus = 'waiting' | 'active' | 'completed' | 'failed' | 'delayed' | 'paused'
+```
+
+### JobState
+
+```typescript
+type JobState = JobStatus | 'waiting-children' | 'unknown'
 ```
 
 ### LogLevel

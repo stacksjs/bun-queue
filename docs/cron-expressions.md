@@ -46,14 +46,14 @@ Here are some commonly used cron expressions:
 
 ## Timezone Support
 
-Bun Bull supports timezone specifications for cron jobs. This allows you to schedule jobs according to a specific timezone rather than server time.
+bun-queue supports timezone specifications for cron jobs. This allows you to schedule jobs according to a specific timezone rather than server time.
 
 Example with timezone:
 
 ```typescript
 await queue.scheduleCron({
   cronExpression: '30 9 * * *', // Every day at 9:30am
-  timezone: 'America/New*York', // Eastern Time
+  timezone: 'America/New_York', // Eastern Time
   data: {
     // job data
   }
@@ -63,10 +63,10 @@ await queue.scheduleCron({
 ### Common Timezones
 
 * `UTC`: Coordinated Universal Time
-* `America/New*York`: Eastern Time (US & Canada)
+* `America/New_York`: Eastern Time (US & Canada)
 * `America/Chicago`: Central Time (US & Canada)
 * `America/Denver`: Mountain Time (US & Canada)
-* `America/Los*Angeles`: Pacific Time (US & Canada)
+* `America/Los_Angeles`: Pacific Time (US & Canada)
 * `Europe/London`: UK time
 * `Europe/Paris`: Central European Time
 * `Asia/Tokyo`: Japan Standard Time

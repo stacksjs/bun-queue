@@ -8,16 +8,22 @@
 
 # bun-queue
 
-A Redis-backed job queue built for Bun, inspired by Laravel's Queue system and BullMQ.
+A high-performance, type-safe job queue built for Bun with native support for **Redis**, **Valkey**, **Dragonfly**, **SQLite (`database`)**, and **in-memory (`memory`)** backends — inspired by Laravel's Queue system and BullMQ.
 
 ## Features
 
-- Fast and efficient Redis-backed queue system
-- Support for delayed jobs, retries, and prioritization
-- Rate limiting capabilities
-- Job event tracking
-- Reliable job processing with concurrency control
-- Typesafe API
+- **5 Storage Drivers**: `redis`, `valkey`, `dragonfly`, `database` (WAL-mode SQLite via `bun:sqlite`), and `memory` (zero-infrastructure testing)
+- **Atomic Lua Engine**: Lease-fenced claiming, delayed promotion, retries with jittered backoff, priorities, and dependencies with full parity across Redis and local drivers
+- **Enterprise Production Features**:
+  - Explicit Resource Management (`await using queue = new Queue(...)` via `Symbol.asyncDispose`)
+  - TTL-based job deduplication, throttling, and debouncing (`deduplication: { id, ttl, extend, replace }`)
+  - Job TTL / expiration deadlines (`ttl` / `expiresAt`) checked atomically on claim
+  - Cooperative in-flight & queued cancellation (`queue.cancelJob(id)` + `AbortSignal`)
+  - Queue capacity backpressure (`maxQueueSize` + `reject` / `dropOldest` policies)
+  - OpenTelemetry lifecycle `hooks` + automatic W3C `traceparent`/`tracestate` propagation
+  - Parent-child job trees via `FlowProducer` & `job.getChildrenValues()`
+- **Scheduling & Reliability**: DST-aware `CronScheduler`, `DeadLetterQueue`, `DistributedLock`, `LeaderElection`, `WorkCoordinator`, Prometheus metrics, CLI, and real-time Devtools Dashboard
+- **Laravel-Style High-Level API**: `JobBase`, `Bus.batch()`, `dispatchChain()`, `FailedJobManager`, and composable middleware
 
 ## Installation
 
@@ -73,6 +79,8 @@ await queue.add(
       delay: 1000, // milliseconds
     },
     priority: 10, // higher number = higher priority
+    ttl: 60000, // fail as expired if not started within 60s
+    deduplication: { id: 'pdf-doc-123', ttl: 30000 }, // throttle duplicates for 30s
     removeOnComplete: true, // remove job when completed
     lifo: false, // process in FIFO order (default)
     jobId: 'custom-id', // provide custom job ID

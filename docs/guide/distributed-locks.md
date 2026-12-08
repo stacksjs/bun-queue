@@ -204,6 +204,6 @@ await maintenanceQueue.add(
 
 ## Next Steps
 
-- Set up [cron jobs](./cron-jobs.md)
+- Set up [cron jobs](./cron.md)
 - Configure [dead letter queues](./dead-letter-queue.md)
 - Learn about [rate limiting](./rate-limiting.md)

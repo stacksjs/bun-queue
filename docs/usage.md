@@ -68,8 +68,8 @@ const queue = new Queue('api-calls', {
   },
 })
 
-// Manual check
-const { limited, remaining, resetIn } = await queue.isRateLimited()
+// Manual read-only check (does not consume tokens)
+const { limited, resetIn } = await queue.isRateLimited()
 ```
 
 ## Distributed Locks
@@ -121,7 +121,7 @@ await manager.closeAll()
 ## Next Steps
 
 - [Configuration](/configuration) — Full configuration reference
-- [Priority Queues](/priority-queues) — Process jobs by importance
-- [Cron Jobs](/cron-jobs) — Schedule recurring jobs
-- [Dead Letter Queues](/dead-letter-queues) — Handle permanently failed jobs
-- [Failed Jobs](/failed-jobs) — Retry strategies and error handling
+- [Priority Queues](/guide/priority) — Process jobs by importance
+- [Cron Jobs](/guide/cron) — Schedule recurring jobs
+- [Dead Letter Queues](/guide/dead-letter-queue) — Handle permanently failed jobs
+- [Failed Jobs](/guide/failed) — Retry strategies and error handling
