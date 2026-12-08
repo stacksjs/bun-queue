@@ -16,6 +16,7 @@ concurrency:
 jobs:
   lint:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
 
     steps:
       - uses: actions/checkout@v6
@@ -39,6 +40,7 @@ jobs:
 
   typecheck:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
 
     steps:
       - uses: actions/checkout@v6
@@ -60,8 +62,12 @@ jobs:
       - name: Typecheck
         run: bun --bun run typecheck
 
+      - name: Build Docs
+        run: bun run build:docs
+
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
 
     services:
       redis:
@@ -86,6 +92,11 @@ jobs:
         image: docker.dragonflydb.io/dragonflydb/dragonfly:latest
         ports:
           - 6381:6379
+        options: >-
+          --health-cmd "redis-cli ping || /usr/local/bin/healthcheck.sh"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
 
     steps:
       - uses: actions/checkout@v6
@@ -106,6 +117,12 @@ jobs:
 
       - name: Build
         run: bun run build
+
+      - name: Compile & Smoke-Test Standalone CLI Binary
+        run: |
+          bun run compile
+          ./bin/queue version
+          rm -f ./bin/queue
 
       - name: Unit & Integration Tests (with Coverage)
         run: bun test --coverage
@@ -135,11 +152,21 @@ jobs:
           done
 
       - name: Run benchmarks
-        run: bun run bench
+        run: |
+          bun run bench
+          bun run bench:json > bench-results.json
+
+      - name: Upload benchmark results
+        uses: actions/upload-artifact@v4
+        with:
+          name: benchmark-results
+          path: bench-results.json
+          retention-days: 30
 
   publish-commit:
     needs: [lint, typecheck, test]
     runs-on: ubuntu-latest
+    timeout-minutes: 10
 
     steps:
       - uses: actions/checkout@v6

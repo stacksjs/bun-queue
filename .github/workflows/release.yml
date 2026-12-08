@@ -9,9 +9,21 @@ on:
 jobs:
   npm:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: write
       id-token: write
+
+    services:
+      redis:
+        image: redis:7.4.5-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
 
     steps:
       - name: Checkout
@@ -25,12 +37,19 @@ jobs:
       - name: Install Dependencies
         run: bun install
 
-      - name: Verify Build, Typecheck, and Tests
+      - name: Verify Lint, Build, Typecheck, Tests & Published Artifacts
         run: |
+          bun run lint
           bun run build
           bun --bun run typecheck
           bun test
           bun run verify:package
+          if grep -q '"workspace:' packages/bun-queue/package.json; then
+            echo "ERROR: packages/bun-queue/package.json must not contain workspace: protocol entries"
+            exit 1
+          fi
+        env:
+          REDIS_URL: redis://127.0.0.1:6379/0
 
       - name: Publish
         run: pantry publish --npm --access public

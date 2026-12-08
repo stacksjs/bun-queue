@@ -1,50 +1,61 @@
-import type { BenchResult } from './enqueue.bench'
-import { MemoryStore, PriorityQueue } from '../packages/bun-queue/src'
+import type { BenchOptions, BenchResult } from './helpers'
+import {
+  buildResult,
+  cleanupBenchQueue,
+  createBenchPriorityQueue,
+  resolveBenchDrivers,
+  snapshotMemory,
+} from './helpers'
 
-export async function runPriorityBench(): Promise<BenchResult[]> {
-  const count = 1000
-  const store = new MemoryStore()
-  const pq = new PriorityQueue<{ idx: number }>('bench-priority', { levels: 10 }, {
-    driver: 'memory',
-    memory: { store },
-    logLevel: 'silent',
-    stalledJobCheckInterval: 0,
-    metrics: { enabled: false },
-  })
+export async function runPriorityBench(options?: BenchOptions): Promise<BenchResult[]> {
+  const results: BenchResult[] = []
+  const drivers = resolveBenchDrivers(options)
 
-  const enqueueStart = performance.now()
-  for (let i = 0; i < count; i++) {
-    await pq.add({ idx: i }, { priority: (i * 7) % 10 })
+  for (const driver of drivers) {
+    const count = driver === 'memory' ? 1000 : driver === 'database' ? 400 : 250
+    const warmup = Math.min(25, Math.floor(count / 10))
+    const pq = createBenchPriorityQueue<{ idx: number }>('bench-priority', { levels: 10 }, driver, options?.redisUrl)
+    try {
+      // Warmup
+      for (let i = 0; i < warmup; i++) {
+        await pq.add({ idx: i }, { priority: i % 10 })
+      }
+      await pq.empty()
+
+      const memBeforeEnq = snapshotMemory(true)
+      const enqueueSamples: number[] = []
+      const enqueueStart = performance.now()
+      for (let i = 0; i < count; i++) {
+        const t0 = performance.now()
+        await pq.add({ idx: i }, { priority: (i * 7) % 10 })
+        enqueueSamples.push((performance.now() - t0) * 1000)
+      }
+      const enqueueMs = performance.now() - enqueueStart
+      const memAfterEnq = snapshotMemory(false)
+
+      let processed = 0
+      const memBeforeDrain = snapshotMemory(false)
+      const drainStart = performance.now()
+      await new Promise<void>((resolve) => {
+        pq.process(4, async () => {
+          processed++
+          if (processed === count) resolve()
+        })
+      })
+      const drainMs = performance.now() - drainStart
+      const memAfterDrain = snapshotMemory(false)
+
+      results.push(
+        buildResult('priority.enqueue', driver, count, enqueueMs, enqueueSamples, memBeforeEnq, memAfterEnq),
+        buildResult('priority.process(c=4)', driver, count, drainMs, undefined, memBeforeDrain, memAfterDrain),
+      )
+    }
+    finally {
+      await cleanupBenchQueue(pq, driver)
+    }
   }
-  const enqueueMs = performance.now() - enqueueStart
 
-  let processed = 0
-  const drainStart = performance.now()
-  await new Promise<void>((resolve) => {
-    pq.process(4, async () => {
-      processed++
-      if (processed === count) resolve()
-    })
-  })
-  const drainMs = performance.now() - drainStart
-  await pq.close()
-
-  return [
-    {
-      name: 'priority.enqueue',
-      driver: 'memory',
-      operations: count,
-      elapsedMs: Number(enqueueMs.toFixed(2)),
-      opsPerSec: Math.round((count / enqueueMs) * 1000),
-    },
-    {
-      name: 'priority.process(concurrency=4)',
-      driver: 'memory',
-      operations: count,
-      elapsedMs: Number(drainMs.toFixed(2)),
-      opsPerSec: Math.round((count / drainMs) * 1000),
-    },
-  ]
+  return results
 }
 
 if (import.meta.main) {

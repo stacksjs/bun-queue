@@ -1,8 +1,10 @@
-import type { BenchResult } from './enqueue.bench'
+import type { BenchResult } from './helpers'
 import { CronScheduler, MemoryStore, Queue } from '../packages/bun-queue/src'
+import { buildResult, snapshotMemory } from './helpers'
 
 export async function runCronBench(): Promise<BenchResult[]> {
   const count = 2000
+  const warmup = 100
   const store = new MemoryStore()
   const q = new Queue('bench-cron', {
     driver: 'memory',
@@ -12,27 +14,33 @@ export async function runCronBench(): Promise<BenchResult[]> {
     metrics: { enabled: false },
   })
 
-  const scheduler = new CronScheduler(q)
-  const expr = scheduler.parseCronExpression('*/15 9-17 * * MON-FRI')
-  const baseDate = new Date('2026-06-15T10:00:00Z')
+  try {
+    const scheduler = new CronScheduler(q)
+    const expr = scheduler.parseCronExpression('*/15 9-17 * * MON-FRI')
+    const baseDate = new Date('2026-06-15T10:00:00Z')
 
-  const start = performance.now()
-  for (let i = 0; i < count; i++) {
-    scheduler.getNextExecutionTime(expr, baseDate, 'America/New_York')
+    for (let i = 0; i < warmup; i++) {
+      scheduler.getNextExecutionTime(expr, baseDate, 'America/New_York')
+    }
+
+    const memBefore = snapshotMemory(true)
+    const samples: number[] = []
+    const start = performance.now()
+    for (let i = 0; i < count; i++) {
+      const t0 = performance.now()
+      scheduler.getNextExecutionTime(expr, baseDate, 'America/New_York')
+      samples.push((performance.now() - t0) * 1000)
+    }
+    const elapsedMs = performance.now() - start
+    const memAfter = snapshotMemory(false)
+
+    return [
+      buildResult('cron.getNextExecutionTime(TZ)', 'cpu', count, elapsedMs, samples, memBefore, memAfter),
+    ]
   }
-  const elapsedMs = performance.now() - start
-  await q.close()
-
-  return [
-    {
-      name: 'cron.getNextExecutionTime(TZ)',
-      driver: 'cpu',
-      operations: count,
-      elapsedMs: Number(elapsedMs.toFixed(2)),
-      opsPerSec: Math.round((count / elapsedMs) * 1000),
-      avgUs: Number(((elapsedMs * 1000) / count).toFixed(1)),
-    },
-  ]
+  finally {
+    await q.close()
+  }
 }
 
 if (import.meta.main) {

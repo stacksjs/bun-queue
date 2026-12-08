@@ -33,7 +33,7 @@ function inspectTarball(workspacePath: string): Set<string> {
 
 // 1. Verify @stacksjs/bun-queue publishable tarball
 const queueFiles = inspectTarball('packages/bun-queue')
-for (const required of ['dist/index.js', 'dist/index.d.ts', 'dist/cli.js']) {
+for (const required of ['LICENSE.md', 'README.md', 'dist/index.js', 'dist/index.d.ts', 'dist/cli.js']) {
   if (!queueFiles.has(required)) {
     throw new Error(`@stacksjs/bun-queue tarball is missing ${required}`)
   }
@@ -89,7 +89,7 @@ finally {
   rmSync(tempDir, { recursive: true, force: true })
 }
 
-// 4. Verify live Redis/Valkey/Dragonfly round-trip when REDIS_URL is configured (e.g., CI)
+// 4. Verify live Redis/Valkey/Dragonfly round-trip & worker Lua execution when REDIS_URL is configured (e.g., CI)
 if (process.env.REDIS_URL) {
   const queue = new Queue(`published-contract-${process.pid}`, {
     driver: 'redis',
@@ -105,6 +105,14 @@ if (process.env.REDIS_URL) {
     if (stored?.data?.artifact !== 'published-dist') throw new Error('Published queue could not round-trip a job')
     await queue.removeJob(job.id)
     if (await queue.getJob(job.id)) throw new Error('Published queue could not remove a job')
+
+    // Exercise atomic Lua scripts end-to-end (startJob, heartbeat, completeJob) via a real worker
+    const execJob = await queue.add({ value: 21 }, { attempts: 2 })
+    queue.process(1, async (j: any) => j.data.value * 2)
+    const result = await execJob.waitUntilFinished(5000)
+    if (result !== 42) {
+      throw new Error(`Published queue live worker returned unexpected result: ${String(result)}`)
+    }
   }
   finally {
     await queue.empty()
@@ -114,18 +122,19 @@ if (process.env.REDIS_URL) {
 
 // 5. Verify @stacksjs/bun-queue-dashboard publishable tarball & compiled CLI
 const devtoolsDistCli = resolve(repoRoot, 'packages/devtools/dist/cli.js')
-if (existsSync(devtoolsDistCli)) {
-  const devtoolsFiles = inspectTarball('packages/devtools')
-  for (const required of ['dist/index.js', 'dist/index.d.ts', 'dist/cli.js', 'pages/index.stx', 'pages/dlq.stx', 'pages/schedules.stx']) {
-    if (!devtoolsFiles.has(required)) {
-      throw new Error(`@stacksjs/bun-queue-dashboard tarball is missing ${required}`)
-    }
+if (!existsSync(devtoolsDistCli)) {
+  throw new Error('Published packages/devtools/dist/cli.js does not exist (run `bun run build` first)')
+}
+const devtoolsFiles = inspectTarball('packages/devtools')
+for (const required of ['LICENSE.md', 'README.md', 'dist/index.js', 'dist/index.d.ts', 'dist/cli.js', 'pages/index.stx', 'pages/dlq.stx', 'pages/schedules.stx']) {
+  if (!devtoolsFiles.has(required)) {
+    throw new Error(`@stacksjs/bun-queue-dashboard tarball is missing ${required}`)
   }
-  const dashCliCheck = Bun.spawnSync(['bun', devtoolsDistCli, '--help'], { stdout: 'pipe', stderr: 'pipe' })
-  if (!dashCliCheck.success || !dashCliCheck.stdout.toString().includes('bun-queue dashboard')) {
-    throw new Error(`Published devtools dist/cli.js failed --help check: ${dashCliCheck.stderr.toString()}`)
-  }
+}
+const dashCliCheck = Bun.spawnSync(['bun', devtoolsDistCli, '--help'], { stdout: 'pipe', stderr: 'pipe' })
+if (!dashCliCheck.success || !dashCliCheck.stdout.toString().includes('bun-queue dashboard')) {
+  throw new Error(`Published devtools dist/cli.js failed --help check: ${dashCliCheck.stderr.toString()}`)
 }
 
 // eslint-disable-next-line no-console
-console.log(`Publishable npm artifacts passed round-trip verification (@stacksjs/bun-queue: ${queueFiles.size} files)`)
+console.log(`Publishable npm artifacts passed round-trip verification (@stacksjs/bun-queue: ${queueFiles.size} files, @stacksjs/bun-queue-dashboard: ${devtoolsFiles.size} files)`)

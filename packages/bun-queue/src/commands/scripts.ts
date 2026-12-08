@@ -50,7 +50,7 @@ export type ScriptName =
   | 'dedupAcquire'
   | 'checkQueueCapacity'
 
-export const BUNDLED_SCRIPTS: Record<ScriptName, BundledScript> = {
+const SCRIPTS_MAP: Record<ScriptName, BundledScript> = {
   /**
    * Sliding-window rate limiter.
    * KEYS[1] = full rate-limit key
@@ -1615,3 +1615,5 @@ return { 0 }
 `.trim(),
   },
 }
+
+export const BUNDLED_SCRIPTS: Record<ScriptName, BundledScript> = SCRIPTS_MAP

@@ -1,36 +1,46 @@
-import type { BenchResult } from './enqueue.bench'
-import { MemoryStore, Queue } from '../packages/bun-queue/src'
+import type { BenchOptions, BenchResult } from './helpers'
 import { RateLimiter } from '../packages/bun-queue/src/rate-limiter'
+import {
+  buildResult,
+  cleanupBenchQueue,
+  createBenchQueue,
+  resolveBenchDrivers,
+  snapshotMemory,
+} from './helpers'
 
-export async function runRateLimiterBench(): Promise<BenchResult[]> {
-  const count = 2000
-  const store = new MemoryStore()
-  const q = new Queue('bench-rl', {
-    driver: 'memory',
-    memory: { store },
-    logLevel: 'silent',
-    stalledJobCheckInterval: 0,
-    metrics: { enabled: false },
-  })
+export async function runRateLimiterBench(options?: BenchOptions): Promise<BenchResult[]> {
+  const results: BenchResult[] = []
+  const drivers = resolveBenchDrivers(options)
 
-  const limiter = new RateLimiter(q, { max: 10_000, duration: 60_000 })
-  const start = performance.now()
-  for (let i = 0; i < count; i++) {
-    await limiter.check(`tenant-${i % 20}`)
+  for (const driver of drivers) {
+    const count = driver === 'memory' ? 2000 : driver === 'database' ? 600 : 300
+    const warmup = Math.min(50, Math.floor(count / 10))
+    const q = createBenchQueue('bench-rl', driver, options?.redisUrl)
+    try {
+      const limiter = new RateLimiter(q, { max: 100_000, duration: 60_000 })
+      for (let i = 0; i < warmup; i++) {
+        await limiter.check(`warmup-${i % 5}`)
+      }
+
+      const memBefore = snapshotMemory(true)
+      const samples: number[] = []
+      const start = performance.now()
+      for (let i = 0; i < count; i++) {
+        const t0 = performance.now()
+        await limiter.check(`tenant-${i % 20}`)
+        samples.push((performance.now() - t0) * 1000)
+      }
+      const elapsedMs = performance.now() - start
+      const memAfter = snapshotMemory(false)
+
+      results.push(buildResult('rateLimiter.check', driver, count, elapsedMs, samples, memBefore, memAfter))
+    }
+    finally {
+      await cleanupBenchQueue(q, driver)
+    }
   }
-  const elapsedMs = performance.now() - start
-  await q.close()
 
-  return [
-    {
-      name: 'rateLimiter.check',
-      driver: 'memory',
-      operations: count,
-      elapsedMs: Number(elapsedMs.toFixed(2)),
-      opsPerSec: Math.round((count / elapsedMs) * 1000),
-      avgUs: Number(((elapsedMs * 1000) / count).toFixed(1)),
-    },
-  ]
+  return results
 }
 
 if (import.meta.main) {

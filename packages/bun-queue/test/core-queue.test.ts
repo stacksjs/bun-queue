@@ -1,7 +1,14 @@
 import { afterEach, describe, expect, it } from 'bun:test'
-import { MemoryStore, Queue } from '../src'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
+import { DeadLetterQueue, MemoryStore, Queue } from '../src'
 
 const openQueues: Queue<any>[] = []
+const redisEnabled = Boolean(process.env.REDIS_URL)
+const driverMatrix: Array<'memory' | 'database' | 'redis'> = redisEnabled
+  ? ['memory', 'database', 'redis']
+  : ['memory', 'database']
 
 function createQueue<T = any>(name: string, options: Record<string, any> = {}): Queue<T> {
   const q = new Queue<T>(`${name}-${crypto.randomUUID().slice(0, 8)}`, {
@@ -18,6 +25,7 @@ function createQueue<T = any>(name: string, options: Record<string, any> = {}): 
 
 afterEach(async () => {
   for (const q of openQueues.splice(0)) {
+    await q.empty().catch(() => {})
     await q.close().catch(() => {})
   }
 })
@@ -31,11 +39,17 @@ async function waitFor(predicate: () => boolean | Promise<boolean>, timeoutMs = 
   throw new Error(`waitFor timed out after ${timeoutMs}ms`)
 }
 
-describe.each(['memory', 'database'] as const)('Core Queue Engine (%s driver)', (driver) => {
+describe.each(driverMatrix)('Core Queue Engine (%s driver)', (driver) => {
   const makeQueue = <T = any>(name: string, opts: Record<string, any> = {}): Queue<T> => {
+    const driverOpts = driver === 'memory'
+      ? { memory: { store: new MemoryStore() } }
+      : driver === 'database'
+        ? { database: { path: ':memory:' } }
+        : { redis: { url: process.env.REDIS_URL } }
+
     const q = new Queue<T>(`${name}-${crypto.randomUUID().slice(0, 8)}`, {
       driver,
-      ...(driver === 'memory' ? { memory: { store: new MemoryStore() } } : { database: { path: ':memory:' } }),
+      ...driverOpts,
       logLevel: 'silent',
       stalledJobCheckInterval: 0,
       metrics: { enabled: false },
@@ -274,5 +288,118 @@ describe('Multi-worker atomic claiming and client ownership', () => {
     await q.add({ ok: true })
     await q.close()
     expect(externalClient.connected).toBe(true)
+  })
+
+  it('obliterate() removes all keys and refuses active jobs unless force: true', async () => {
+    const q = createQueue<{ task: string }>('obliterate')
+    await q.add({ task: 'waiting-1' })
+    await q.add({ task: 'delayed-1' }, { delay: 60_000 })
+
+    // Simulate an active job to verify safety guard (active is a Redis LIST)
+    const activeJob = await q.add({ task: 'active-1' })
+    await q.redisClient.send('RPUSH', [q.getKey('active'), activeJob.id])
+
+    await expect(q.obliterate()).rejects.toThrow(/active/i)
+
+    await q.obliterate({ force: true })
+    const counts = await q.getJobCounts()
+    expect(counts.waiting + counts.active + counts.delayed + counts.completed + counts.failed).toBe(0)
+  })
+
+  it('processJobWithLock() executes with distributed lock and returns handler result', async () => {
+    const q = createQueue<{ n: number }>('lock-proc')
+    const job = await q.add({ n: 21 })
+
+    const res = await q.processJobWithLock(job.id, async (j) => {
+      return j.data.n * 2
+    })
+    expect(res).toBe(42)
+
+    expect(await q.processJobWithLock('nonexistent-id', async () => 'x')).toBeNull()
+  })
+
+  it('DeadLetterQueue republishAll() and pruneOlderThan() manage failed records cleanly', async () => {
+    const q = createQueue<{ id: number }>('dlq-ops', {
+      defaultDeadLetterOptions: { enabled: true },
+    })
+    const dlq = new DeadLetterQueue(q)
+
+    const j1 = await q.add({ id: 1 }, { attempts: 1 })
+    const j2 = await q.add({ id: 2 }, { attempts: 1 })
+    await dlq.moveToDeadLetter(j1, 'fatal-1')
+    await dlq.moveToDeadLetter(j2, 'fatal-2')
+    expect(await dlq.count()).toBe(2)
+
+    // Backdate j1's movedAt timestamp so pruneOlderThan(1000) removes only j1
+    const dlqKey = `${q.keyPrefix}:dlq:${dlq.options.queueSuffix}:job:${j1.id}`
+    await q.redisClient.send('HSET', [dlqKey, 'movedAt', String(Date.now() - 10_000)])
+
+    const pruned = await dlq.pruneOlderThan(1000)
+    expect(pruned).toBe(1)
+    expect(await dlq.count()).toBe(1)
+
+    const { republished, failed } = await dlq.republishAll({ resetRetries: true })
+    expect(failed).toBe(0)
+    expect(republished).toBe(1)
+    expect(await dlq.count()).toBe(0)
+  })
+
+  it('CLI work --once drains a SQLite queue with a loaded handler module and exits cleanly', async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'bun-queue-cli-work-'))
+    try {
+      const dbPath = join(tempDir, 'work.sqlite')
+      const jobModulePath = join(tempDir, 'cli-job.ts')
+      const markerPath = join(tempDir, 'ran.txt')
+      const srcIndex = resolve(import.meta.dir, '../src/index.ts')
+      const cliEntry = resolve(import.meta.dir, '../bin/cli.ts')
+
+      writeFileSync(jobModulePath, `
+import { writeFileSync } from 'node:fs'
+import { registerHandler } from '${srcIndex}'
+
+registerHandler('cli:echo', async (payload: { msg: string }) => {
+  writeFileSync('${markerPath}', payload.msg, 'utf8')
+  return payload.msg
+})
+`, 'utf8')
+
+      // Enqueue a handler job into SQLite directly
+      const q = new Queue('cli-work-q', {
+        driver: 'database',
+        prefix: 'cli_work_test',
+        database: { path: dbPath },
+        logLevel: 'silent',
+        stalledJobCheckInterval: 0,
+      })
+      await q.add({ type: 'handler', handlerName: 'cli:echo', args: [{ msg: 'worked-once' }] })
+      await q.close()
+
+      const res = Bun.spawnSync([
+        'bun',
+        cliEntry,
+        'work',
+        'cli-work-q',
+        '--driver',
+        'database',
+        '--prefix',
+        'cli_work_test',
+        '--db',
+        dbPath,
+        '--jobs',
+        jobModulePath,
+        '--once',
+        '--sleep',
+        '20',
+        '--log-level',
+        'silent',
+      ], { stdout: 'pipe', stderr: 'pipe', timeout: 10_000 })
+
+      expect(res.exitCode).toBe(0)
+      const ranText = await Bun.file(markerPath).text()
+      expect(ranText).toBe('worked-once')
+    }
+    finally {
+      rmSync(tempDir, { recursive: true, force: true })
+    }
   })
 })

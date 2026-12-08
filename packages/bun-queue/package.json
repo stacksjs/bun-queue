@@ -38,6 +38,7 @@
   "module": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "files": [
+    "LICENSE.md",
     "README.md",
     "dist"
   ],
