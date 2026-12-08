@@ -2,44 +2,59 @@ import type { RedisClient } from 'bun'
 import type { Queue } from './queue'
 import type { Observable, ObservableOptions } from './types'
 import { createLogger } from './logger'
-import { generateId } from './utils'
+import { generateId, normalizeHash, toError } from './utils'
 
 export class QueueObservable {
   private readonly redisClient: RedisClient
-  private readonly queues: Map<string, Queue<any>> = new Map()
-  private readonly observables: Map<string, Observable> = new Map()
-  private readonly timers: Map<string, NodeJS.Timeout> = new Map()
   private readonly prefix: string
-  private readonly logger = createLogger()
+  private readonly observables = new Map<string, Observable>()
+  private readonly generations = new Map<string, number>()
+  private readonly timers = new Map<string, ReturnType<typeof setTimeout>>()
+  private readonly queues = new Map<string, Queue>()
+  private readonly logger = createLogger('observable')
 
-  constructor(prefix: string, redisClient: RedisClient) {
-    this.prefix = prefix
-    this.redisClient = redisClient
+  constructor(prefixOrClient: string | RedisClient, clientOrPrefix?: RedisClient | string) {
+    if (typeof prefixOrClient === 'string') {
+      this.prefix = prefixOrClient
+      this.redisClient = clientOrPrefix as RedisClient
+    }
+    else {
+      this.redisClient = prefixOrClient
+      this.prefix = typeof clientOrPrefix === 'string' ? clientOrPrefix : 'queue'
+    }
   }
 
   /**
-   * Create a new observable for a set of queues
+   * Create a new observable for a list of queues.
    */
-  async createObservable(queues: Queue<any>[], options?: ObservableOptions): Promise<Observable> {
-    const observableId = generateId()
+  async createObservable(
+    queues: Queue[],
+    options: ObservableOptions = {},
+  ): Promise<Observable> {
+    const id = generateId()
+    const interval = Math.max(50, Math.floor(options.interval ?? 5000))
+    const autoStart = options.autoStart !== false
+
     const queueNames = queues.map(q => q.name)
+    for (const queue of queues) {
+      this.queues.set(queue.name, queue)
+    }
 
-    // Default options
-    const interval = options?.interval || 5000
-
-    // Create observable metadata
     const observable: Observable = {
-      id: observableId,
+      id,
       queues: queueNames,
       interval,
       running: false,
     }
 
-    // Add observable to Redis
-    await this.redisClient.send('HMSET', [
-      this.getObservableKey(observableId),
+    this.observables.set(id, observable)
+    this.generations.set(id, 0)
+
+    const observableKey = this.getObservableKey(id)
+    await this.redisClient.send('HSET', [
+      observableKey,
       'id',
-      observableId,
+      id,
       'queues',
       JSON.stringify(queueNames),
       'interval',
@@ -47,31 +62,29 @@ export class QueueObservable {
       'running',
       'false',
     ])
+    await this.redisClient.send('SADD', [this.getObservablesSetKey(), id])
 
-    // Add queues to local map
-    for (const queue of queues) {
-      this.queues.set(queue.name, queue)
-    }
+    this.logger.debug(`Created observable ${id} for queues: ${queueNames.join(', ')}`)
 
-    // Add observable to local map
-    this.observables.set(observableId, observable)
-
-    // Start the observable if autoStart is true
-    if (options?.autoStart) {
-      await this.startObservable(observableId)
+    if (autoStart) {
+      await this.startObservable(id)
     }
 
     return observable
   }
 
   /**
-   * Start an observable
+   * Start monitoring an observable with generation-fenced polling (prevents duplicate loops).
    */
   async startObservable(observableId: string): Promise<void> {
-    const observable = this.observables.get(observableId)
-
+    let observable = this.observables.get(observableId)
     if (!observable) {
-      throw new Error(`Observable ${observableId} not found`)
+      const fromRedis = await this.getObservable(observableId)
+      if (!fromRedis) {
+        throw new Error(`Observable ${observableId} not found`)
+      }
+      observable = fromRedis
+      this.observables.set(observableId, observable)
     }
 
     if (observable.running) {
@@ -79,236 +92,200 @@ export class QueueObservable {
       return
     }
 
-    // Update observable status in Redis
-    await this.redisClient.send('HSET', [
-      this.getObservableKey(observableId),
-      'running',
-      'true',
-    ])
-
-    // Update local state
     observable.running = true
-    this.observables.set(observableId, observable)
+    const nextGen = (this.generations.get(observableId) ?? 0) + 1
+    this.generations.set(observableId, nextGen)
 
-    // Start monitoring
-    this.startMonitoring(observableId)
+    await this.redisClient.send('HSET', [this.getObservableKey(observableId), 'running', 'true'])
 
-    // Emit observable started event
     for (const queueName of observable.queues) {
       const queue = this.queues.get(queueName)
-      if (queue) {
-        queue.events.emit('observableStarted', observableId)
-      }
+      queue?.events.emitObservableStarted(observableId)
     }
 
-    this.logger.info(`Started observable ${observableId} for queues: ${observable.queues.join(', ')}`)
+    this.startMonitoring(observableId, nextGen)
+    this.logger.info(`Started observable ${observableId}`)
   }
 
   /**
-   * Stop an observable
+   * Stop monitoring an observable and invalidate any in-flight poll via generation bump.
    */
   async stopObservable(observableId: string): Promise<void> {
     const observable = this.observables.get(observableId)
-
     if (!observable) {
       throw new Error(`Observable ${observableId} not found`)
     }
 
-    if (!observable.running) {
-      this.logger.warn(`Observable ${observableId} is already stopped`)
-      return
-    }
+    observable.running = false
+    this.generations.set(observableId, (this.generations.get(observableId) ?? 0) + 1)
 
-    // Update observable status in Redis
-    await this.redisClient.send('HSET', [
-      this.getObservableKey(observableId),
-      'running',
-      'false',
-    ])
-
-    // Stop the timer
     const timer = this.timers.get(observableId)
     if (timer) {
       clearTimeout(timer)
       this.timers.delete(observableId)
     }
 
-    // Update local state
-    observable.running = false
-    this.observables.set(observableId, observable)
+    await this.redisClient.send('HSET', [this.getObservableKey(observableId), 'running', 'false'])
 
-    // Emit observable stopped event
     for (const queueName of observable.queues) {
       const queue = this.queues.get(queueName)
-      if (queue) {
-        queue.events.emit('observableStopped', observableId)
-      }
+      queue?.events.emitObservableStopped(observableId)
     }
 
     this.logger.info(`Stopped observable ${observableId}`)
   }
 
   /**
-   * Remove an observable
+   * Remove an observable along with its `:stats` key and set membership.
    */
   async removeObservable(observableId: string): Promise<void> {
-    // Stop the observable if it's running
     const observable = this.observables.get(observableId)
     if (observable?.running) {
       await this.stopObservable(observableId)
     }
 
-    // Remove from Redis
-    await this.redisClient.send('DEL', [this.getObservableKey(observableId)])
-
-    // Remove from local map
     this.observables.delete(observableId)
+    this.generations.delete(observableId)
 
-    this.logger.info(`Removed observable ${observableId}`)
-  }
+    await this.redisClient.send('DEL', [
+      this.getObservableKey(observableId),
+      this.getObservableStatsKey(observableId),
+    ])
+    await this.redisClient.send('SREM', [this.getObservablesSetKey(), observableId])
 
-  /**
-   * Get all observables
-   */
-  async getAllObservables(): Promise<Observable[]> {
-    const keys = await this.redisClient.send('KEYS', [`${this.prefix}:observable:*`])
-    const observables: Observable[] = []
-
-    if (!keys || keys.length === 0) {
-      return observables
+    // Prune unreferenced queues from local map
+    const referenced = new Set<string>()
+    for (const obs of this.observables.values()) {
+      for (const qName of obs.queues) referenced.add(qName)
     }
-
-    for (const key of keys) {
-      const observableId = key.split(':').pop()
-      if (observableId) {
-        const observable = await this.getObservable(observableId)
-        if (observable) {
-          observables.push(observable)
-        }
+    for (const qName of Array.from(this.queues.keys())) {
+      if (!referenced.has(qName)) {
+        this.queues.delete(qName)
       }
     }
 
-    return observables
+    this.logger.debug(`Removed observable ${observableId}`)
   }
 
   /**
-   * Get an observable by id
+   * Get all observables from the dedicated Redis Set (no blocking `KEYS` scan).
+   */
+  async getAllObservables(): Promise<Observable[]> {
+    const ids = await this.redisClient.send('SMEMBERS', [this.getObservablesSetKey()]) as string[]
+    if (!ids || ids.length === 0) return []
+
+    const results = await Promise.all(ids.map(id => this.getObservable(id)))
+    return results.filter((o): o is Observable => o !== null)
+  }
+
+  /**
+   * Get a single observable by ID (handles object and flat-array HGETALL).
    */
   async getObservable(observableId: string): Promise<Observable | null> {
-    const data = await this.redisClient.send('HGETALL', [this.getObservableKey(observableId)]) as Record<string, string> | null
+    const raw = await this.redisClient.send('HGETALL', [this.getObservableKey(observableId)])
+    const data = normalizeHash(raw)
+    if (!data) return null
 
-    if (!data || Object.keys(data).length === 0) {
-      return null
+    let queues: string[] = []
+    try {
+      queues = data.queues ? JSON.parse(data.queues) : []
+    }
+    catch {
+      queues = []
     }
 
     return {
       id: observableId,
-      queues: JSON.parse(data.queues || '[]') as string[],
-      interval: Number.parseInt(data.interval || '5000'),
+      queues,
+      interval: Number.parseInt(data.interval || '5000', 10) || 5000,
       running: data.running === 'true',
     }
   }
 
-  /**
-   * Start monitoring queues with an observable
-   */
-  private startMonitoring(observableId: string): void {
-    const observable = this.observables.get(observableId)
-
-    if (!observable || !observable.running) {
-      return
-    }
-
-    const monitor = async () => {
-      if (!this.observables.has(observableId) || !this.observables.get(observableId)?.running) {
+  private startMonitoring(observableId: string, generation: number): void {
+    const monitor = async (): Promise<void> => {
+      const current = this.observables.get(observableId)
+      if (!current || !current.running || this.generations.get(observableId) !== generation) {
         return
       }
 
       try {
-        // Get stats for all queues in the observable
-        const stats: Record<string, any> = {}
-
-        for (const queueName of observable.queues) {
-          const queue = this.queues.get(queueName)
-          if (queue) {
-            // Get job counts
-            const counts = await queue.getJobCounts()
-
-            // Get metrics if available
-            const metrics = queue.getMetrics ? await queue.getMetrics() : {}
-
-            stats[queueName] = {
-              counts,
-              metrics,
-              timestamp: Date.now(),
-            }
-          }
+        const stats: Record<string, any> = {
+          timestamp: Date.now(),
+          queues: {},
         }
 
-        // Store stats in Redis
-        await this.redisClient.send('SET', [
-          this.getObservableStatsKey(observableId),
-          JSON.stringify(stats),
-        ])
+        for (const queueName of current.queues) {
+          const queue = this.queues.get(queueName)
+          if (!queue) continue
 
-        // Set timer for next check
-        this.timers.set(
-          observableId,
-          setTimeout(() => monitor(), observable.interval),
-        )
+          const [counts, metrics] = await Promise.all([
+            queue.getJobCounts(),
+            queue.getMetrics(),
+          ])
+
+          stats.queues[queueName] = { counts, metrics }
+        }
+
+        // Re-check generation after awaits so stopped/removed observables never resurrect
+        const latest = this.observables.get(observableId)
+        if (!latest || !latest.running || this.generations.get(observableId) !== generation) {
+          return
+        }
+
+        await this.redisClient.set(this.getObservableStatsKey(observableId), JSON.stringify(stats))
+        this.logger.debug(`Updated stats for observable ${observableId}`)
       }
       catch (err) {
-        this.logger.error(`Error monitoring queues for observable ${observableId}: ${(err as Error).message}`)
+        this.logger.error(`Error monitoring observable ${observableId}: ${toError(err).message}`)
+      }
 
-        // Retry after interval
-        this.timers.set(
-          observableId,
-          setTimeout(() => monitor(), observable.interval),
-        )
+      // Only schedule next tick if still active on the exact same generation
+      const after = this.observables.get(observableId)
+      if (after && after.running && this.generations.get(observableId) === generation) {
+        const timer = setTimeout(() => {
+          void monitor()
+        }, after.interval)
+        if (typeof timer.unref === 'function') {
+          timer.unref()
+        }
+        this.timers.set(observableId, timer)
       }
     }
 
-    // Start monitoring
-    monitor()
+    void monitor()
   }
 
-  /**
-   * Get the latest stats for an observable
-   */
-  async getObservableStats(observableId: string): Promise<Record<string, any> | null> {
-    const stats = await this.redisClient.get(this.getObservableStatsKey(observableId))
-
-    if (!stats) {
+  async getObservableStats(observableId: string): Promise<any | null> {
+    const raw = await this.redisClient.get(this.getObservableStatsKey(observableId))
+    if (!raw) return null
+    try {
+      return JSON.parse(raw)
+    }
+    catch {
       return null
     }
-
-    return JSON.parse(stats)
   }
 
   /**
-   * Close all monitoring timers
+   * Stop all tracked observables (iterating `this.observables`, not just `this.timers`,
+   * so mid-await polls cannot leak or resurrect).
    */
   async closeAll(): Promise<void> {
-    for (const [observableId, timer] of this.timers.entries()) {
-      clearTimeout(timer)
-      this.timers.delete(observableId)
-
-      // Update observable status
-      const observable = this.observables.get(observableId)
-      if (observable) {
-        observable.running = false
-        this.observables.set(observableId, observable)
-
-        // Update Redis
-        await this.redisClient.send('HSET', [
-          this.getObservableKey(observableId),
-          'running',
-          'false',
-        ])
+    const ids = Array.from(this.observables.keys())
+    for (const id of ids) {
+      const obs = this.observables.get(id)
+      if (obs?.running) {
+        await this.stopObservable(id)
       }
     }
-
+    this.timers.clear()
+    this.queues.clear()
     this.logger.info('Closed all observables')
+  }
+
+  private getObservablesSetKey(): string {
+    return `${this.prefix}:observables`
   }
 
   private getObservableKey(observableId: string): string {

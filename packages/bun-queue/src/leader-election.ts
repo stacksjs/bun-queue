@@ -1,92 +1,117 @@
 import type { RedisClient } from 'bun'
+import { scriptLoader } from './commands'
 import { createLogger } from './logger'
-import { generateId } from './utils'
+import { generateId, toError } from './utils'
 
 export interface LeaderElectionOptions {
   /**
-   * Key prefix for leader election
-   */
-  keyPrefix?: string
-
-  /**
-   * Duration (in ms) for which leadership is valid (default: 10000)
+   * Heartbeat interval in milliseconds (defaults to 5000ms)
    */
   heartbeatInterval?: number
 
   /**
-   * Duration (in ms) for how long a node can be unreachable before leadership is transferred
+   * Time after which a leader is considered dead if no heartbeat is received (defaults to 15000ms)
    */
   leaderTimeout?: number
 
   /**
-   * Callback when instance becomes the leader
+   * Prefix for leader election keys in Redis
+   */
+  keyPrefix?: string
+
+  /**
+   * Unique identifier for this instance (defaults to a generated UUID)
+   */
+  instanceId?: string
+
+  /**
+   * Callback executed when this instance becomes the leader
    */
   onBecomeLeader?: () => void
 
   /**
-   * Callback when instance loses leadership
+   * Callback executed when this instance loses leadership
    */
   onLeadershipLost?: () => void
 
   /**
-   * Callback when leader changes
+   * Callback executed when the leader changes
    */
   onLeaderChanged?: (leaderId: string) => void
-
-  /**
-   * Instance ID (defaults to auto-generated)
-   */
-  instanceId?: string
 }
 
 /**
- * Implements leader election for distributed queue instances
- * using Redis for coordination
+ * Leader election backed by Redis TTL and atomic Lua CAS scripts.
+ *
+ * Uses `|` as a field delimiter (`<instanceId>|<term>|<timestamp>`) and relies
+ * on Redis's single authoritative TTL clock to avoid cross-node clock-skew bugs
+ * and split-brain overwrites.
  */
 export class LeaderElection {
   private readonly redisClient: RedisClient
   private readonly keyPrefix: string
   private readonly instanceId: string
-  private readonly logger = createLogger('leader')
   private readonly heartbeatInterval: number
   private readonly leaderTimeout: number
-  private readonly options: LeaderElectionOptions
-  private heartbeatTimer: NodeJS.Timeout | null = null
-  private watchdogTimer: NodeJS.Timeout | null = null
+  private readonly logger = createLogger('leader')
+
   private isLeader = false
+  private currentTerm = 0
+  private running = false
   private currentLeaderId: string | null = null
+  private heartbeatTimer: ReturnType<typeof setInterval> | null = null
+  private watchdogTimer: ReturnType<typeof setInterval> | null = null
+  private heartbeatInFlight = false
+  private watchdogInFlight = false
+
+  private readonly onBecomeLeader?: () => void
+  private readonly onLeadershipLost?: () => void
+  private readonly onLeaderChanged?: (leaderId: string) => void
 
   constructor(redisClient: RedisClient, options: LeaderElectionOptions = {}) {
     this.redisClient = redisClient
     this.keyPrefix = options.keyPrefix || 'bun-queue:leader'
     this.instanceId = options.instanceId || generateId()
-    this.heartbeatInterval = options.heartbeatInterval || 10000 // 10 seconds default
-    this.leaderTimeout = options.leaderTimeout || this.heartbeatInterval * 3 // 3x heartbeat by default
-    this.options = options
+    if (this.instanceId.includes('|')) {
+      throw new Error('LeaderElection instanceId must not contain "|"')
+    }
+
+    this.heartbeatInterval = Math.max(50, options.heartbeatInterval ?? 5000)
+    this.leaderTimeout = Math.max(150, options.leaderTimeout ?? 15000)
+    this.onBecomeLeader = options.onBecomeLeader
+    this.onLeadershipLost = options.onLeadershipLost
+    this.onLeaderChanged = options.onLeaderChanged
 
     this.logger.debug(`Leader election initialized for instance ${this.instanceId}`)
   }
 
-  /**
-   * Start the leader election process
-   */
-  async start(): Promise<void> {
-    this.logger.info(`Starting leader election for instance ${this.instanceId}`)
-
-    // Start the watchdog to monitor leader
-    this.startWatchdog()
-
-    // Try to elect ourselves as the leader
-    await this.electLeader()
+  getInstanceId(): string {
+    return this.instanceId
   }
 
-  /**
-   * Stop participating in leader election
-   */
+  isCurrentLeader(): boolean {
+    return this.isLeader
+  }
+
+  getCurrentTerm(): number {
+    return this.currentTerm
+  }
+
+  async start(): Promise<void> {
+    if (this.running) return
+    this.running = true
+    this.logger.info(`Starting leader election for instance ${this.instanceId}`)
+
+    await this.electLeader()
+    if (this.running) {
+      this.startWatchdog()
+    }
+  }
+
   async stop(): Promise<void> {
+    this.running = false
     this.logger.info(`Stopping leader election for instance ${this.instanceId}`)
 
-    // Clear timers
     if (this.heartbeatTimer) {
       clearInterval(this.heartbeatTimer)
       this.heartbeatTimer = null
@@ -97,253 +122,271 @@ export class LeaderElection {
       this.watchdogTimer = null
     }
 
-    // If we're the leader, gracefully step down
     if (this.isLeader) {
       await this.stepDown()
     }
   }
 
   /**
-   * Check if this instance is the current leader
-   */
-  isCurrentLeader(): boolean {
-    return this.isLeader
-  }
-
-  /**
-   * Get the ID of the current leader
+   * Read the current leader ID from Redis (authoritative via Redis key TTL).
    */
   async getCurrentLeader(): Promise<string | null> {
     try {
-      const leaderKey = `${this.keyPrefix}:current`
+      const leaderKey = this.getLeaderKey()
       const leaderInfo = await this.redisClient.get(leaderKey)
-
       if (!leaderInfo) {
         return null
       }
-
-      // Parse the leader info (format: "instanceId:timestamp")
-      const [leaderId, timestampStr] = leaderInfo.split(':')
-      const timestamp = Number.parseInt(timestampStr, 10)
-
-      // Check if the leader has timed out
-      if (Date.now() - timestamp > this.leaderTimeout) {
-        this.logger.debug(`Leader ${leaderId} has timed out, no current leader`)
-        return null
-      }
-
-      return leaderId
+      const sep = leaderInfo.indexOf('|')
+      return sep === -1 ? leaderInfo : leaderInfo.slice(0, sep)
     }
     catch (err) {
-      this.logger.error(`Error getting current leader: ${(err as Error).message}`)
+      this.logger.error(`Error getting current leader: ${toError(err).message}`)
       return null
     }
   }
 
   /**
-   * Try to elect ourselves as the leader
+   * Attempt to win leadership via atomic `SET NX PX` (single-pass, no mutual recursion).
    */
-  private async electLeader(): Promise<void> {
+  private async electLeader(): Promise<boolean> {
+    if (!this.running) return false
+
     try {
-      const leaderKey = `${this.keyPrefix}:current`
-      const now = Date.now()
-      const newLeaderInfo = `${this.instanceId}:${now}`
+      const leaderKey = this.getLeaderKey()
+      const existingLeader = await this.getCurrentLeader()
 
-      // Check if there's an existing leader
-      const currentLeader = await this.getCurrentLeader()
-
-      if (currentLeader) {
-        // There's already a valid leader
-        if (currentLeader !== this.instanceId && this.currentLeaderId !== currentLeader) {
-          this.logger.info(`Instance ${currentLeader} is the current leader`)
-          this.currentLeaderId = currentLeader
-
-          if (this.options.onLeaderChanged) {
-            this.options.onLeaderChanged(currentLeader)
-          }
-        }
-
-        // If we're already the leader, just send a heartbeat
-        if (currentLeader === this.instanceId && !this.isLeader) {
+      if (existingLeader === this.instanceId) {
+        if (!this.isLeader) {
           this.becomeLeader()
         }
-        return
+        return true
       }
 
-      // Try to become the leader using SET NX
-      const result = await this.redisClient.send('SET', [
+      if (existingLeader) {
+        this.recordLeaderChange(existingLeader)
+        return false
+      }
+
+      const term = Number(await this.redisClient.send('INCR', [this.getTermKey()]))
+      const value = this.formatLeaderValue(term)
+
+      const acquired = await this.redisClient.send('SET', [
         leaderKey,
-        newLeaderInfo,
+        value,
         'NX',
         'PX',
         this.leaderTimeout.toString(),
       ])
 
-      if (result === 'OK') {
-        // We became the leader
+      if (!this.running) {
+        if (acquired === 'OK') {
+          await this.releaseKeyAtomic()
+        }
+        return false
+      }
+
+      if (acquired === 'OK') {
+        this.currentTerm = term
         this.becomeLeader()
+        return true
       }
-      else {
-        // Someone else beat us to it, check who it is
-        await this.checkLeadership()
+
+      // Another node won the race — simply record who won (no recursive retry)
+      const winner = await this.getCurrentLeader()
+      if (winner) {
+        this.recordLeaderChange(winner)
       }
+      return false
     }
     catch (err) {
-      this.logger.error(`Error in leader election: ${(err as Error).message}`)
+      this.logger.error(`Error during leader election: ${toError(err).message}`)
+      return false
     }
   }
 
-  /**
-   * Become the leader and start sending heartbeats
-   */
+  private recordLeaderChange(leaderId: string): void {
+    if (this.currentLeaderId !== leaderId) {
+      this.currentLeaderId = leaderId
+      if (this.onLeaderChanged) {
+        try {
+          this.onLeaderChanged(leaderId)
+        }
+        catch (err) {
+          this.logger.error(`Error in onLeaderChanged callback: ${toError(err).message}`)
+        }
+      }
+    }
+  }
+
   private becomeLeader(): void {
-    if (this.isLeader)
-      return
+    if (!this.running || this.isLeader) return
 
     this.isLeader = true
     this.currentLeaderId = this.instanceId
-    this.logger.info(`Instance ${this.instanceId} became the leader`)
+    this.logger.info(`Instance ${this.instanceId} became the leader (term ${this.currentTerm})`)
 
-    // Call the handler if provided
-    if (this.options.onBecomeLeader) {
-      this.options.onBecomeLeader()
-    }
-
-    // Start sending heartbeats
+    // Start heartbeat BEFORE invoking user callback so an exception in the callback
+    // cannot leave leadership without a heartbeat
     this.startHeartbeat()
-  }
 
-  /**
-   * Start sending heartbeats to maintain leadership
-   */
-  private startHeartbeat(): void {
-    if (this.heartbeatTimer) {
-      clearInterval(this.heartbeatTimer)
-    }
-
-    this.heartbeatTimer = setInterval(async () => {
+    if (this.onBecomeLeader) {
       try {
-        if (!this.isLeader) {
-          clearInterval(this.heartbeatTimer as NodeJS.Timeout)
-          this.heartbeatTimer = null
-          return
-        }
-
-        const leaderKey = `${this.keyPrefix}:current`
-        const now = Date.now()
-        const leaderInfo = `${this.instanceId}:${now}`
-
-        // Update the leader key with fresh timestamp
-        const result = await this.redisClient.send('SET', [
-          leaderKey,
-          leaderInfo,
-          'PX',
-          this.leaderTimeout.toString(),
-        ])
-
-        if (result !== 'OK') {
-          this.logger.warn(`Failed to send heartbeat, may have lost leadership`)
-          // We'll check leadership in the next watchdog cycle
-        }
-        else {
-          this.logger.debug(`Sent leader heartbeat`)
-        }
+        this.onBecomeLeader()
       }
       catch (err) {
-        this.logger.error(`Error sending heartbeat: ${(err as Error).message}`)
-      }
-    }, Math.max(1000, this.heartbeatInterval / 3)) // At least once per second but no more than 1/3 of timeout
-  }
-
-  /**
-   * Start the watchdog to monitor leadership and trigger elections
-   */
-  private startWatchdog(): void {
-    if (this.watchdogTimer) {
-      clearInterval(this.watchdogTimer)
-    }
-
-    this.watchdogTimer = setInterval(async () => {
-      try {
-        await this.checkLeadership()
-      }
-      catch (err) {
-        this.logger.error(`Error in watchdog: ${(err as Error).message}`)
-      }
-    }, this.heartbeatInterval)
-  }
-
-  /**
-   * Check leadership status and trigger election if needed
-   */
-  private async checkLeadership(): Promise<void> {
-    const currentLeader = await this.getCurrentLeader()
-
-    // If we think we're the leader but we're not
-    if (this.isLeader && currentLeader !== this.instanceId) {
-      this.loseLeadership()
-    }
-
-    // If there's no leader, try to become one
-    if (!currentLeader) {
-      await this.electLeader()
-      return
-    }
-
-    // If leader changed, trigger the callback
-    if (currentLeader !== this.currentLeaderId) {
-      this.currentLeaderId = currentLeader
-      this.logger.info(`Leader changed to ${currentLeader}`)
-
-      if (this.options.onLeaderChanged) {
-        this.options.onLeaderChanged(currentLeader)
+        this.logger.error(`Error in onBecomeLeader callback: ${toError(err).message}`)
       }
     }
   }
 
-  /**
-   * Handle losing leadership
-   */
   private loseLeadership(): void {
-    if (!this.isLeader)
-      return
+    if (!this.isLeader) return
 
     this.isLeader = false
     this.logger.info(`Instance ${this.instanceId} lost leadership`)
 
-    // Stop heartbeats
     if (this.heartbeatTimer) {
       clearInterval(this.heartbeatTimer)
       this.heartbeatTimer = null
     }
 
-    // Call the handler if provided
-    if (this.options.onLeadershipLost) {
-      this.options.onLeadershipLost()
+    if (this.onLeadershipLost) {
+      try {
+        this.onLeadershipLost()
+      }
+      catch (err) {
+        this.logger.error(`Error in onLeadershipLost callback: ${toError(err).message}`)
+      }
     }
   }
 
-  /**
-   * Voluntarily step down as leader
-   */
-  private async stepDown(): Promise<void> {
-    if (!this.isLeader)
-      return
+  private startHeartbeat(): void {
+    if (this.heartbeatTimer) {
+      clearInterval(this.heartbeatTimer)
+      this.heartbeatTimer = null
+    }
 
+    // Ensure heartbeat runs strictly faster than leaderTimeout (<= leaderTimeout / 3)
+    const interval = Math.max(50, Math.min(Math.floor(this.heartbeatInterval / 3), Math.floor(this.leaderTimeout / 3)))
+
+    this.heartbeatTimer = setInterval(() => {
+      if (!this.running || !this.isLeader || this.heartbeatInFlight) return
+      this.heartbeatInFlight = true
+      void this.sendHeartbeat().finally(() => {
+        this.heartbeatInFlight = false
+      })
+    }, interval)
+
+    if (typeof this.heartbeatTimer.unref === 'function') {
+      this.heartbeatTimer.unref()
+    }
+  }
+
+  private async sendHeartbeat(): Promise<void> {
     try {
-      const leaderKey = `${this.keyPrefix}:current`
+      const renewed = await scriptLoader.execCommand(
+        this.redisClient,
+        'leaderHeartbeat',
+        [this.getLeaderKey()],
+        [
+          `${this.instanceId}|`,
+          this.formatLeaderValue(this.currentTerm),
+          this.leaderTimeout.toString(),
+        ],
+      )
 
-      // Only delete if we're still the leader
-      const currentValue = await this.redisClient.get(leaderKey)
-      if (currentValue && currentValue.startsWith(this.instanceId)) {
-        await this.redisClient.del(leaderKey)
+      if (Number(renewed) !== 1) {
+        this.logger.warn(`Instance ${this.instanceId} failed CAS leader heartbeat — stepping down`)
+        this.loseLeadership()
       }
-
-      this.loseLeadership()
-      this.logger.info(`Instance ${this.instanceId} stepped down as leader`)
     }
     catch (err) {
-      this.logger.error(`Error stepping down as leader: ${(err as Error).message}`)
+      this.logger.error(`Error sending leader heartbeat: ${toError(err).message}`)
     }
+  }
+
+  private startWatchdog(): void {
+    if (this.watchdogTimer) {
+      clearInterval(this.watchdogTimer)
+      this.watchdogTimer = null
+    }
+
+    this.watchdogTimer = setInterval(() => {
+      if (!this.running || this.watchdogInFlight) return
+      this.watchdogInFlight = true
+      void this.checkLeadership().finally(() => {
+        this.watchdogInFlight = false
+      })
+    }, this.heartbeatInterval)
+
+    if (typeof this.watchdogTimer.unref === 'function') {
+      this.watchdogTimer.unref()
+    }
+  }
+
+  private async checkLeadership(): Promise<void> {
+    try {
+      const currentLeader = await this.getCurrentLeader()
+
+      if (!currentLeader) {
+        if (this.isLeader) {
+          this.loseLeadership()
+        }
+        await this.electLeader()
+        return
+      }
+
+      if (currentLeader === this.instanceId) {
+        if (!this.isLeader) {
+          this.becomeLeader()
+        }
+        return
+      }
+
+      if (this.isLeader) {
+        this.loseLeadership()
+      }
+      this.recordLeaderChange(currentLeader)
+    }
+    catch (err) {
+      this.logger.error(`Error checking leadership: ${toError(err).message}`)
+    }
+  }
+
+  private async releaseKeyAtomic(): Promise<void> {
+    await scriptLoader.execCommand(
+      this.redisClient,
+      'leaderStepDown',
+      [this.getLeaderKey()],
+      [`${this.instanceId}|`],
+    )
+  }
+
+  async stepDown(): Promise<void> {
+    if (!this.isLeader) return
+
+    try {
+      await this.releaseKeyAtomic()
+      this.logger.info(`Instance ${this.instanceId} stepped down from leadership`)
+    }
+    catch (err) {
+      this.logger.error(`Error stepping down from leadership: ${toError(err).message}`)
+    }
+    finally {
+      this.loseLeadership()
+    }
+  }
+
+  private formatLeaderValue(term: number): string {
+    return `${this.instanceId}|${term}|${Date.now()}`
+  }
+
+  private getLeaderKey(): string {
+    return `${this.keyPrefix}:current`
+  }
+
+  private getTermKey(): string {
+    return `${this.keyPrefix}:term`
   }
 }

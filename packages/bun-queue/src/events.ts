@@ -1,178 +1,165 @@
+import type { QueueEvents } from './types'
 import { EventEmitter } from 'node:events'
 import { createLogger } from './logger'
+import { toError } from './utils'
 
-class JobEvents extends EventEmitter {
+export class JobEvents extends EventEmitter {
   private readonly logger = createLogger('events')
   private readonly queueName: string
 
   constructor(queueName: string) {
     super()
     this.queueName = queueName
-    this.logger.debug(`Event emitter created for queue ${queueName}`)
+    this.setMaxListeners(50)
+  }
+
+  override on<K extends keyof QueueEvents>(event: K, listener: QueueEvents[K]): this
+  override on(event: string | symbol, listener: (...args: any[]) => void): this
+  override on(event: string | symbol, listener: (...args: any[]) => void): this {
+    return super.on(event, listener)
+  }
+
+  override once<K extends keyof QueueEvents>(event: K, listener: QueueEvents[K]): this
+  override once(event: string | symbol, listener: (...args: any[]) => void): this
+  override once(event: string | symbol, listener: (...args: any[]) => void): this {
+    return super.once(event, listener)
+  }
+
+  override off<K extends keyof QueueEvents>(event: K, listener: QueueEvents[K]): this
+  override off(event: string | symbol, listener: (...args: any[]) => void): this
+  override off(event: string | symbol, listener: (...args: any[]) => void): this {
+    return super.off(event, listener)
+  }
+
+  override addListener<K extends keyof QueueEvents>(event: K, listener: QueueEvents[K]): this
+  override addListener(event: string | symbol, listener: (...args: any[]) => void): this
+  override addListener(event: string | symbol, listener: (...args: any[]) => void): this {
+    return super.addListener(event, listener)
+  }
+
+  override removeListener<K extends keyof QueueEvents>(event: K, listener: QueueEvents[K]): this
+  override removeListener(event: string | symbol, listener: (...args: any[]) => void): this
+  override removeListener(event: string | symbol, listener: (...args: any[]) => void): this {
+    return super.removeListener(event, listener)
   }
 
   /**
-   * Emit a job added event
+   * Safely emit an event while isolating user listener exceptions so they
+   * cannot corrupt internal queue state transitions.
    */
+  private safeEmit(event: string, ...args: any[]): void {
+    const listeners = this.listeners(event)
+    for (const listener of listeners) {
+      try {
+        listener.apply(this, args)
+      }
+      catch (err) {
+        this.logger.error(`Error in "${event}" listener on queue ${this.queueName}: ${toError(err).message}`)
+      }
+    }
+  }
+
   emitJobAdded(jobId: string, name: string): void {
     this.logger.debug(`Job ${jobId} added to queue ${this.queueName}`)
-    this.emit('jobAdded', jobId, name)
+    this.safeEmit('jobAdded', jobId, name)
   }
 
-  /**
-   * Emit a job removed event
-   */
   emitJobRemoved(jobId: string): void {
     this.logger.debug(`Job ${jobId} removed from queue ${this.queueName}`)
-    this.emit('jobRemoved', jobId)
+    this.safeEmit('jobRemoved', jobId)
   }
 
-  /**
-   * Emit a job completed event
-   */
   emitJobCompleted(jobId: string, result: any): void {
     this.logger.debug(`Job ${jobId} completed in queue ${this.queueName}`)
-    this.emit('jobCompleted', jobId, result)
+    this.safeEmit('jobCompleted', jobId, result)
   }
 
-  /**
-   * Emit a job failed event
-   */
-  emitJobFailed(jobId: string, error: Error): void {
-    this.logger.debug(`Job ${jobId} failed in queue ${this.queueName}: ${error.message}`)
-    this.emit('jobFailed', jobId, error)
+  emitJobFailed(jobId: string, error: unknown): void {
+    const err = toError(error)
+    this.logger.debug(`Job ${jobId} failed in queue ${this.queueName}: ${err.message}`)
+    this.safeEmit('jobFailed', jobId, err)
   }
 
-  /**
-   * Emit a job progress event
-   */
   emitJobProgress(jobId: string, progress: number): void {
-    this.logger.debug(`Job ${jobId} progress: ${progress}%`)
-    this.emit('jobProgress', jobId, progress)
+    this.logger.debug(`Job ${jobId} progress updated to ${progress}% in queue ${this.queueName}`)
+    this.safeEmit('jobProgress', jobId, progress)
   }
 
-  /**
-   * Emit a job active event
-   */
   emitJobActive(jobId: string): void {
-    this.logger.debug(`Job ${jobId} is now active`)
-    this.emit('jobActive', jobId)
+    this.logger.debug(`Job ${jobId} started processing in queue ${this.queueName}`)
+    this.safeEmit('jobActive', jobId)
   }
 
-  /**
-   * Emit a job stalled event
-   */
   emitJobStalled(jobId: string): void {
-    this.logger.debug(`Job ${jobId} has stalled`)
-    this.emit('jobStalled', jobId)
+    this.logger.warn(`Job ${jobId} stalled in queue ${this.queueName}`)
+    this.safeEmit('jobStalled', jobId)
   }
 
-  /**
-   * Emit a job delayed event
-   */
   emitJobDelayed(jobId: string, delay: number): void {
-    this.logger.debug(`Job ${jobId} delayed by ${delay}ms`)
-    this.emit('jobDelayed', jobId, delay)
+    this.logger.debug(`Job ${jobId} delayed by ${delay}ms in queue ${this.queueName}`)
+    this.safeEmit('jobDelayed', jobId, delay)
   }
 
-  /**
-   * Emit a ready event
-   */
   emitReady(): void {
-    this.logger.debug(`Queue ${this.queueName} is ready`)
-    this.emit('ready')
+    this.logger.info(`Queue ${this.queueName} is ready`)
+    this.safeEmit('ready')
   }
 
-  /**
-   * Emit an error event
-   */
-  emitError(error: Error): void {
-    this.logger.error(`Queue ${this.queueName} error: ${error.message}`)
-    // EventEmitter throws an uncaught exception for an unhandled `error`
-    // event. Queue initialization already records and surfaces this failure
-    // through its readiness/health APIs, so notify only registered listeners.
-    if (this.listenerCount('error') > 0) this.emit('error', error)
+  emitError(error: unknown): void {
+    const err = toError(error)
+    this.logger.error(`Queue ${this.queueName} error: ${err.message}`)
+    if (this.listenerCount('error') > 0) {
+      this.safeEmit('error', err)
+    }
   }
 
-  /**
-   * Emit a batch added event
-   */
   emitBatchAdded(batchId: string, jobIds: string[]): void {
-    this.logger.debug(`Batch ${batchId} added to queue ${this.queueName} with ${jobIds.length} jobs`)
-    this.emit('batchAdded', batchId, jobIds)
+    this.logger.debug(`Batch ${batchId} with ${jobIds.length} jobs added to queue ${this.queueName}`)
+    this.safeEmit('batchAdded', batchId, jobIds)
   }
 
-  /**
-   * Emit a batch completed event
-   */
   emitBatchCompleted(batchId: string, results: any[]): void {
     this.logger.debug(`Batch ${batchId} completed in queue ${this.queueName}`)
-    this.emit('batchCompleted', batchId, results)
+    this.safeEmit('batchCompleted', batchId, results)
   }
 
-  /**
-   * Emit a batch failed event
-   */
   emitBatchFailed(batchId: string, errors: Error[]): void {
     this.logger.debug(`Batch ${batchId} failed in queue ${this.queueName}`)
-    this.emit('batchFailed', batchId, errors)
+    this.safeEmit('batchFailed', batchId, errors)
   }
 
-  /**
-   * Emit a batch progress event
-   */
   emitBatchProgress(batchId: string, progress: number): void {
-    this.logger.debug(`Batch ${batchId} progress: ${progress}%`)
-    this.emit('batchProgress', batchId, progress)
+    this.logger.debug(`Batch ${batchId} progress updated to ${progress}% in queue ${this.queueName}`)
+    this.safeEmit('batchProgress', batchId, progress)
   }
 
-  /**
-   * Emit a group created event
-   */
   emitGroupCreated(groupName: string): void {
     this.logger.debug(`Group ${groupName} created for queue ${this.queueName}`)
-    this.emit('groupCreated', groupName)
+    this.safeEmit('groupCreated', groupName)
   }
 
-  /**
-   * Emit a group removed event
-   */
   emitGroupRemoved(groupName: string): void {
     this.logger.debug(`Group ${groupName} removed from queue ${this.queueName}`)
-    this.emit('groupRemoved', groupName)
+    this.safeEmit('groupRemoved', groupName)
   }
 
-  /**
-   * Emit an observable started event
-   */
   emitObservableStarted(observableId: string): void {
     this.logger.debug(`Observable ${observableId} started for queue ${this.queueName}`)
-    this.emit('observableStarted', observableId)
+    this.safeEmit('observableStarted', observableId)
   }
 
-  /**
-   * Emit an observable stopped event
-   */
   emitObservableStopped(observableId: string): void {
     this.logger.debug(`Observable ${observableId} stopped for queue ${this.queueName}`)
-    this.emit('observableStopped', observableId)
+    this.safeEmit('observableStopped', observableId)
   }
 
-  /**
-   * Emit job moved to dead letter queue event
-   */
   emitJobMovedToDeadLetter(jobId: string, deadLetterQueueName: string, reason: string): void {
     this.logger.debug(`Job ${jobId} moved to dead letter queue ${deadLetterQueueName}: ${reason}`)
-    this.emit('jobMovedToDeadLetter', jobId, deadLetterQueueName, reason)
+    this.safeEmit('jobMovedToDeadLetter', jobId, deadLetterQueueName, reason)
   }
 
-  /**
-   * Emit job republished from dead letter queue event
-   */
   emitJobRepublishedFromDeadLetter(jobId: string, originalQueueName: string): void {
     this.logger.debug(`Job ${jobId} republished from dead letter queue to ${originalQueueName}`)
-    this.emit('jobRepublishedFromDeadLetter', jobId, originalQueueName)
+    this.safeEmit('jobRepublishedFromDeadLetter', jobId, originalQueueName)
   }
 }
-
-export { JobEvents }

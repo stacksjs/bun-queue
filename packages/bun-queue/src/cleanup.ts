@@ -1,72 +1,81 @@
-import type { Job } from './job'
 import type { Queue } from './queue'
 import { createLogger } from './logger'
+import { toError } from './utils'
 
-interface CleanupOptions {
+export interface CleanupOptions {
   /**
-   * Maximum number of completed jobs to keep
+   * Maximum number of evictable completed jobs to retain (default: 1000)
    */
   maxCompletedJobs?: number
+
   /**
-   * Maximum number of failed jobs to keep
+   * Maximum number of evictable failed jobs to retain (default: 1000)
    */
   maxFailedJobs?: number
+
   /**
-   * Time in milliseconds after which completed jobs will be removed
+   * Maximum lifetime of completed jobs in milliseconds (default: 7 days)
    */
-  completedJobsLifetime?: number
+  completedJobLifetime?: number
+
   /**
-   * Time in milliseconds after which failed jobs will be removed
+   * Maximum lifetime of failed jobs in milliseconds (default: 30 days)
    */
-  failedJobsLifetime?: number
+  failedJobLifetime?: number
+
   /**
-   * Interval in milliseconds to run cleanup
+   * Cleanup interval in milliseconds (default: 1 hour)
    */
   cleanupInterval?: number
 }
 
-class CleanupService {
+export class CleanupService {
   private readonly queue: Queue
-  private readonly logger = createLogger()
-  private readonly options: CleanupOptions
-  private timer: NodeJS.Timeout | null = null
+  private readonly logger = createLogger('cleanup')
+  private timer: ReturnType<typeof setInterval> | null = null
   private running = false
+  private inFlight: Promise<void> | null = null
+  private readonly options: Required<CleanupOptions>
 
   constructor(queue: Queue, options: CleanupOptions = {}) {
     this.queue = queue
-    this.options = {
-      maxCompletedJobs: options.maxCompletedJobs || 1000,
-      maxFailedJobs: options.maxFailedJobs || 1000,
-      completedJobsLifetime: options.completedJobsLifetime || 24 * 60 * 60 * 1000, // 24 hours
-      failedJobsLifetime: options.failedJobsLifetime || 7 * 24 * 60 * 60 * 1000, // 7 days
-      cleanupInterval: options.cleanupInterval || 60 * 60 * 1000, // 1 hour
+    if ('getLogLevel' in queue && typeof queue.getLogLevel === 'function') {
+      this.logger.setLevel(queue.getLogLevel())
     }
+    this.options = {
+      maxCompletedJobs: Math.max(0, options.maxCompletedJobs ?? 1000),
+      maxFailedJobs: Math.max(0, options.maxFailedJobs ?? 1000),
+      completedJobLifetime: Math.max(0, options.completedJobLifetime ?? 7 * 24 * 60 * 60 * 1000),
+      failedJobLifetime: Math.max(0, options.failedJobLifetime ?? 30 * 24 * 60 * 60 * 1000),
+      cleanupInterval: Math.max(100, options.cleanupInterval ?? 60 * 60 * 1000),
+    }
+
     this.logger.debug(`Cleanup service created for queue ${queue.name}`)
   }
 
-  /**
-   * Start the cleanup service
-   */
   start(): void {
-    if (this.running)
-      return
+    if (this.running) return
     this.running = true
 
     this.logger.info(`Starting cleanup service for queue ${this.queue.name}`)
 
-    // Run cleanup immediately
-    this.cleanup()
+    this.timer = setInterval(() => {
+      if (!this.running || this.inFlight) return
+      const run = this.cleanup().finally(() => {
+        if (this.inFlight === run) {
+          this.inFlight = null
+        }
+      })
+      this.inFlight = run
+    }, this.options.cleanupInterval)
 
-    // Schedule periodic cleanup
-    this.timer = setInterval(() => this.cleanup(), this.options.cleanupInterval!)
+    if (typeof this.timer.unref === 'function') {
+      this.timer.unref()
+    }
   }
 
-  /**
-   * Stop the cleanup service
-   */
-  stop(): void {
-    if (!this.running)
-      return
+  async stop(): Promise<void> {
+    if (!this.running && !this.inFlight) return
     this.running = false
 
     if (this.timer) {
@@ -74,121 +83,69 @@ class CleanupService {
       this.timer = null
     }
 
+    if (this.inFlight) {
+      await this.inFlight.catch(() => {})
+    }
+
     this.logger.info(`Stopped cleanup service for queue ${this.queue.name}`)
   }
 
   /**
-   * Run a cleanup cycle
+   * Run cleanup of completed and failed jobs.
    */
-  private async cleanup(): Promise<void> {
+  async cleanup(): Promise<void> {
+    if (!this.queue.isLeader()) {
+      return
+    }
+
     try {
       this.logger.debug(`Running cleanup for queue ${this.queue.name}`)
-
-      await Promise.all([
-        this.cleanupCompletedJobs(),
-        this.cleanupFailedJobs(),
-      ])
+      await this.cleanupByStatus('completed', this.options.maxCompletedJobs, this.options.completedJobLifetime)
+      await this.cleanupByStatus('failed', this.options.maxFailedJobs, this.options.failedJobLifetime)
     }
     catch (error) {
-      this.logger.error(`Error during cleanup: ${(error as Error).message}`)
+      this.logger.error(`Error during cleanup for queue ${this.queue.name}: ${toError(error).message}`)
     }
   }
 
-  /**
-   * Cleanup completed jobs
-   */
-  private async cleanupCompletedJobs(): Promise<void> {
-    try {
-      // Get all completed jobs
-      const completedJobs = await this.queue.getJobs('completed')
-      this.logger.debug(`Found ${completedJobs.length} completed jobs`)
+  private async cleanupByStatus(
+    status: 'completed' | 'failed',
+    maxRetained: number,
+    maxLifetimeMs: number,
+  ): Promise<void> {
+    const jobs = await this.queue.getJobs(status)
+    if (jobs.length === 0) return
 
-      const now = Date.now()
-      const jobsToRemove: Job[] = []
+    const now = Date.now()
+    const evictable = jobs.filter(job => !job.opts.keepJobs)
+    if (evictable.length === 0) return
 
-      // Identify jobs that exceed lifetime or count limits
-      completedJobs.forEach((job) => {
-        // Skip jobs that should be kept
-        if (job.opts.keepJobs)
-          return
+    const idsToRemove = new Set<string>()
 
-        // Check if exceeds lifetime
-        if (job.finishedOn && (now - job.finishedOn > this.options.completedJobsLifetime!)) {
-          jobsToRemove.push(job)
-        }
-      })
-
-      // Check if we're over the max count and need to remove more jobs
-      if (completedJobs.length - jobsToRemove.length > this.options.maxCompletedJobs!) {
-        // Sort by finished time (oldest first)
-        const sortedByAge = completedJobs
-          .filter(job => !job.opts.keepJobs && !jobsToRemove.includes(job))
-          .sort((a, b) => (a.finishedOn || 0) - (b.finishedOn || 0))
-
-        // Add oldest jobs to remove list until we're under the limit
-        const additionalToRemove = completedJobs.length - jobsToRemove.length - this.options.maxCompletedJobs!
-        jobsToRemove.push(...sortedByAge.slice(0, additionalToRemove))
+    // 1. Remove jobs older than maxLifetimeMs (falling back to timestamp if finishedOn missing)
+    for (const job of evictable) {
+      const refTime = job.finishedOn ?? job.timestamp
+      if (refTime && now - refTime > maxLifetimeMs) {
+        idsToRemove.add(job.id)
       }
-
-      // Remove the jobs
-      for (const job of jobsToRemove) {
-        await job.remove()
-      }
-
-      this.logger.info(`Removed ${jobsToRemove.length} completed jobs from queue ${this.queue.name}`)
     }
-    catch (error) {
-      this.logger.error(`Error cleaning completed jobs: ${(error as Error).message}`)
-    }
-  }
 
-  /**
-   * Cleanup failed jobs
-   */
-  private async cleanupFailedJobs(): Promise<void> {
-    try {
-      // Get all failed jobs
-      const failedJobs = await this.queue.getJobs('failed')
-      this.logger.debug(`Found ${failedJobs.length} failed jobs`)
-
-      const now = Date.now()
-      const jobsToRemove: Job[] = []
-
-      // Identify jobs that exceed lifetime or count limits
-      failedJobs.forEach((job) => {
-        // Skip jobs that should be kept
-        if (job.opts.keepJobs)
-          return
-
-        // Check if exceeds lifetime
-        if (job.finishedOn && (now - job.finishedOn > this.options.failedJobsLifetime!)) {
-          jobsToRemove.push(job)
-        }
-      })
-
-      // Check if we're over the max count and need to remove more jobs
-      if (failedJobs.length - jobsToRemove.length > this.options.maxFailedJobs!) {
-        // Sort by finished time (oldest first)
-        const sortedByAge = failedJobs
-          .filter(job => !job.opts.keepJobs && !jobsToRemove.includes(job))
-          .sort((a, b) => (a.finishedOn || 0) - (b.finishedOn || 0))
-
-        // Add oldest jobs to remove list until we're under the limit
-        const additionalToRemove = failedJobs.length - jobsToRemove.length - this.options.maxFailedJobs!
-        jobsToRemove.push(...sortedByAge.slice(0, additionalToRemove))
+    // 2. Keep at most maxRetained evictable jobs (oldest evicted first)
+    const remainingEvictable = evictable.filter(job => !idsToRemove.has(job.id))
+    if (remainingEvictable.length > maxRetained) {
+      const excessCount = remainingEvictable.length - maxRetained
+      remainingEvictable.sort((a, b) => (a.finishedOn ?? a.timestamp) - (b.finishedOn ?? b.timestamp))
+      for (let i = 0; i < excessCount; i++) {
+        idsToRemove.add(remainingEvictable[i].id)
       }
-
-      // Remove the jobs
-      for (const job of jobsToRemove) {
-        await job.remove()
-      }
-
-      this.logger.info(`Removed ${jobsToRemove.length} failed jobs from queue ${this.queue.name}`)
     }
-    catch (error) {
-      this.logger.error(`Error cleaning failed jobs: ${(error as Error).message}`)
+
+    if (idsToRemove.size === 0) return
+
+    this.logger.info(`Removing ${idsToRemove.size} ${status} jobs from queue ${this.queue.name}`)
+    for (const jobId of idsToRemove) {
+      if (!this.running && this.timer !== null) break
+      await this.queue.removeJob(jobId)
     }
   }
 }
-
-export { type CleanupOptions, CleanupService }
