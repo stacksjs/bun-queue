@@ -1,9 +1,9 @@
-import type { Job } from './job'
 import type { Queue } from './queue'
 import type { DeadLetterQueueOptions } from './types'
 import { scriptLoader } from './commands'
+import { Job } from './job'
 import { createLogger } from './logger'
-import { backoffDelay, generateId, toError } from './utils'
+import { backoffDelay, generateId, normalizeHash, toError } from './utils'
 
 export class JobTimeoutError extends Error {
   constructor(timeoutMs: number) {
@@ -254,27 +254,34 @@ export class Worker<T = any> {
     promise = (async () => {
       let job: Job<T> | null = null
       try {
-        const loadedJob = await this.queue.getJob(jobId)
-        if (!loadedJob) {
+        const jobKey = this.queue.getJobKey(jobId)
+        const raw = await scriptLoader.execCommand(
+          this.queue.redisClient,
+          'startJob',
+          [jobKey, this.queue.getKey('active'), this.queue.getKey('active-leases')],
+          [jobId, leaseToken, claimedAt.toString()],
+        )
+
+        if (raw === null || raw === undefined) {
+          // Job was deleted before execution; startJob already cleaned active & active-leases atomically
+          return
+        }
+        if (raw === 'LEASE_LOST') {
+          this.logger.warn(`Lease lost before starting job ${jobId}; aborting stale execution`)
+          return
+        }
+
+        const jobObj = normalizeHash(raw)
+        const loadedJob = new Job<T>(this.queue, jobId)
+        if (!jobObj || !loadedJob.hydrateFromHash(jobObj)) {
           await this.cleanupOrphanActive(jobId)
           return
         }
 
         loadedJob.leaseToken = leaseToken
-        job = loadedJob
-
-        const jobKey = this.queue.getJobKey(jobId)
-        await this.queue.redisClient.send('HSET', [
-          jobKey,
-          'processedOn',
-          claimedAt.toString(),
-          'heartbeatAt',
-          claimedAt.toString(),
-          'leaseToken',
-          leaseToken,
-        ])
         loadedJob.processedOn = claimedAt
         loadedJob.heartbeatAt = claimedAt
+        job = loadedJob
 
         const result = await this.runWithHeartbeatAndTimeout(loadedJob)
         const completed = await loadedJob.moveToCompleted(result, leaseToken)

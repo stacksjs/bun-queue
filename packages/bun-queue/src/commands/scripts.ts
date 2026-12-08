@@ -38,8 +38,8 @@ export type ScriptName =
   | 'batchClaim'
   | 'dlqClearBatch'
   | 'groupRemoveQueue'
-  | 'priorityMoveBatch'
-  | 'changePriority'
+  | 'startJob'
+  | 'drainBatch'
 
 export const BUNDLED_SCRIPTS: Record<ScriptName, BundledScript> = {
   /**
@@ -1076,63 +1076,97 @@ return remaining
   },
 
   /**
-   * Atomically move up to count jobs from a priority bucket list to the waiting list.
-   * Priority lists store FIFO items via RPUSH (or LIFO via LPUSH), so LPOP drains
-   * each bucket in order and RPUSH preserves highest-to-lowest priority order in waiting.
-   * KEYS[1] = priority bucket list
-   * KEYS[2] = waiting list
-   * ARGV[1] = maxCount
-   * Returns: number of moved jobs
+   * Atomically verify job existence + active lease ownership, write start metadata,
+   * and return the full job hash in a single RTT (prevents ghost resurrection & lease clobber).
+   * KEYS[1] = job hash
+   * KEYS[2] = active list
+   * KEYS[3] = active-leases hash
+   * ARGV[1] = jobId
+   * ARGV[2] = leaseToken
+   * ARGV[3] = claimedAt (ms)
+   * Returns: nil if job missing (orphan cleaned), 'LEASE_LOST' if lease token mismatched,
+   *          or flat HGETALL array on success.
    */
-  priorityMoveBatch: {
-    name: 'priorityMoveBatch',
-    numberOfKeys: 2,
+  startJob: {
+    name: 'startJob',
+    numberOfKeys: 3,
     lua: `
-local maxCount = tonumber(ARGV[1])
-if not maxCount then
-  maxCount = 100
+local jobId = ARGV[1]
+local leaseToken = ARGV[2]
+local claimedAt = ARGV[3]
+
+if redis.call('EXISTS', KEYS[1]) == 0 then
+  redis.call('LREM', KEYS[2], 0, jobId)
+  redis.call('HDEL', KEYS[3], jobId)
+  return nil
 end
-if maxCount <= 0 then
-  return 0
-end
-local moved = 0
-for i = 1, maxCount do
-  local jobId = redis.call('LPOP', KEYS[1])
-  if not jobId then
-    break
+
+local leaseVal = redis.call('HGET', KEYS[3], jobId)
+if leaseVal then
+  local sep = string.find(leaseVal, ':', 1, true)
+  local currentToken = sep and string.sub(leaseVal, sep + 1) or leaseVal
+  if currentToken ~= leaseToken then
+    return 'LEASE_LOST'
   end
-  redis.call('RPUSH', KEYS[2], jobId)
-  moved = moved + 1
 end
-return moved
+
+redis.call('HSET', KEYS[1], 'processedOn', claimedAt, 'heartbeatAt', claimedAt, 'leaseToken', leaseToken)
+return redis.call('HGETALL', KEYS[1])
 `.trim(),
   },
 
   /**
-   * Atomically move a job between priority lists and update its serialized opts.
-   * KEYS[1] = old priority list
-   * KEYS[2] = new priority list
-   * KEYS[3] = job hash
-   * ARGV[1] = jobId
-   * ARGV[2] = updated opts JSON
-   * ARGV[3] = lifo ('1' or '0')
-   * Returns: 1 if moved, 0 if not found in old priority list
+   * Atomically pop up to batchSize pending job IDs from waiting, prioritized, and
+   * optionally delayed collections without touching active or newly-enqueued jobs.
+   * KEYS[1] = waiting list
+   * KEYS[2] = prioritized zset
+   * KEYS[3] = delayed zset
+   * ARGV[1] = batchSize
+   * ARGV[2] = includeDelayed ('1' or '0')
+   * Returns: array of popped job IDs
    */
-  changePriority: {
-    name: 'changePriority',
+  drainBatch: {
+    name: 'drainBatch',
     numberOfKeys: 3,
     lua: `
-local removed = redis.call('LREM', KEYS[1], 0, ARGV[1])
-if removed == 0 then
-  return 0
+local limit = tonumber(ARGV[1])
+if not limit or limit <= 0 then
+  limit = 200
 end
-redis.call('HSET', KEYS[3], 'opts', ARGV[2])
-if ARGV[3] == '1' then
-  redis.call('LPUSH', KEYS[2], ARGV[1])
-else
-  redis.call('RPUSH', KEYS[2], ARGV[1])
+local includeDelayed = ARGV[2] == '1'
+local popped = {}
+
+local w = redis.call('LRANGE', KEYS[1], 0, limit - 1)
+if #w > 0 then
+  redis.call('LTRIM', KEYS[1], #w, -1)
+  for i = 1, #w do
+    table.insert(popped, w[i])
+  end
 end
-return 1
+
+local rem = limit - #popped
+if rem > 0 then
+  local p = redis.call('ZRANGE', KEYS[2], 0, rem - 1)
+  if #p > 0 then
+    redis.call('ZREM', KEYS[2], unpack(p))
+    for i = 1, #p do
+      table.insert(popped, p[i])
+    end
+  end
+end
+
+rem = limit - #popped
+if includeDelayed and rem > 0 then
+  local d = redis.call('ZRANGE', KEYS[3], 0, rem - 1)
+  if #d > 0 then
+    redis.call('ZREM', KEYS[3], unpack(d))
+    for i = 1, #d do
+      table.insert(popped, d[i])
+    end
+  end
+end
+
+return popped
 `.trim(),
   },
 }

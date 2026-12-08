@@ -30,6 +30,30 @@ function wrongTypeError(): Error {
   return new Error('WRONGTYPE Operation against a key holding the wrong kind of value')
 }
 
+interface ScoreBound {
+  value: number
+  exclusive: boolean
+}
+
+function parseScoreBoundArg(raw: string): ScoreBound {
+  if (raw === '-inf') return { value: Number.NEGATIVE_INFINITY, exclusive: false }
+  if (raw === '+inf' || raw === 'inf') return { value: Number.POSITIVE_INFINITY, exclusive: false }
+  if (raw.startsWith('(')) {
+    const value = Number(raw.slice(1))
+    if (!Number.isFinite(value)) throw new Error('ERR min or max is not a float')
+    return { value, exclusive: true }
+  }
+  const value = Number(raw)
+  if (!Number.isFinite(value)) throw new Error('ERR min or max is not a float')
+  return { value, exclusive: false }
+}
+
+function scoreInRange(score: number, min: ScoreBound, max: ScoreBound): boolean {
+  if (min.exclusive ? score <= min.value : score < min.value) return false
+  if (max.exclusive ? score >= max.value : score > max.value) return false
+  return true
+}
+
 function invalidExpireError(): Error {
   return new Error('ERR invalid expire time in \'set\' command')
 }
@@ -71,9 +95,12 @@ export class DatabaseRedisClient implements LocalScriptExecutor {
   private readonly stmtDel: Statement<unknown, [string]>
   private readonly stmtUpdateExp: Statement<unknown, [number, string]>
   private readonly stmtAllKeys: Statement<{ k: string, expires_at: number | null }, []>
-  private readonly stmtScanPage: Statement<{ k: string, expires_at: number | null }, [string, number, number]>
+  private readonly stmtScanAfter: Statement<{ k: string, expires_at: number | null }, [string, number]>
+  private readonly stmtScanFirst: Statement<{ k: string, expires_at: number | null }, [number]>
   private readonly stmtPurgeExpired: Statement<unknown, [number]>
   private readonly runTxImmediate: <T>(fn: () => T) => T
+  private readonly scanCursors = new Map<string, string>()
+  private nextScanCursorId = 1
   private writeCounter = 0
 
   constructor(options: { path?: string, table?: string, db?: Database } = {}) {
@@ -122,8 +149,11 @@ export class DatabaseRedisClient implements LocalScriptExecutor {
     this.stmtAllKeys = this.db.prepare<{ k: string, expires_at: number | null }, []>(
       `SELECT k, expires_at FROM ${this.table}`,
     )
-    this.stmtScanPage = this.db.prepare<{ k: string, expires_at: number | null }, [string, number, number]>(
-      `SELECT k, expires_at FROM ${this.table} WHERE k GLOB ? ORDER BY k LIMIT ? OFFSET ?`,
+    this.stmtScanAfter = this.db.prepare<{ k: string, expires_at: number | null }, [string, number]>(
+      `SELECT k, expires_at FROM ${this.table} WHERE k > ? ORDER BY k LIMIT ?`,
+    )
+    this.stmtScanFirst = this.db.prepare<{ k: string, expires_at: number | null }, [number]>(
+      `SELECT k, expires_at FROM ${this.table} ORDER BY k LIMIT ?`,
     )
     this.stmtPurgeExpired = this.db.prepare<unknown, [number]>(
       `DELETE FROM ${this.table} WHERE expires_at IS NOT NULL AND expires_at <= ?`,
@@ -151,11 +181,13 @@ export class DatabaseRedisClient implements LocalScriptExecutor {
     }
   }
 
-  private getRow(key: string): KvRow | null {
+  private getRow(key: string, readOnly = false): KvRow | null {
     const row = this.stmtGet.get(key)
     if (!row) return null
     if (row.expires_at !== null && Date.now() >= row.expires_at) {
-      this.stmtDel.run(key)
+      if (!readOnly) {
+        this.stmtDel.run(key)
+      }
       return null
     }
     return row
@@ -172,8 +204,8 @@ export class DatabaseRedisClient implements LocalScriptExecutor {
     return res.changes
   }
 
-  private readParsed<T>(key: string, expected: EntryType): { value: T, expiresAt: number | null } | null {
-    const row = this.getRow(key)
+  private readParsed<T>(key: string, expected: EntryType, readOnly = false): { value: T, expiresAt: number | null } | null {
+    const row = this.getRow(key, readOnly)
     if (!row) return null
     if (row.t !== expected) throw wrongTypeError()
     let value: T
@@ -191,7 +223,7 @@ export class DatabaseRedisClient implements LocalScriptExecutor {
 
   private readonly ops: SyncRedisOps = {
     get: (key: string): string | null => {
-      const parsed = this.readParsed<string>(key, 'string')
+      const parsed = this.readParsed<string>(key, 'string', true)
       return parsed ? parsed.value : null
     },
 
@@ -218,7 +250,7 @@ export class DatabaseRedisClient implements LocalScriptExecutor {
       return deleted
     },
 
-    exists: (key: string): number => (this.getRow(key) !== null ? 1 : 0),
+    exists: (key: string): number => (this.getRow(key, true) !== null ? 1 : 0),
 
     incr: (key: string): number => {
       const parsed = this.readParsed<string>(key, 'string')
@@ -233,6 +265,9 @@ export class DatabaseRedisClient implements LocalScriptExecutor {
         }
       }
       const next = num + 1
+      if (!Number.isSafeInteger(next)) {
+        throw new Error('ERR increment or decrement would overflow')
+      }
       this.putRow(key, 'string', String(next), parsed?.expiresAt ?? null)
       return next
     },
@@ -260,13 +295,18 @@ export class DatabaseRedisClient implements LocalScriptExecutor {
     },
 
     hget: (key: string, field: string): string | null => {
-      const parsed = this.readParsed<Record<string, string>>(key, 'hash')
+      const parsed = this.readParsed<Record<string, string>>(key, 'hash', true)
       if (!parsed || !Object.hasOwn(parsed.value, field)) return null
       return parsed.value[field]
     },
 
+    hgetall: (key: string): Record<string, string> => {
+      const parsed = this.readParsed<Record<string, string>>(key, 'hash', true)
+      return parsed ? { ...parsed.value } : {}
+    },
+
     hexists: (key: string, field: string): number => {
-      const parsed = this.readParsed<Record<string, string>>(key, 'hash')
+      const parsed = this.readParsed<Record<string, string>>(key, 'hash', true)
       return parsed && Object.hasOwn(parsed.value, field) ? 1 : 0
     },
 
@@ -294,6 +334,7 @@ export class DatabaseRedisClient implements LocalScriptExecutor {
           deleted += 1
         }
       }
+      if (deleted === 0) return 0
       if (Object.keys(parsed.value).length === 0) this.deleteRow(key)
       else this.putRow(key, 'hash', parsed.value, parsed.expiresAt)
       return deleted
@@ -314,6 +355,9 @@ export class DatabaseRedisClient implements LocalScriptExecutor {
         }
       }
       const next = num + increment
+      if (!Number.isSafeInteger(next)) {
+        throw new Error('ERR increment or decrement would overflow')
+      }
       obj[field] = String(next)
       this.putRow(key, 'hash', obj, parsed?.expiresAt ?? null)
       return next
@@ -345,7 +389,7 @@ export class DatabaseRedisClient implements LocalScriptExecutor {
     },
 
     lrange: (key: string, start: number, stop: number): string[] => {
-      const parsed = this.readParsed<string[]>(key, 'list')
+      const parsed = this.readParsed<string[]>(key, 'list', true)
       if (!parsed || parsed.value.length === 0) return []
       const list = parsed.value
       const len = list.length
@@ -391,6 +435,7 @@ export class DatabaseRedisClient implements LocalScriptExecutor {
           }
         }
       }
+      if (removed === 0) return 0
       if (list.length === 0) this.deleteRow(key)
       else this.putRow(key, 'list', list, parsed.expiresAt)
       return removed
@@ -416,7 +461,7 @@ export class DatabaseRedisClient implements LocalScriptExecutor {
     },
 
     lpos: (key: string, value: string): number | null => {
-      const parsed = this.readParsed<string[]>(key, 'list')
+      const parsed = this.readParsed<string[]>(key, 'list', true)
       if (!parsed) return null
       const idx = parsed.value.indexOf(String(value))
       return idx === -1 ? null : idx
@@ -433,7 +478,9 @@ export class DatabaseRedisClient implements LocalScriptExecutor {
           added += 1
         }
       }
-      this.putRow(key, 'set', Array.from(set), parsed?.expiresAt ?? null)
+      if (added > 0 || !parsed) {
+        this.putRow(key, 'set', Array.from(set), parsed?.expiresAt ?? null)
+      }
       return added
     },
 
@@ -445,18 +492,19 @@ export class DatabaseRedisClient implements LocalScriptExecutor {
       for (const m of members) {
         if (set.delete(String(m))) removed += 1
       }
+      if (removed === 0) return 0
       if (set.size === 0) this.deleteRow(key)
       else this.putRow(key, 'set', Array.from(set), parsed.expiresAt)
       return removed
     },
 
     smembers: (key: string): string[] => {
-      const parsed = this.readParsed<string[]>(key, 'set')
+      const parsed = this.readParsed<string[]>(key, 'set', true)
       return parsed ? [...parsed.value] : []
     },
 
     scard: (key: string): number => {
-      const parsed = this.readParsed<string[]>(key, 'set')
+      const parsed = this.readParsed<string[]>(key, 'set', true)
       return parsed ? parsed.value.length : 0
     },
 
@@ -465,6 +513,7 @@ export class DatabaseRedisClient implements LocalScriptExecutor {
       const map = parsed ? parsed.value : (Object.create(null) as Record<string, number>)
       const m = String(member)
       const isNew = !Object.hasOwn(map, m)
+      if (!isNew && map[m] === score) return 0
       map[m] = score
       this.putRow(key, 'zset', map, parsed?.expiresAt ?? null)
       return isNew ? 1 : 0
@@ -481,13 +530,14 @@ export class DatabaseRedisClient implements LocalScriptExecutor {
           removed += 1
         }
       }
+      if (removed === 0) return 0
       if (Object.keys(parsed.value).length === 0) this.deleteRow(key)
       else this.putRow(key, 'zset', parsed.value, parsed.expiresAt)
       return removed
     },
 
     zscore: (key: string, member: string): string | null => {
-      const parsed = this.readParsed<Record<string, number>>(key, 'zset')
+      const parsed = this.readParsed<Record<string, number>>(key, 'zset', true)
       if (!parsed) return null
       const m = String(member)
       if (!Object.hasOwn(parsed.value, m)) return null
@@ -495,12 +545,12 @@ export class DatabaseRedisClient implements LocalScriptExecutor {
     },
 
     zcard: (key: string): number => {
-      const parsed = this.readParsed<Record<string, number>>(key, 'zset')
+      const parsed = this.readParsed<Record<string, number>>(key, 'zset', true)
       return parsed ? Object.keys(parsed.value).length : 0
     },
 
     zrange: (key: string, start: number, stop: number, withScores = false): string[] => {
-      const parsed = this.readParsed<Record<string, number>>(key, 'zset')
+      const parsed = this.readParsed<Record<string, number>>(key, 'zset', true)
       if (!parsed) return []
       const sorted = Object.entries(parsed.value).sort((a, b) => (a[1] - b[1]) || compareBinary(a[0], b[0]))
       const len = sorted.length
@@ -518,30 +568,93 @@ export class DatabaseRedisClient implements LocalScriptExecutor {
     },
 
     zrangebyscore: (key: string, min: number, max: number, limit?: { offset: number, count: number }): string[] => {
-      const parsed = this.readParsed<Record<string, number>>(key, 'zset')
-      if (!parsed) return []
-      const matched = Object.entries(parsed.value)
-        .filter(([, score]) => score >= min && score <= max)
-        .sort((a, b) => (a[1] - b[1]) || compareBinary(a[0], b[0]))
-        .map(([member]) => member)
-      if (limit) return matched.slice(limit.offset, limit.offset + limit.count)
-      return matched
+      return this.zrangebyscoreBounds(key, { value: min, exclusive: false }, { value: max, exclusive: false }, limit)
     },
 
     zremrangebyscore: (key: string, min: number, max: number): number => {
-      const parsed = this.readParsed<Record<string, number>>(key, 'zset')
-      if (!parsed) return 0
-      let removed = 0
-      for (const [member, score] of Object.entries(parsed.value)) {
-        if (score >= min && score <= max) {
-          delete parsed.value[member]
-          removed += 1
-        }
-      }
-      if (Object.keys(parsed.value).length === 0) this.deleteRow(key)
-      else this.putRow(key, 'zset', parsed.value, parsed.expiresAt)
-      return removed
+      return this.zremrangebyscoreBounds(key, { value: min, exclusive: false }, { value: max, exclusive: false })
     },
+  }
+
+  private zaddBatch(
+    key: string,
+    pairs: Array<[number, string]>,
+    flags: { nx?: boolean, xx?: boolean, gt?: boolean, lt?: boolean, ch?: boolean },
+  ): number {
+    const parsed = this.readParsed<Record<string, number>>(key, 'zset')
+    if (flags.xx && !parsed) return 0
+    const map = parsed ? parsed.value : (Object.create(null) as Record<string, number>)
+    let count = 0
+    let dirty = false
+    for (const [score, member] of pairs) {
+      const m = String(member)
+      const exists = Object.hasOwn(map, m)
+      const existing = exists ? map[m] : undefined
+      if (flags.nx && exists) continue
+      if (flags.xx && !exists) continue
+      if (exists && existing !== undefined) {
+        if (flags.gt && score <= existing) continue
+        if (flags.lt && score >= existing) continue
+      }
+      if (!exists) {
+        map[m] = score
+        count += 1
+        dirty = true
+      }
+      else if (existing !== score) {
+        map[m] = score
+        if (flags.ch) count += 1
+        dirty = true
+      }
+    }
+    if (dirty && Object.keys(map).length > 0) {
+      this.putRow(key, 'zset', map, parsed?.expiresAt ?? null)
+    }
+    return count
+  }
+
+  private zcountBounds(key: string, min: ScoreBound, max: ScoreBound): number {
+    const parsed = this.readParsed<Record<string, number>>(key, 'zset', true)
+    if (!parsed) return 0
+    let count = 0
+    for (const score of Object.values(parsed.value)) {
+      if (scoreInRange(score, min, max)) count += 1
+    }
+    return count
+  }
+
+  private zrangebyscoreBounds(
+    key: string,
+    min: ScoreBound,
+    max: ScoreBound,
+    limit?: { offset: number, count: number },
+  ): string[] {
+    const parsed = this.readParsed<Record<string, number>>(key, 'zset', true)
+    if (!parsed) return []
+    const matched = Object.entries(parsed.value)
+      .filter(([, score]) => scoreInRange(score, min, max))
+      .sort((a, b) => (a[1] - b[1]) || compareBinary(a[0], b[0]))
+      .map(([member]) => member)
+    if (!limit) return matched
+    const offset = Math.max(0, limit.offset)
+    if (limit.count < 0) return matched.slice(offset)
+    return matched.slice(offset, offset + Math.max(0, limit.count))
+  }
+
+  private zremrangebyscoreBounds(key: string, min: ScoreBound, max: ScoreBound): number {
+    const parsed = this.readParsed<Record<string, number>>(key, 'zset')
+    if (!parsed) return 0
+    let removed = 0
+    for (const [member, score] of Object.entries(parsed.value)) {
+      if (scoreInRange(score, min, max)) {
+        delete parsed.value[member]
+        removed += 1
+      }
+    }
+    if (removed === 0) return 0
+    if (Object.keys(parsed.value).length === 0) this.deleteRow(key)
+    else this.putRow(key, 'zset', parsed.value, parsed.expiresAt)
+    return removed
   }
 
   async get(key: string): Promise<string | null> {
@@ -549,11 +662,11 @@ export class DatabaseRedisClient implements LocalScriptExecutor {
   }
 
   async set(key: string, value: string): Promise<'OK'> {
-    return this.ops.set(key, value) as 'OK'
+    return this.runTxImmediate(() => this.ops.set(key, value) as 'OK')
   }
 
   async del(...keys: string[]): Promise<number> {
-    return this.ops.del(...keys)
+    return this.runTxImmediate(() => this.ops.del(...keys))
   }
 
   async exists(key: string): Promise<boolean> {
@@ -561,16 +674,15 @@ export class DatabaseRedisClient implements LocalScriptExecutor {
   }
 
   async incr(key: string): Promise<number> {
-    return this.ops.incr(key)
+    return this.runTxImmediate(() => this.ops.incr(key))
   }
 
   async expire(key: string, seconds: number): Promise<number> {
-    return this.ops.expire(key, seconds)
+    return this.runTxImmediate(() => this.ops.expire(key, seconds))
   }
 
   async hgetall(key: string): Promise<Record<string, string>> {
-    const parsed = this.readParsed<Record<string, string>>(key, 'hash')
-    return parsed ? { ...parsed.value } : {}
+    return this.ops.hgetall(key)
   }
 
   async keys(pattern: string): Promise<string[]> {
@@ -580,7 +692,6 @@ export class DatabaseRedisClient implements LocalScriptExecutor {
     const out: string[] = []
     for (const row of rows) {
       if (row.expires_at !== null && now >= row.expires_at) {
-        this.deleteRow(row.k)
         continue
       }
       if (!re || re.test(row.k)) out.push(row.k)
@@ -601,6 +712,8 @@ export class DatabaseRedisClient implements LocalScriptExecutor {
         return 'PONG'
       case 'GET':
         return ops.get(args[0])
+      case 'MGET':
+        return args.map(k => ops.get(k))
       case 'SET': {
         const opts: { nx?: boolean, px?: number, ex?: number } = {}
         for (let i = 2; i < args.length; i++) {
@@ -609,82 +722,102 @@ export class DatabaseRedisClient implements LocalScriptExecutor {
           else if (flag === 'PX') opts.px = Number(args[++i])
           else if (flag === 'EX') opts.ex = Number(args[++i])
         }
-        return ops.set(args[0], args[1], opts)
+        return this.runTxImmediate(() => ops.set(args[0], args[1], opts))
       }
       case 'DEL':
       case 'UNLINK':
-        return ops.del(...args)
+        return this.runTxImmediate(() => ops.del(...args))
       case 'EXISTS': {
         let count = 0
         for (const k of args) count += ops.exists(k)
         return count
       }
       case 'INCR':
-        return ops.incr(args[0])
+        return this.runTxImmediate(() => ops.incr(args[0]))
       case 'EXPIRE':
-        return ops.expire(args[0], Number(args[1]))
+        return this.runTxImmediate(() => ops.expire(args[0], Number(args[1])))
       case 'PEXPIRE':
-        return ops.pexpire(args[0], Number(args[1]))
+        return this.runTxImmediate(() => ops.pexpire(args[0], Number(args[1])))
       case 'HGET':
         return ops.hget(args[0], args[1])
+      case 'HMGET': {
+        const parsed = this.readParsed<Record<string, string>>(args[0], 'hash', true)
+        const fields = args.slice(1)
+        if (!parsed) return fields.map(() => null)
+        return fields.map(f => (Object.hasOwn(parsed.value, f) ? parsed.value[f] : null))
+      }
       case 'HEXISTS':
         return ops.hexists(args[0], args[1])
       case 'HSET':
       case 'HMSET':
-        return ops.hset(args[0], ...args.slice(1))
+        return this.runTxImmediate(() => ops.hset(args[0], ...args.slice(1)))
       case 'HDEL':
-        return ops.hdel(args[0], ...args.slice(1))
+        return this.runTxImmediate(() => ops.hdel(args[0], ...args.slice(1)))
       case 'HINCRBY':
-        return ops.hincrby(args[0], args[1], Number(args[2]))
+        return this.runTxImmediate(() => ops.hincrby(args[0], args[1], Number(args[2])))
       case 'HGETALL':
-        return this.hgetall(args[0])
+        return ops.hgetall(args[0])
       case 'LPUSH':
-        return ops.lpush(args[0], ...args.slice(1))
+        return this.runTxImmediate(() => ops.lpush(args[0], ...args.slice(1)))
       case 'RPUSH':
-        return ops.rpush(args[0], ...args.slice(1))
+        return this.runTxImmediate(() => ops.rpush(args[0], ...args.slice(1)))
       case 'LPOP':
-        return ops.lpop(args[0])
-      case 'RPOP': {
-        const parsed = this.readParsed<string[]>(args[0], 'list')
-        if (!parsed || parsed.value.length === 0) return null
-        const val = parsed.value.pop()!
-        if (parsed.value.length === 0) this.deleteRow(args[0])
-        else this.putRow(args[0], 'list', parsed.value, parsed.expiresAt)
-        return val
-      }
+        return this.runTxImmediate(() => ops.lpop(args[0]))
+      case 'RPOP':
+        return this.runTxImmediate(() => {
+          const parsed = this.readParsed<string[]>(args[0], 'list')
+          if (!parsed || parsed.value.length === 0) return null
+          const val = parsed.value.pop()!
+          if (parsed.value.length === 0) this.deleteRow(args[0])
+          else this.putRow(args[0], 'list', parsed.value, parsed.expiresAt)
+          return val
+        })
       case 'LRANGE':
         return ops.lrange(args[0], Number(args[1]), Number(args[2]))
       case 'LREM':
-        return ops.lrem(args[0], Number(args[1]), args[2])
+        return this.runTxImmediate(() => ops.lrem(args[0], Number(args[1]), args[2]))
       case 'LLEN': {
-        const parsed = this.readParsed<string[]>(args[0], 'list')
+        const parsed = this.readParsed<string[]>(args[0], 'list', true)
         return parsed ? parsed.value.length : 0
       }
       case 'LTRIM':
-        return ops.ltrim(args[0], Number(args[1]), Number(args[2]))
+        return this.runTxImmediate(() => ops.ltrim(args[0], Number(args[1]), Number(args[2])))
       case 'LPOS':
         return ops.lpos(args[0], args[1])
       case 'SADD':
-        return ops.sadd(args[0], ...args.slice(1))
+        return this.runTxImmediate(() => ops.sadd(args[0], ...args.slice(1)))
       case 'SREM':
-        return ops.srem(args[0], ...args.slice(1))
+        return this.runTxImmediate(() => ops.srem(args[0], ...args.slice(1)))
       case 'SMEMBERS':
         return ops.smembers(args[0])
       case 'SCARD':
         return ops.scard(args[0])
       case 'SISMEMBER': {
-        const parsed = this.readParsed<string[]>(args[0], 'set')
+        const parsed = this.readParsed<string[]>(args[0], 'set', true)
         return parsed?.value.includes(String(args[1])) ? 1 : 0
       }
       case 'ZADD': {
-        let added = 0
-        for (let i = 1; i < args.length; i += 2) {
-          added += ops.zadd(args[0], Number(args[i]), args[i + 1])
+        const flags: { nx?: boolean, xx?: boolean, gt?: boolean, lt?: boolean, ch?: boolean } = {}
+        let i = 1
+        while (i < args.length) {
+          const upper = args[i].toUpperCase()
+          if (upper === 'NX') { flags.nx = true; i += 1 }
+          else if (upper === 'XX') { flags.xx = true; i += 1 }
+          else if (upper === 'GT') { flags.gt = true; i += 1 }
+          else if (upper === 'LT') { flags.lt = true; i += 1 }
+          else if (upper === 'CH') { flags.ch = true; i += 1 }
+          else break
         }
-        return added
+        const pairs: Array<[number, string]> = []
+        for (; i + 1 < args.length; i += 2) {
+          pairs.push([Number(args[i]), args[i + 1]])
+        }
+        return this.runTxImmediate(() => this.zaddBatch(args[0], pairs, flags))
       }
+      case 'ZCOUNT':
+        return this.zcountBounds(args[0], parseScoreBoundArg(args[1]), parseScoreBoundArg(args[2]))
       case 'ZREM':
-        return ops.zrem(args[0], ...args.slice(1))
+        return this.runTxImmediate(() => ops.zrem(args[0], ...args.slice(1)))
       case 'ZSCORE':
         return ops.zscore(args[0], args[1])
       case 'ZCARD':
@@ -694,45 +827,68 @@ export class DatabaseRedisClient implements LocalScriptExecutor {
         return ops.zrange(args[0], Number(args[1]), Number(args[2]), withScores)
       }
       case 'ZRANGEBYSCORE': {
-        const min = args[1] === '-inf' ? Number.NEGATIVE_INFINITY : Number(args[1])
-        const max = args[2] === '+inf' || args[2] === 'inf' ? Number.POSITIVE_INFINITY : Number(args[2])
+        const min = parseScoreBoundArg(args[1])
+        const max = parseScoreBoundArg(args[2])
         const limitIdx = args.findIndex(a => a.toUpperCase() === 'LIMIT')
         const limit = limitIdx !== -1
           ? { offset: Number(args[limitIdx + 1]), count: Number(args[limitIdx + 2]) }
           : undefined
-        return ops.zrangebyscore(args[0], min, max, limit)
+        return this.zrangebyscoreBounds(args[0], min, max, limit)
       }
       case 'ZREMRANGEBYSCORE': {
-        const min = args[1] === '-inf' ? Number.NEGATIVE_INFINITY : Number(args[1])
-        const max = args[2] === '+inf' || args[2] === 'inf' ? Number.POSITIVE_INFINITY : Number(args[2])
-        return ops.zremrangebyscore(args[0], min, max)
+        const min = parseScoreBoundArg(args[1])
+        const max = parseScoreBoundArg(args[2])
+        return this.runTxImmediate(() => this.zremrangebyscoreBounds(args[0], min, max))
       }
       case 'KEYS':
         return this.keys(args[0] || '*')
       case 'SCAN': {
-        const cursor = Number(args[0] || 0)
+        const cursorKey = String(args[0] || '0')
         let match = '*'
         let count = 100
         for (let i = 1; i < args.length; i++) {
           const flag = args[i].toUpperCase()
           if (flag === 'MATCH') match = args[++i] || '*'
-          else if (flag === 'COUNT') count = Math.max(1, Number(args[++i]) || 100)
+          else if (flag === 'COUNT') {
+            const parsedCount = Number(args[++i])
+            count = Number.isFinite(parsedCount) && parsedCount > 0 ? Math.floor(parsedCount) : 100
+          }
         }
+        const re = match === '*' ? null : globToRegExp(match)
+        let lastKey: string | null = null
+        if (cursorKey !== '0') {
+          const stored = this.scanCursors.get(cursorKey)
+          this.scanCursors.delete(cursorKey)
+          if (stored === undefined) return ['0', []]
+          lastKey = stored
+        }
+
         const now = Date.now()
-        // Fetch count + 1 to detect whether more rows remain without a full table scan
-        const rows = this.stmtScanPage.all(match, count + 1, cursor)
+        // Keyset pagination: O(log N + count), immune to mid-scan deletes and SQLite GLOB metacharacters
+        const rows = lastKey === null
+          ? this.stmtScanFirst.all(count + 1)
+          : this.stmtScanAfter.all(lastKey, count + 1)
         const hasMore = rows.length > count
         const page = hasMore ? rows.slice(0, count) : rows
         const out: string[] = []
         for (const row of page) {
           if (row.expires_at !== null && now >= row.expires_at) {
-            this.deleteRow(row.k)
             continue
           }
-          out.push(row.k)
+          if (!re || re.test(row.k)) {
+            out.push(row.k)
+          }
         }
-        const nextCursor = hasMore ? String(cursor + count) : '0'
-        return [nextCursor, out]
+        if (!hasMore || page.length === 0) {
+          return ['0', out]
+        }
+        const nextId = String(this.nextScanCursorId++)
+        if (this.scanCursors.size >= 128) {
+          const oldest = this.scanCursors.keys().next().value
+          if (oldest) this.scanCursors.delete(oldest)
+        }
+        this.scanCursors.set(nextId, page[page.length - 1].k)
+        return [nextId, out]
       }
       default:
         throw new Error(`DatabaseRedisClient: unsupported command "${command}"`)

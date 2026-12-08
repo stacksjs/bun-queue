@@ -28,14 +28,38 @@ function wrongTypeError(): Error {
   return new Error('WRONGTYPE Operation against a key holding the wrong kind of value')
 }
 
-function invalidExpireError(): Error {
-  return new Error('ERR invalid expire time in \'set\' command')
+interface ScoreBound {
+  value: number
+  exclusive: boolean
+}
+
+function parseScoreBoundArg(raw: string): ScoreBound {
+  if (raw === '-inf') return { value: Number.NEGATIVE_INFINITY, exclusive: false }
+  if (raw === '+inf' || raw === 'inf') return { value: Number.POSITIVE_INFINITY, exclusive: false }
+  if (raw.startsWith('(')) {
+    const value = Number(raw.slice(1))
+    if (!Number.isFinite(value)) throw new Error('ERR min or max is not a float')
+    return { value, exclusive: true }
+  }
+  const value = Number(raw)
+  if (!Number.isFinite(value)) throw new Error('ERR min or max is not a float')
+  return { value, exclusive: false }
+}
+
+function scoreInRange(score: number, min: ScoreBound, max: ScoreBound): boolean {
+  if (min.exclusive ? score <= min.value : score < min.value) return false
+  if (max.exclusive ? score >= max.value : score > max.value) return false
+  return true
 }
 
 /**
  * Circular-buffer deque providing O(1) pushFront/pushBack/popFront/popBack
  * for Redis list operations.
  */
+function invalidExpireError(): Error {
+  return new Error('ERR invalid expire time in \'set\' command')
+}
+
 class CircularDeque {
   private buf: Array<string | undefined>
   private head = 0
@@ -78,6 +102,21 @@ class CircularDeque {
     this.count += 1
   }
 
+  private maybeShrink(): void {
+    const cap = this.buf.length
+    if (cap > 64 && this.count <= (cap >>> 2)) {
+      const nextCap = Math.max(16, cap >>> 1)
+      const next = Array.from<string | undefined>({ length: nextCap })
+      const mask = cap - 1
+      for (let i = 0; i < this.count; i++) {
+        next[i] = this.buf[(this.head + i) & mask]
+      }
+      this.buf = next
+      this.head = 0
+      this.tail = this.count & (nextCap - 1)
+    }
+  }
+
   popFront(): string | null {
     if (this.count === 0) return null
     const mask = this.buf.length - 1
@@ -85,6 +124,7 @@ class CircularDeque {
     this.buf[this.head] = undefined
     this.head = (this.head + 1) & mask
     this.count -= 1
+    this.maybeShrink()
     return val
   }
 
@@ -95,6 +135,7 @@ class CircularDeque {
     const val = this.buf[this.tail]!
     this.buf[this.tail] = undefined
     this.count -= 1
+    this.maybeShrink()
     return val
   }
 
@@ -223,7 +264,13 @@ class SortedSet {
     return this.sortedCache
   }
 
-  rangeByScore(min: number, max: number, limit?: { offset: number, count: number }): string[] {
+  rangeByScore(
+    min: number | ScoreBound,
+    max: number | ScoreBound,
+    limit?: { offset: number, count: number },
+  ): string[] {
+    const minBound: ScoreBound = typeof min === 'number' ? { value: min, exclusive: false } : min
+    const maxBound: ScoreBound = typeof max === 'number' ? { value: max, exclusive: false } : max
     const sorted = this.getSorted()
     const len = sorted.length
     if (len === 0) return []
@@ -233,19 +280,23 @@ class SortedSet {
     let hi = len
     while (lo < hi) {
       const mid = (lo + hi) >>> 1
-      if (sorted[mid][1] < min) lo = mid + 1
+      const s = sorted[mid][1]
+      if (minBound.exclusive ? s <= minBound.value : s < minBound.value) lo = mid + 1
       else hi = mid
     }
 
     const offset = limit ? Math.max(0, limit.offset) : 0
-    const maxItems = limit ? Math.max(0, limit.count) : len
-    if (limit && maxItems === 0) return []
+    // Redis: LIMIT offset count where count < 0 returns all matching elements from offset
+    const maxItems = limit
+      ? (limit.count < 0 ? len : Math.max(0, limit.count))
+      : len
+    if (limit && limit.count === 0) return []
 
     const out: string[] = []
     let skipped = 0
     for (let i = lo; i < len; i++) {
       const [member, score] = sorted[i]
-      if (score > max) break
+      if (maxBound.exclusive ? score >= maxBound.value : score > maxBound.value) break
       if (skipped < offset) {
         skipped += 1
         continue
@@ -256,10 +307,20 @@ class SortedSet {
     return out
   }
 
-  remRangeByScore(min: number, max: number): number {
+  countByScore(min: ScoreBound, max: ScoreBound): number {
+    let count = 0
+    for (const score of this.map.values()) {
+      if (scoreInRange(score, min, max)) count += 1
+    }
+    return count
+  }
+
+  remRangeByScore(min: number | ScoreBound, max: number | ScoreBound): number {
+    const minBound: ScoreBound = typeof min === 'number' ? { value: min, exclusive: false } : min
+    const maxBound: ScoreBound = typeof max === 'number' ? { value: max, exclusive: false } : max
     let removed = 0
     for (const [member, score] of this.map.entries()) {
-      if (score >= min && score <= max) {
+      if (scoreInRange(score, minBound, maxBound)) {
         this.map.delete(member)
         removed += 1
       }
@@ -282,28 +343,33 @@ interface StoreEntry {
 export class MemoryStore {
   private readonly entries = new Map<string, StoreEntry>()
   private readonly expiringKeys = new Set<string>()
+  private readonly scanCursors = new Map<string, string[]>()
+  private nextScanCursorId = 1
   private writeCounter = 0
 
   clear(): void {
     this.entries.clear()
     this.expiringKeys.clear()
+    this.scanCursors.clear()
   }
 
   private maybeReapExpired(): void {
     this.writeCounter += 1
     if ((this.writeCounter & 255) !== 0 || this.expiringKeys.size === 0) return
     const now = Date.now()
-    let checked = 0
-    for (const k of this.expiringKeys) {
-      if (checked >= 16) break
-      checked += 1
+    const batchSize = Math.min(16, this.expiringKeys.size)
+    // Round-robin rotation: checked live keys move to tail so head-of-set long TTLs never starve keys #17+
+    for (let i = 0; i < batchSize; i++) {
+      const k = this.expiringKeys.values().next().value
+      if (k === undefined) break
+      this.expiringKeys.delete(k)
       const entry = this.entries.get(k)
-      if (!entry) {
-        this.expiringKeys.delete(k)
-      }
-      else if (entry.expiresAt !== undefined && now >= entry.expiresAt) {
+      if (!entry) continue
+      if (entry.expiresAt !== undefined && now >= entry.expiresAt) {
         this.entries.delete(k)
-        this.expiringKeys.delete(k)
+      }
+      else if (entry.expiresAt !== undefined) {
+        this.expiringKeys.add(k)
       }
     }
   }
@@ -410,6 +476,9 @@ export class MemoryStore {
         }
       }
       const next = num + 1
+      if (!Number.isSafeInteger(next)) {
+        throw new Error('ERR increment or decrement would overflow')
+      }
       this.entries.set(key, { type: 'string', value: String(next), expiresAt: entry?.expiresAt })
       return next
     },
@@ -442,6 +511,8 @@ export class MemoryStore {
       const map = this.readType<Map<string, string>>(key, 'hash')
       return map?.get(field) ?? null
     },
+
+    hgetall: (key: string): Record<string, string> => this.hgetall(key),
 
     hexists: (key: string, field: string): number => {
       const map = this.readType<Map<string, string>>(key, 'hash')
@@ -486,6 +557,9 @@ export class MemoryStore {
         }
       }
       const next = num + increment
+      if (!Number.isSafeInteger(next)) {
+        throw new Error('ERR increment or decrement would overflow')
+      }
       map.set(field, String(next))
       return next
     },
@@ -687,30 +761,109 @@ export class MemoryStore {
     return matched
   }
 
-  scan(cursor: number, pattern?: string, count = 100): [string, string[]] {
+  hmget(key: string, fields: string[]): Array<string | null> {
+    const map = this.readType<Map<string, string>>(key, 'hash')
+    return fields.map(f => map?.get(f) ?? null)
+  }
+
+  mget(keys: string[]): Array<string | null> {
+    return keys.map(k => this.ops.get(k))
+  }
+
+  zaddWithFlags(
+    key: string,
+    pairs: Array<[number, string]>,
+    flags: { nx?: boolean, xx?: boolean, gt?: boolean, lt?: boolean, ch?: boolean },
+  ): number {
+    if (flags.xx && this.getEntry(key) === undefined) return 0
+    const zset = this.requireType<SortedSet>(key, 'zset', () => new SortedSet())
+    let count = 0
+    for (const [score, member] of pairs) {
+      const m = String(member)
+      const existing = zset.get(m)
+      if (flags.nx && existing !== undefined) continue
+      if (flags.xx && existing === undefined) continue
+      if (existing !== undefined) {
+        if (flags.gt && score <= existing) continue
+        if (flags.lt && score >= existing) continue
+      }
+      const isNew = zset.set(m, score)
+      if (isNew) count += 1
+      else if (flags.ch && existing !== score) count += 1
+    }
+    const entry = this.entries.get(key)
+    if (entry) this.pruneIfEmpty(key, entry)
+    return count
+  }
+
+  zcount(key: string, min: ScoreBound, max: ScoreBound): number {
+    const zset = this.readType<SortedSet>(key, 'zset')
+    return zset ? zset.countByScore(min, max) : 0
+  }
+
+  zrangebyscoreBounds(
+    key: string,
+    min: ScoreBound,
+    max: ScoreBound,
+    limit?: { offset: number, count: number },
+  ): string[] {
+    const zset = this.readType<SortedSet>(key, 'zset')
+    if (!zset || zset.size === 0) return []
+    return zset.rangeByScore(min, max, limit)
+  }
+
+  zremrangebyscoreBounds(key: string, min: ScoreBound, max: ScoreBound): number {
+    const zset = this.readType<SortedSet>(key, 'zset')
+    if (!zset) return 0
+    const removed = zset.remRangeByScore(min, max)
+    const entry = this.entries.get(key)
+    if (entry) this.pruneIfEmpty(key, entry)
+    return removed
+  }
+
+  scan(cursor: string | number, pattern?: string, count = 100): [string, string[]] {
     const re = !pattern || pattern === '*' ? null : globToRegExp(pattern)
     const now = Date.now()
-    const pageSize = Math.max(1, count)
+    const pageSize = Number.isFinite(count) && count > 0 ? Math.floor(count) : 100
+    const cursorKey = String(cursor || '0')
+
+    let remaining: string[]
+    if (cursorKey === '0') {
+      remaining = Array.from(this.entries.keys())
+    }
+    else {
+      const stored = this.scanCursors.get(cursorKey)
+      this.scanCursors.delete(cursorKey)
+      if (!stored) return ['0', []]
+      remaining = stored
+    }
+
     const matched: string[] = []
     let idx = 0
     let scanned = 0
-    for (const [k, entry] of this.entries.entries()) {
-      if (idx < cursor) {
-        idx += 1
-        continue
-      }
-      idx += 1
+    while (idx < remaining.length && scanned < pageSize) {
+      const k = remaining[idx++]
       scanned += 1
+      const entry = this.entries.get(k)
+      if (!entry) continue
       if (entry.expiresAt !== undefined && now >= entry.expiresAt) {
         this.deleteKey(k)
         continue
       }
       if (!re || re.test(k)) matched.push(k)
-      if (scanned >= pageSize) {
-        return [idx >= this.entries.size ? '0' : String(idx), matched]
-      }
     }
-    return ['0', matched]
+
+    if (idx >= remaining.length) {
+      return ['0', matched]
+    }
+
+    const nextId = String(this.nextScanCursorId++)
+    if (this.scanCursors.size >= 128) {
+      const oldest = this.scanCursors.keys().next().value
+      if (oldest) this.scanCursors.delete(oldest)
+    }
+    this.scanCursors.set(nextId, remaining.slice(idx))
+    return [nextId, matched]
   }
 }
 
@@ -781,6 +934,8 @@ export class MemoryRedisClient implements LocalScriptExecutor {
         return 'PONG'
       case 'GET':
         return ops.get(args[0])
+      case 'MGET':
+        return this.store.mget(args)
       case 'SET': {
         const key = args[0]
         const value = args[1]
@@ -809,6 +964,8 @@ export class MemoryRedisClient implements LocalScriptExecutor {
         return ops.pexpire(args[0], Number(args[1]))
       case 'HGET':
         return ops.hget(args[0], args[1])
+      case 'HMGET':
+        return this.store.hmget(args[0], args.slice(1))
       case 'HEXISTS':
         return ops.hexists(args[0], args[1])
       case 'HSET':
@@ -849,11 +1006,25 @@ export class MemoryRedisClient implements LocalScriptExecutor {
       case 'SISMEMBER':
         return this.store.sismember(args[0], args[1])
       case 'ZADD': {
-        let added = 0
-        for (let i = 1; i < args.length; i += 2) {
-          added += ops.zadd(args[0], Number(args[i]), args[i + 1])
+        const flags: { nx?: boolean, xx?: boolean, gt?: boolean, lt?: boolean, ch?: boolean } = {}
+        let i = 1
+        while (i < args.length) {
+          const upper = args[i].toUpperCase()
+          if (upper === 'NX') { flags.nx = true; i += 1 }
+          else if (upper === 'XX') { flags.xx = true; i += 1 }
+          else if (upper === 'GT') { flags.gt = true; i += 1 }
+          else if (upper === 'LT') { flags.lt = true; i += 1 }
+          else if (upper === 'CH') { flags.ch = true; i += 1 }
+          else break
         }
-        return added
+        const pairs: Array<[number, string]> = []
+        for (; i + 1 < args.length; i += 2) {
+          pairs.push([Number(args[i]), args[i + 1]])
+        }
+        return this.store.zaddWithFlags(args[0], pairs, flags)
+      }
+      case 'ZCOUNT': {
+        return this.store.zcount(args[0], parseScoreBoundArg(args[1]), parseScoreBoundArg(args[2]))
       }
       case 'ZREM':
         return ops.zrem(args[0], ...args.slice(1))
@@ -866,23 +1037,23 @@ export class MemoryRedisClient implements LocalScriptExecutor {
         return ops.zrange(args[0], Number(args[1]), Number(args[2]), withScores)
       }
       case 'ZRANGEBYSCORE': {
-        const min = args[1] === '-inf' ? Number.NEGATIVE_INFINITY : Number(args[1])
-        const max = args[2] === '+inf' || args[2] === 'inf' ? Number.POSITIVE_INFINITY : Number(args[2])
+        const min = parseScoreBoundArg(args[1])
+        const max = parseScoreBoundArg(args[2])
         const limitIdx = args.findIndex(a => a.toUpperCase() === 'LIMIT')
         const limit = limitIdx !== -1
           ? { offset: Number(args[limitIdx + 1]), count: Number(args[limitIdx + 2]) }
           : undefined
-        return ops.zrangebyscore(args[0], min, max, limit)
+        return this.store.zrangebyscoreBounds(args[0], min, max, limit)
       }
       case 'ZREMRANGEBYSCORE': {
-        const min = args[1] === '-inf' ? Number.NEGATIVE_INFINITY : Number(args[1])
-        const max = args[2] === '+inf' || args[2] === 'inf' ? Number.POSITIVE_INFINITY : Number(args[2])
-        return ops.zremrangebyscore(args[0], min, max)
+        const min = parseScoreBoundArg(args[1])
+        const max = parseScoreBoundArg(args[2])
+        return this.store.zremrangebyscoreBounds(args[0], min, max)
       }
       case 'KEYS':
         return this.store.keys(args[0] || '*')
       case 'SCAN': {
-        const cursor = Number(args[0] || 0)
+        const cursor = args[0] || '0'
         let match: string | undefined
         let count = 100
         for (let i = 1; i < args.length; i++) {

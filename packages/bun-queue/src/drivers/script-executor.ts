@@ -13,6 +13,7 @@ export interface SyncRedisOps {
   expire: (key: string, seconds: number) => number
   pexpire: (key: string, ms: number) => number
   hget: (key: string, field: string) => string | null
+  hgetall: (key: string) => Record<string, string>
   hexists: (key: string, field: string) => number
   hset: (key: string, ...fieldValues: string[]) => number
   hdel: (key: string, ...fields: string[]) => number
@@ -681,31 +682,57 @@ export function executeBundledScriptSync(
       return remaining
     }
 
-    case 'priorityMoveBatch': {
-      const maxCount = toFiniteNumber(args[0]) ?? 100
-      if (maxCount <= 0) return 0
-      let moved = 0
-      for (let i = 0; i < maxCount; i++) {
-        const jobId = ops.lpop(keys[0])
-        if (jobId === null) break
-        ops.rpush(keys[1], jobId)
-        moved += 1
+    case 'startJob': {
+      const [jobKey, activeKey, leasesKey] = keys
+      const [jobId, leaseToken, claimedAt] = args
+      if (ops.exists(jobKey) === 0) {
+        ops.lrem(activeKey, 0, jobId)
+        ops.hdel(leasesKey, jobId)
+        return null
       }
-      return moved
+      const leaseVal = ops.hget(leasesKey, jobId)
+      if (leaseVal) {
+        const parsed = parseLease(leaseVal)
+        if (parsed && parsed.token !== leaseToken) {
+          return 'LEASE_LOST'
+        }
+      }
+      ops.hset(jobKey, 'processedOn', claimedAt, 'heartbeatAt', claimedAt, 'leaseToken', leaseToken)
+      return ops.hgetall(jobKey)
     }
 
-    case 'changePriority': {
-      if (ops.lrem(keys[0], 0, args[0]) === 0) {
-        return 0
+    case 'drainBatch': {
+      const [waitingKey, prioritizedKey, delayedKey] = keys
+      const rawLimit = toFiniteNumber(args[0])
+      const limit = rawLimit && rawLimit > 0 ? Math.floor(rawLimit) : 200
+      const includeDelayed = args[1] === '1'
+      const popped: string[] = []
+
+      const w = ops.lrange(waitingKey, 0, limit - 1)
+      if (w.length > 0) {
+        ops.ltrim(waitingKey, w.length, -1)
+        popped.push(...w)
       }
-      ops.hset(keys[2], 'opts', args[1])
-      if (args[2] === '1') {
-        ops.lpush(keys[1], args[0])
+
+      let rem = limit - popped.length
+      if (rem > 0) {
+        const p = ops.zrange(prioritizedKey, 0, rem - 1)
+        if (p.length > 0) {
+          ops.zrem(prioritizedKey, ...p)
+          popped.push(...p)
+        }
       }
-      else {
-        ops.rpush(keys[1], args[0])
+
+      rem = limit - popped.length
+      if (includeDelayed && rem > 0) {
+        const d = ops.zrange(delayedKey, 0, rem - 1)
+        if (d.length > 0) {
+          ops.zrem(delayedKey, ...d)
+          popped.push(...d)
+        }
       }
-      return 1
+
+      return popped
     }
   }
 }

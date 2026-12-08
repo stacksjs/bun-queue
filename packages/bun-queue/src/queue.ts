@@ -705,6 +705,7 @@ export class Queue<T = any> {
 
   /**
    * Get a job by ID using a single HGETALL round-trip.
+   * Returns `null` only when the job hash does not exist; propagates Redis/transport errors.
    */
   async getJob(jobId: string): Promise<Job<T> | null> {
     try {
@@ -723,7 +724,7 @@ export class Queue<T = any> {
     }
     catch (err) {
       this.logger.error(`Error getting job ${jobId} from queue ${this.name}: ${toError(err).message}`)
-      return null
+      throw err
     }
   }
 
@@ -882,7 +883,7 @@ export class Queue<T = any> {
     }
     catch (err) {
       this.logger.error(`Error getting jobs with status ${status} from queue ${this.name}: ${toError(err).message}`)
-      return []
+      throw err
     }
   }
 
@@ -914,38 +915,35 @@ export class Queue<T = any> {
     }
     catch (err) {
       this.logger.error(`Error getting job counts for queue ${this.name}: ${toError(err).message}`)
-      return {
-        waiting: 0,
-        active: 0,
-        completed: 0,
-        failed: 0,
-        delayed: 0,
-        paused: 0,
-      }
+      throw err
     }
   }
 
   /**
-   * Remove only pending (waiting, prioritized, delayed) jobs without touching active jobs,
-   * locks, leader election, or pause flags.
+   * Atomically remove pending (waiting, prioritized, and optionally delayed) jobs in bounded
+   * batches without deleting active jobs' hashes or orphaning concurrently enqueued jobs.
    */
   async drain(includeDelayed = true): Promise<void> {
     await this.ensureReady()
-    const waitingIds = await this.redisClient.send('LRANGE', [this.getKey('waiting'), '0', '-1']) as string[]
-    const prioritizedIds = await this.redisClient.send('ZRANGE', [this.getKey('prioritized'), '0', '-1']) as string[]
-    const delayedIds = includeDelayed
-      ? await this.redisClient.send('ZRANGE', [this.getKey('delayed'), '0', '-1']) as string[]
-      : []
+    const batchSize = 200
+    while (true) {
+      const popped = await scriptLoader.execCommand(
+        this.redisClient,
+        'drainBatch',
+        [this.getKey('waiting'), this.getKey('prioritized'), this.getKey('delayed')],
+        [String(batchSize), includeDelayed ? '1' : '0'],
+      ) as string[]
 
-    const keysToDelete: string[] = [this.getKey('waiting'), this.getKey('prioritized')]
-    if (includeDelayed) keysToDelete.push(this.getKey('delayed'))
+      if (!Array.isArray(popped) || popped.length === 0) break
 
-    for (const id of [...(waitingIds || []), ...(prioritizedIds || []), ...(delayedIds || [])]) {
-      const k = this.getJobKey(id)
-      keysToDelete.push(k, `${k}:dependents`, `${k}:logs`)
+      const keysToDelete: string[] = []
+      for (const id of popped) {
+        const k = this.getJobKey(id)
+        keysToDelete.push(k, `${k}:dependents`, `${k}:logs`, `${k}:pending-deps`)
+      }
+      await this.deleteKeysChunked(keysToDelete)
+      if (popped.length < batchSize) break
     }
-
-    await this.deleteKeysChunked(keysToDelete)
     this.events.emitQueueDrained(this.name)
     this.logger.info(`Queue ${this.name} drained`)
   }
