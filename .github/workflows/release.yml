@@ -25,6 +25,13 @@ jobs:
       - name: Install Dependencies
         run: bun install
 
+      - name: Verify Build, Typecheck, and Tests
+        run: |
+          bun run build
+          bun --bun run typecheck
+          bun test
+          bun run verify:package
+
       - name: Publish
         run: pantry publish --npm --access public
         env:

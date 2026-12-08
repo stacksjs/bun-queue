@@ -1,3 +1,4 @@
+import type { ApiStoreHandle } from './createApiStore'
 import { createApiStore } from './createApiStore'
 
-export const useGroups = createApiStore<any[]>('groups', '/api/groups', [])
+export const useGroups: () => ApiStoreHandle<any[]> = createApiStore<any[]>('groups', '/api/groups', [])

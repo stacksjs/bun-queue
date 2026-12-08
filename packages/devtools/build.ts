@@ -3,22 +3,23 @@ import dtsx from 'bun-plugin-dtsx'
 
 rmSync('./dist', { recursive: true, force: true })
 
-// The library: src/index.ts → dist/. The pages are not pre-rendered: the
-// dashboard renders them from pages/ at runtime (`serveDashboard`), so the
-// package ships pages/ and its components, partials, stores and functions.
+// Build both the programmatic dashboard library (dist/index.js) and the compiled
+// CLI entrypoint (dist/cli.js) with code splitting and external sourcemaps.
+// STX pages are rendered at runtime from pages/, components/, partials/, stores/, functions/.
 const result = await Bun.build({
-  entrypoints: ['./src/index.ts'],
+  entrypoints: ['./src/index.ts', './src/cli.ts'],
   outdir: './dist',
   target: 'bun',
   format: 'esm',
   splitting: true,
   sourcemap: 'external',
   minify: false,
-  // Dependencies install with the package; bundling them froze one resolution
-  // of bun-plugin-stx and its stx/bunfig pair into dist, and failed the build
-  // wherever the hoisted bunfig was older than the bundled stx expects.
   packages: 'external',
-  plugins: [dtsx()],
+  naming: {
+    entry: '[name].[ext]',
+    chunk: 'chunks/[name]-[hash].[ext]',
+  },
+  plugins: [dtsx({ root: './src', outdir: './dist' })],
 })
 
 if (!result.success) {

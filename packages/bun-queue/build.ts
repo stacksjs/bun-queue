@@ -1,41 +1,32 @@
-import { dts } from 'bun-plugin-dtsx'
 import { rmSync } from 'node:fs'
+import { dts } from 'bun-plugin-dtsx'
 
-// Library build only. The CLI (bin/cli.ts) is shipped as a compiled
-// binary via the `compile` script or invoked directly via `bin`.
 // All Redis Lua scripts are bundled directly inside src/commands/scripts.ts,
 // so dist/ requires no external .lua runtime assets.
+// Building src/index.ts and bin/cli.ts together with splitting: true lets
+// dist/cli.js share chunks with dist/index.js instead of duplicating the bundle.
 rmSync('./dist', { recursive: true, force: true })
 
-const libResult = await Bun.build({
-  entrypoints: ['src/index.ts'],
+const result = await Bun.build({
+  entrypoints: ['src/index.ts', 'bin/cli.ts'],
   outdir: './dist',
   target: 'bun',
+  format: 'esm',
+  splitting: true,
+  sourcemap: 'external',
   minify: true,
   packages: 'external',
-  plugins: [dts({ build: { config: { root: 'src' } } })],
+  naming: {
+    entry: '[name].[ext]',
+    chunk: 'chunks/[name]-[hash].[ext]',
+  },
+  plugins: [dts({ build: { config: { root: 'src', outdir: 'dist' } } })],
 })
 
-if (!libResult.success) {
-  for (const log of libResult.logs) {
+if (!result.success) {
+  for (const log of result.logs) {
     // eslint-disable-next-line no-console
     console.error(log)
   }
-  throw new Error('Failed to build @stacksjs/bun-queue library')
-}
-
-const cliResult = await Bun.build({
-  entrypoints: ['bin/cli.ts'],
-  outdir: './dist',
-  target: 'bun',
-  minify: true,
-  packages: 'external',
-})
-
-if (!cliResult.success) {
-  for (const log of cliResult.logs) {
-    // eslint-disable-next-line no-console
-    console.error(log)
-  }
-  throw new Error('Failed to build @stacksjs/bun-queue CLI')
+  throw new Error('Failed to build @stacksjs/bun-queue')
 }

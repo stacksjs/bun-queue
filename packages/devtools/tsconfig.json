@@ -3,6 +3,6 @@
   "compilerOptions": {
     "lib": ["esnext", "dom"]
   },
-  "include": ["src/**/*", "config/**/*", "functions/**/*", "build.ts", "serve.ts"],
-  "exclude": ["node_modules", "dist", ".stx", "test"]
+  "include": ["src/**/*", "config/**/*", "functions/**/*", "stores/**/*", "test/**/*", "build.ts", "serve.ts"],
+  "exclude": ["node_modules", "dist", ".stx"]
 }

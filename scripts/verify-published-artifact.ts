@@ -1,46 +1,60 @@
 #!/usr/bin/env bun
 
-import { existsSync } from 'node:fs'
-import { resolve } from 'node:path'
+import { existsSync, mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
 
 interface PackedFile { path: string }
 interface PackReport { files?: PackedFile[] }
 
-const pack = Bun.spawnSync([
-  'npm',
-  'pack',
-  '--dry-run',
-  '--json',
-  '--workspace',
-  'packages/bun-queue',
-], {
-  cwd: resolve(import.meta.dir, '..'),
-  stdout: 'pipe',
-  stderr: 'pipe',
-})
-if (!pack.success)
-  throw new Error(`npm pack verification failed: ${pack.stderr.toString()}`)
+const repoRoot = resolve(import.meta.dir, '..')
 
-const parsed = JSON.parse(pack.stdout.toString()) as PackReport[] | Record<string, PackReport>
-const report = Array.isArray(parsed) ? parsed[0] : Object.values(parsed)[0]
-const packedFiles = new Set(report?.files?.map(file => file.path) || [])
-if (!packedFiles.has('dist/index.js') || !packedFiles.has('dist/index.d.ts') || !packedFiles.has('dist/cli.js'))
-  throw new Error('Publishable npm tarball is missing dist/index.js, dist/index.d.ts, or dist/cli.js')
+function inspectTarball(workspacePath: string): Set<string> {
+  const pack = Bun.spawnSync([
+    'npm',
+    'pack',
+    '--dry-run',
+    '--json',
+    '--workspace',
+    workspacePath,
+  ], {
+    cwd: repoRoot,
+    stdout: 'pipe',
+    stderr: 'pipe',
+  })
+  if (!pack.success) {
+    throw new Error(`npm pack verification failed for ${workspacePath}: ${pack.stderr.toString()}`)
+  }
 
-const distIndex = resolve(import.meta.dir, '../packages/bun-queue/dist/index.js')
-if (!existsSync(distIndex))
-  throw new Error('Published dist/index.js does not exist')
+  const parsed = JSON.parse(pack.stdout.toString()) as PackReport[] | Record<string, PackReport>
+  const report = Array.isArray(parsed) ? parsed[0] : Object.values(parsed)[0]
+  return new Set(report?.files?.map(file => file.path) || [])
+}
 
-const distCli = resolve(import.meta.dir, '../packages/bun-queue/dist/cli.js')
+// 1. Verify @stacksjs/bun-queue publishable tarball
+const queueFiles = inspectTarball('packages/bun-queue')
+for (const required of ['dist/index.js', 'dist/index.d.ts', 'dist/cli.js']) {
+  if (!queueFiles.has(required)) {
+    throw new Error(`@stacksjs/bun-queue tarball is missing ${required}`)
+  }
+}
+
+const distIndex = resolve(repoRoot, 'packages/bun-queue/dist/index.js')
+if (!existsSync(distIndex)) {
+  throw new Error('Published packages/bun-queue/dist/index.js does not exist')
+}
+
+const distCli = resolve(repoRoot, 'packages/bun-queue/dist/cli.js')
 const cliCheck = Bun.spawnSync(['bun', distCli, 'version'], { stdout: 'pipe', stderr: 'pipe' })
-if (!cliCheck.success || !cliCheck.stdout.toString().trim())
+if (!cliCheck.success || !cliCheck.stdout.toString().trim()) {
   throw new Error(`Published dist/cli.js failed version check: ${cliCheck.stderr.toString()}`)
+}
 
 const artifactUrl = new URL('../packages/bun-queue/dist/index.js', import.meta.url).href
 const { Queue } = await import(artifactUrl)
 
-// Always verify the bundled artifact with the in-memory driver
-const memQueue = new Queue(`published-memory-${process.pid}`, { driver: 'memory', logLevel: 'silent' })
+// 2. Verify built artifact with the in-memory driver
+const memQueue = new Queue(`published-memory-${process.pid}`, { driver: 'memory', logLevel: 'silent', stalledJobCheckInterval: 0 })
 try {
   if (!await memQueue.ping()) throw new Error('Published memory queue could not ping')
   const job = await memQueue.add({ artifact: 'published-memory' })
@@ -54,11 +68,34 @@ finally {
   await memQueue.close()
 }
 
-// Verify live Redis round-trip when REDIS_URL is configured (e.g., CI)
+// 3. Verify built artifact with on-disk SQLite persistence across reopen
+const tempDir = mkdtempSync(join(tmpdir(), 'bun-queue-verify-'))
+try {
+  const dbPath = join(tempDir, 'verify.sqlite')
+  const dbQueue1 = new Queue('published-sqlite', { driver: 'database', database: { path: dbPath }, logLevel: 'silent', stalledJobCheckInterval: 0 })
+  const added = await dbQueue1.add({ persisted: true }, { jobId: 'sqlite-persist-1' })
+  await dbQueue1.close()
+
+  const dbQueue2 = new Queue('published-sqlite', { driver: 'database', database: { path: dbPath }, logLevel: 'silent', stalledJobCheckInterval: 0 })
+  try {
+    const reloaded = await dbQueue2.getJob(added.id)
+    if (reloaded?.data?.persisted !== true) throw new Error('Published SQLite queue failed reopen persistence check')
+  }
+  finally {
+    await dbQueue2.close()
+  }
+}
+finally {
+  rmSync(tempDir, { recursive: true, force: true })
+}
+
+// 4. Verify live Redis/Valkey/Dragonfly round-trip when REDIS_URL is configured (e.g., CI)
 if (process.env.REDIS_URL) {
   const queue = new Queue(`published-contract-${process.pid}`, {
     driver: 'redis',
     redis: { url: process.env.REDIS_URL },
+    logLevel: 'silent',
+    stalledJobCheckInterval: 0,
   })
   try {
     if (!await queue.ping()) throw new Error('Published queue could not ping Redis')
@@ -75,5 +112,20 @@ if (process.env.REDIS_URL) {
   }
 }
 
+// 5. Verify @stacksjs/bun-queue-dashboard publishable tarball & compiled CLI
+const devtoolsDistCli = resolve(repoRoot, 'packages/devtools/dist/cli.js')
+if (existsSync(devtoolsDistCli)) {
+  const devtoolsFiles = inspectTarball('packages/devtools')
+  for (const required of ['dist/index.js', 'dist/index.d.ts', 'dist/cli.js', 'pages/index.stx', 'pages/dlq.stx', 'pages/schedules.stx']) {
+    if (!devtoolsFiles.has(required)) {
+      throw new Error(`@stacksjs/bun-queue-dashboard tarball is missing ${required}`)
+    }
+  }
+  const dashCliCheck = Bun.spawnSync(['bun', devtoolsDistCli, '--help'], { stdout: 'pipe', stderr: 'pipe' })
+  if (!dashCliCheck.success || !dashCliCheck.stdout.toString().includes('bun-queue dashboard')) {
+    throw new Error(`Published devtools dist/cli.js failed --help check: ${dashCliCheck.stderr.toString()}`)
+  }
+}
+
 // eslint-disable-next-line no-console
-console.log(`Publishable npm artifact includes ${packedFiles.size} files and passed round-trip verification`)
+console.log(`Publishable npm artifacts passed round-trip verification (@stacksjs/bun-queue: ${queueFiles.size} files)`)

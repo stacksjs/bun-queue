@@ -1,3 +1,4 @@
+import type { ApiStoreHandle } from './createApiStore'
 import { createApiStore } from './createApiStore'
 
-export const useStats = createApiStore<Record<string, any>>('stats', '/api/stats', {})
+export const useStats: () => ApiStoreHandle<Record<string, any>> = createApiStore<Record<string, any>>('stats', '/api/stats', {})

@@ -2,6 +2,9 @@
   "name": "@stacksjs/bun-queue-dashboard",
   "type": "module",
   "version": "0.1.10",
+  "engines": {
+    "bun": ">=1.2.0"
+  },
   "description": "A real-time monitoring dashboard for bun-queue, built with stx.",
   "author": "Chris Breuer <chris@stacksjs.org>",
   "license": "MIT",
@@ -22,7 +25,7 @@
     "job-queue"
   ],
   "bin": {
-    "bun-queue-dashboard": "./src/cli.ts"
+    "bun-queue-dashboard": "./dist/cli.js"
   },
   "exports": {
     ".": {

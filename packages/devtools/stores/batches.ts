@@ -1,3 +1,4 @@
+import type { ApiStoreHandle } from './createApiStore'
 import { createApiStore } from './createApiStore'
 
-export const useBatches = createApiStore<any[]>('batches', '/api/batches', [])
+export const useBatches: () => ApiStoreHandle<any[]> = createApiStore<any[]>('batches', '/api/batches', [])

@@ -1,3 +1,4 @@
+import type { ApiStoreHandle } from './createApiStore'
 import { createApiStore } from './createApiStore'
 
-export const useJobs = createApiStore<any[]>('jobs', '/api/jobs', [])
+export const useJobs: () => ApiStoreHandle<any[]> = createApiStore<any[]>('jobs', '/api/jobs', [])
