@@ -127,28 +127,65 @@ export class CleanupService {
     fromTimer: boolean,
   ): Promise<void> {
     const listKey = this.queue.getKey(status)
-    const total = Number(await this.queue.redisClient.send('LLEN', [listKey])) || 0
-    if (total === 0) return
+    const rawIds = await this.queue.redisClient.send('LRANGE', [listKey, '0', '-1']) as string[]
+    if (!rawIds || rawIds.length === 0) return
 
+    // Deduplicate snapshot IDs so concurrent list mutations never cause pagination drift or duplicate work
+    const uniqueIds = Array.from(new Set(rawIds))
     const now = Date.now()
-    const pageSize = 200
+    const chunkSize = 50
     const evictableMeta: Array<{ id: string, refTime: number }> = []
     const idsToRemove = new Set<string>()
 
-    // Scan list in bounded windows instead of hydrating every job hash into memory simultaneously
-    for (let offset = 0; offset < total; offset += pageSize) {
+    // Fetch only metadata fields via HMGET (avoiding hydrating full job payloads/data)
+    for (let i = 0; i < uniqueIds.length; i += chunkSize) {
       if (fromTimer && this.stopped) return
-      const jobs = await this.queue.getJobs(status, offset, offset + pageSize - 1)
-      if (jobs.length === 0) break
+      const slice = uniqueIds.slice(i, i + chunkSize)
+      const metaRows = await Promise.all(
+        slice.map(id =>
+          this.queue.redisClient.send('HMGET', [
+            this.queue.getJobKey(id),
+            'opts',
+            'finishedOn',
+            'timestamp',
+          ]) as Promise<Array<string | null>>,
+        ),
+      )
 
-      for (const job of jobs) {
-        if (job.opts.keepJobs) continue
-        const refTime = job.finishedOn ?? job.timestamp
+      for (let j = 0; j < slice.length; j++) {
+        const jobId = slice[j]
+        const row = metaRows[j]
+        const optsRaw = Array.isArray(row) ? row[0] : null
+        const finishedOnRaw = Array.isArray(row) ? row[1] : null
+        const timestampRaw = Array.isArray(row) ? row[2] : null
+
+        // Missing hash -> orphan ID in list; remove it
+        if (optsRaw === null && finishedOnRaw === null && timestampRaw === null) {
+          idsToRemove.add(jobId)
+          continue
+        }
+
+        let keepJobs = false
+        if (optsRaw) {
+          try {
+            const parsedOpts = JSON.parse(optsRaw)
+            keepJobs = Boolean(parsedOpts?.keepJobs)
+          }
+          catch {
+            keepJobs = false
+          }
+        }
+        if (keepJobs) continue
+
+        const finishedOn = finishedOnRaw ? Number.parseInt(finishedOnRaw, 10) : 0
+        const timestamp = timestampRaw ? Number.parseInt(timestampRaw, 10) : 0
+        const refTime = finishedOn || timestamp
+
         if (refTime && now - refTime > maxLifetimeMs) {
-          idsToRemove.add(job.id)
+          idsToRemove.add(jobId)
         }
         else {
-          evictableMeta.push({ id: job.id, refTime })
+          evictableMeta.push({ id: jobId, refTime })
         }
       }
     }
@@ -166,11 +203,10 @@ export class CleanupService {
 
     this.logger.info(`Removing ${idsToRemove.size} ${status} jobs from queue ${this.queue.name}`)
     const toDelete = Array.from(idsToRemove)
-    const chunkSize = 50
     for (let i = 0; i < toDelete.length; i += chunkSize) {
       if (fromTimer && this.stopped) break
       const chunk = toDelete.slice(i, i + chunkSize)
-      await Promise.all(chunk.map(jobId => this.queue.removeJob(jobId)))
+      await this.queue.bulkRemove(chunk)
     }
   }
 }

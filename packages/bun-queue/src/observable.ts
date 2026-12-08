@@ -20,6 +20,7 @@ export class QueueObservable {
   private readonly generations = new Map<string, number>()
   private readonly timers = new Map<string, ReturnType<typeof setTimeout>>()
   private readonly queues = new Map<string, Queue>()
+  private readonly registeredQueueNames = new Set<string>()
   private readonly logger = createLogger('observable')
 
   constructor(prefix: string, redisClient: RedisClient)
@@ -93,6 +94,7 @@ export class QueueObservable {
   registerQueues(queues: Queue[]): void {
     for (const queue of queues) {
       this.queues.set(queue.name, queue)
+      this.registeredQueueNames.add(queue.name)
     }
   }
 
@@ -119,15 +121,22 @@ export class QueueObservable {
     const nextGen = (this.generations.get(observableId) ?? 0) + 1
     this.generations.set(observableId, nextGen)
 
-    await this.redisClient.send('HSET', [this.getObservableKey(observableId), 'running', 'true'])
+    try {
+      await this.redisClient.send('HSET', [this.getObservableKey(observableId), 'running', 'true'])
 
-    for (const queueName of observable.queues) {
-      const queue = this.queues.get(queueName)
-      queue?.events.emitObservableStarted(observableId)
+      for (const queueName of observable.queues) {
+        const queue = this.queues.get(queueName)
+        queue?.events.emitObservableStarted(observableId)
+      }
+
+      this.startMonitoring(observableId, nextGen)
+      this.logger.info(`Started observable ${observableId}`)
     }
-
-    this.startMonitoring(observableId, nextGen)
-    this.logger.info(`Started observable ${observableId}`)
+    catch (err) {
+      observable.running = false
+      this.generations.set(observableId, nextGen + 1)
+      throw err
+    }
   }
 
   /**
@@ -181,13 +190,13 @@ export class QueueObservable {
     ])
     await this.redisClient.send('SREM', [this.getObservablesSetKey(), observableId])
 
-    // Prune unreferenced queues from local map
+    // Prune unreferenced queues from local map, preserving queues registered via registerQueues()
     const referenced = new Set<string>()
     for (const obs of this.observables.values()) {
       for (const qName of obs.queues) referenced.add(qName)
     }
     for (const qName of Array.from(this.queues.keys())) {
-      if (!referenced.has(qName)) {
+      if (!referenced.has(qName) && !this.registeredQueueNames.has(qName)) {
         this.queues.delete(qName)
       }
     }
@@ -307,6 +316,7 @@ export class QueueObservable {
     }
     this.timers.clear()
     this.queues.clear()
+    this.registeredQueueNames.clear()
     this.logger.info('Closed all observables')
   }
 

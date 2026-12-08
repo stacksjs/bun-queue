@@ -11,6 +11,7 @@ export class BatchProcessor<T = any> {
   private readonly redisClient: RedisClient
   private readonly logger = createLogger('batch')
   private readonly defaultTtlSeconds: number
+  private readonly activeControllers = new Map<string, AbortController>()
 
   constructor(queue: Queue<T>, options: { ttlSeconds?: number } = {}) {
     this.queue = queue
@@ -39,9 +40,14 @@ export class BatchProcessor<T = any> {
       // Strip any top-level jobId so individual batch jobs never collide on the same key
       const { jobId: _ignoredJobId, batchSize: _bs, processTimeout: _pt, ...perJobOpts } = opts
 
-      for (const jobData of jobsData) {
-        const job = await this.queue.addBatchJob(jobData, perJobOpts)
-        createdJobs.push(job)
+      // Create batch jobs in bounded parallel chunks while preserving exact input order
+      const createChunkSize = 25
+      for (let i = 0; i < jobsData.length; i += createChunkSize) {
+        const slice = jobsData.slice(i, i + createChunkSize)
+        const batchChunk = await Promise.all(
+          slice.map(jobData => this.queue.addBatchJob(jobData, perJobOpts)),
+        )
+        createdJobs.push(...batchChunk)
       }
 
       const jobIds = createdJobs.map(j => j.id)
@@ -69,9 +75,19 @@ export class BatchProcessor<T = any> {
       await this.redisClient.send('SADD', [this.getBatchesSetKey(), batchId])
 
       if (this.defaultTtlSeconds > 0) {
-        await this.redisClient.send('EXPIRE', [batchKey, this.defaultTtlSeconds.toString()])
+        const ttlStr = Math.ceil(this.defaultTtlSeconds).toString()
+        await this.redisClient.send('EXPIRE', [batchKey, ttlStr])
         if (jobIds.length > 0) {
-          await this.redisClient.send('EXPIRE', [batchJobsKey, this.defaultTtlSeconds.toString()])
+          await this.redisClient.send('EXPIRE', [batchJobsKey, ttlStr])
+          // Expire individual batch job hashes along with the batch so they never leak indefinitely
+          const expireChunkSize = 50
+          for (let i = 0; i < jobIds.length; i += expireChunkSize) {
+            await Promise.all(
+              jobIds.slice(i, i + expireChunkSize).map(id =>
+                this.redisClient.send('EXPIRE', [this.queue.getJobKey(id), ttlStr]),
+              ),
+            )
+          }
         }
       }
 
@@ -99,12 +115,12 @@ export class BatchProcessor<T = any> {
   }
 
   /**
-   * Atomically claim and process a batch (honoring `batchSize` chunking and `processTimeout`
-   * with cooperative cancellation of remaining chunks on timeout).
+   * Atomically claim and process a batch (honoring `batchSize` chunking, `processTimeout`,
+   * cooperative `AbortSignal` cancellation, and preserving already-completed chunks on failure).
    */
   async processBatch<R = any>(
     batchId: string,
-    handler: (jobs: Job<T>[]) => Promise<R[]>,
+    handler: (jobs: Job<T>[], signal?: AbortSignal) => Promise<R[]>,
   ): Promise<R[]> {
     await this.queue.ensureReady()
     const batchKey = this.getBatchKey(batchId)
@@ -125,8 +141,9 @@ export class BatchProcessor<T = any> {
       throw new Error(`Batch ${batchId} cannot be processed from status "${existing.status}"`)
     }
 
+    // Hydrate once (getBatch already loads ordered jobs — no duplicate hydration!)
     const batch = await this.getBatch(batchId)
-    const jobs = await this.getBatchJobs(batchId)
+    const jobs = (batch?.jobs ?? []) as Job<T>[]
 
     // Empty batch completes cleanly instead of staying stuck in 'active'
     if (jobs.length === 0) {
@@ -151,15 +168,31 @@ export class BatchProcessor<T = any> {
       ? batch.opts.processTimeout
       : undefined
 
-    let timedOut = false
+    const controller = new AbortController()
+    this.activeControllers.set(batchId, controller)
+    let cancelledReason: string | null = null
+    const completedJobIds = new Set<string>()
+
     const runHandler = async (): Promise<R[]> => {
       const allResults: R[] = []
       for (let i = 0; i < jobs.length; i += chunkSize) {
-        if (timedOut) break
+        if (controller.signal.aborted) {
+          throw new Error(cancelledReason || `Batch ${batchId} cancelled`)
+        }
         const chunk = jobs.slice(i, i + chunkSize)
-        const chunkResults = await handler(chunk)
-        if (timedOut) break
-        allResults.push(...(Array.isArray(chunkResults) ? chunkResults : []))
+        const chunkResults = await handler(chunk, controller.signal)
+        if (controller.signal.aborted) {
+          throw new Error(cancelledReason || `Batch ${batchId} cancelled`)
+        }
+
+        const normalizedResults = Array.isArray(chunkResults) ? chunkResults : []
+        allResults.push(...normalizedResults)
+
+        // Immediately mark completed jobs in this chunk so partial failures preserve prior successes
+        for (let j = 0; j < chunk.length; j++) {
+          await chunk[j].moveToCompleted(normalizedResults[j] ?? null).catch(() => {})
+          completedJobIds.add(chunk[j].id)
+        }
 
         const progress = Math.min(100, Math.round(((i + chunk.length) / jobs.length) * 100))
         await this.setBatchProgress(batchId, progress)
@@ -171,37 +204,54 @@ export class BatchProcessor<T = any> {
     let timeoutHandle: ReturnType<typeof setTimeout> | null = null
 
     try {
+      const abortPromise = new Promise<never>((_, reject) => {
+        const onAbort = () => {
+          const reason = controller.signal.reason instanceof Error
+            ? controller.signal.reason
+            : new Error(typeof controller.signal.reason === 'string' ? controller.signal.reason : (cancelledReason || `Batch ${batchId} cancelled`))
+          reject(reason)
+        }
+        if (controller.signal.aborted) {
+          onAbort()
+          return
+        }
+        controller.signal.addEventListener('abort', onAbort, { once: true })
+      })
+
       if (timeoutMs !== undefined) {
-        const timeoutPromise = new Promise<never>((_, reject) => {
-          timeoutHandle = setTimeout(() => {
-            timedOut = true
-            reject(new Error(`Batch ${batchId} timed out after ${timeoutMs}ms`))
-          }, timeoutMs)
-          if (typeof timeoutHandle.unref === 'function') timeoutHandle.unref()
-        })
-        results = await Promise.race([runHandler(), timeoutPromise])
+        timeoutHandle = setTimeout(() => {
+          cancelledReason = `Batch ${batchId} timed out after ${timeoutMs}ms`
+          controller.abort(new Error(cancelledReason))
+        }, timeoutMs)
+        if (typeof timeoutHandle.unref === 'function') timeoutHandle.unref()
       }
-      else {
-        results = await runHandler()
-      }
+
+      results = await Promise.race([runHandler(), abortPromise])
     }
     catch (rawError) {
-      timedOut = true
       const error = toError(rawError)
+      if (!controller.signal.aborted) {
+        controller.abort(error)
+      }
       const finishedAt = Date.now()
+      const currentStatus = await this.redisClient.send('HGET', [batchKey, 'status'])
+      const terminalStatus = currentStatus === 'cancelled' ? 'cancelled' : 'failed'
 
       await this.redisClient.send('HSET', [
         batchKey,
         'status',
-        'failed',
+        terminalStatus,
         'finishedAt',
         finishedAt.toString(),
         'error',
         error.message,
       ])
 
+      // Only fail jobs that did NOT already complete in an earlier successful chunk
       for (const job of jobs) {
-        await job.moveToFailed(error).catch(() => {})
+        if (!completedJobIds.has(job.id)) {
+          await job.moveToFailed(error).catch(() => {})
+        }
       }
 
       this.queue.events.emitBatchFailed(batchId, [error])
@@ -209,6 +259,9 @@ export class BatchProcessor<T = any> {
     }
     finally {
       if (timeoutHandle) clearTimeout(timeoutHandle)
+      if (this.activeControllers.get(batchId) === controller) {
+        this.activeControllers.delete(batchId)
+      }
     }
 
     const finishedAt = Date.now()
@@ -222,12 +275,37 @@ export class BatchProcessor<T = any> {
       finishedAt.toString(),
     ])
 
-    for (let i = 0; i < jobs.length; i++) {
-      await jobs[i].moveToCompleted(results[i] ?? null).catch(() => {})
-    }
-
     this.queue.events.emitBatchCompleted(batchId, results)
     return results
+  }
+
+  /**
+   * Cancel a waiting or actively processing batch and abort its in-flight `AbortSignal`.
+   */
+  async cancelBatch(batchId: string, reason = 'Batch cancelled'): Promise<boolean> {
+    const batchKey = this.getBatchKey(batchId)
+    const status = await this.redisClient.send('HGET', [batchKey, 'status'])
+    if (!status || status === 'completed' || status === 'failed' || status === 'cancelled') {
+      return false
+    }
+
+    await this.redisClient.send('HSET', [
+      batchKey,
+      'status',
+      'cancelled',
+      'finishedAt',
+      Date.now().toString(),
+      'error',
+      reason,
+    ])
+
+    const controller = this.activeControllers.get(batchId)
+    if (controller && !controller.signal.aborted) {
+      controller.abort(new Error(reason))
+    }
+
+    this.logger.info(`Cancelled batch ${batchId}: ${reason}`)
+    return true
   }
 
   /**
@@ -271,7 +349,7 @@ export class BatchProcessor<T = any> {
       jobs,
       opts,
       timestamp: Number.parseInt(batchData.timestamp || '0', 10) || 0,
-      status: (batchData.status as JobStatus) || 'waiting',
+      status: (batchData.status as Batch<T>['status']) || 'waiting',
       processingAt: batchData.processingAt ? Number.parseInt(batchData.processingAt, 10) : undefined,
       finishedAt: batchData.finishedAt ? Number.parseInt(batchData.finishedAt, 10) : undefined,
       progress: batchData.progress !== undefined ? Number.parseInt(batchData.progress, 10) || 0 : undefined,

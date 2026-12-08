@@ -635,7 +635,8 @@ export class CronScheduler {
     catch {
       persistedOpts = {}
     }
-    const job = await this.queue.add(data, persistedOpts)
+    const { delay: _ignoredDelay, repeat: _ignoredRepeat, jobId: _ignoredJobId, ...cleanOpts } = persistedOpts
+    const job = await this.queue.add(data, { ...cleanOpts, delay: 0 })
     return job.id
   }
 

@@ -252,7 +252,7 @@ export interface Batch<T = any> {
   jobs: Job<T>[]
   opts: BatchOptions
   timestamp: number
-  status: JobStatus
+  status: JobStatus | 'cancelled'
   processingAt?: number
   finishedAt?: number
   progress?: number

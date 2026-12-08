@@ -14,10 +14,17 @@ export interface FailedJob {
   options?: JobOptions
 }
 
+export interface FailedJobListOptions {
+  limit?: number
+  offset?: number
+}
+
 export interface FailedJobProvider {
   log: (connection: string, queue: string, payload: string, exception: Error, options?: JobOptions) => Promise<string>
-  all: () => Promise<FailedJob[]>
+  all: (options?: FailedJobListOptions) => Promise<FailedJob[]>
   find: (id: string) => Promise<FailedJob | null>
+  claim?: (id: string) => Promise<FailedJob | null>
+  restore?: (job: FailedJob) => Promise<void>
   forget: (id: string) => Promise<boolean>
   flush: (hours?: number) => Promise<void>
   prune: (hours: number) => Promise<number>
@@ -120,8 +127,16 @@ export class RedisFailedJobProvider implements FailedJobProvider {
     return id
   }
 
-  async all(): Promise<FailedJob[]> {
-    const ids = await this.client.send('ZRANGE', [this.indexKey(), '0', '-1']) as string[]
+  async all(options?: FailedJobListOptions): Promise<FailedJob[]> {
+    const offset = options?.offset !== undefined && Number.isFinite(options.offset)
+      ? Math.max(0, Math.floor(options.offset))
+      : 0
+    const end = options?.limit !== undefined && Number.isFinite(options.limit)
+      ? (Math.floor(options.limit) <= 0 ? -2 : offset + Math.floor(options.limit) - 1)
+      : -1
+    if (end === -2) return []
+
+    const ids = await this.client.send('ZRANGE', [this.indexKey(), String(offset), String(end)]) as string[]
     if (!ids || ids.length === 0) return []
 
     const out: FailedJob[] = []
@@ -133,6 +148,45 @@ export class RedisFailedJobProvider implements FailedJobProvider {
       }
     }
     return out
+  }
+
+  /**
+   * Atomically claim and remove a failed job so concurrent retry() callers cannot duplicate it.
+   */
+  async claim(id: string): Promise<FailedJob | null> {
+    const removedIdx = Number(await this.client.send('ZREM', [this.indexKey(), id]))
+    if (removedIdx === 0) {
+      return null
+    }
+    const job = await this.find(id)
+    await this.client.send('DEL', [this.itemKey(id)])
+    return job
+  }
+
+  /**
+   * Restore a previously claimed failed job on retry rollback (zero data loss).
+   */
+  async restore(job: FailedJob): Promise<void> {
+    const failedAtMs = job.failed_at instanceof Date ? job.failed_at.getTime() : Date.now()
+    const fields: string[] = [
+      'id',
+      job.id,
+      'connection',
+      job.connection,
+      'queue',
+      job.queue,
+      'payload',
+      job.payload,
+      'exception',
+      job.exception,
+      'failed_at',
+      String(failedAtMs),
+    ]
+    if (job.options) {
+      fields.push('options', JSON.stringify(job.options))
+    }
+    await this.client.send('HSET', [this.itemKey(job.id), ...fields])
+    await this.client.send('ZADD', [this.indexKey(), String(failedAtMs), job.id])
   }
 
   async find(id: string): Promise<FailedJob | null> {
@@ -164,14 +218,24 @@ export class RedisFailedJobProvider implements FailedJobProvider {
       return
     }
 
-    const ids = await this.client.send('ZRANGE', [this.indexKey(), '0', '-1']) as string[]
-    if (ids && ids.length > 0) {
-      const chunkSize = 200
-      for (let i = 0; i < ids.length; i += chunkSize) {
-        await this.client.send('DEL', ids.slice(i, i + chunkSize).map(id => this.itemKey(id)))
-      }
+    // Drain in bounded batches up to flush-start timestamp so concurrently logged failures are not dropped
+    const cutoff = Date.now()
+    const chunkSize = 200
+    while (true) {
+      const batch = await this.client.send('ZRANGEBYSCORE', [
+        this.indexKey(),
+        '-inf',
+        String(cutoff),
+        'LIMIT',
+        '0',
+        String(chunkSize),
+      ]) as string[]
+      if (!batch || batch.length === 0) break
+
+      await this.client.send('ZREM', [this.indexKey(), ...batch])
+      await this.client.send('DEL', batch.map(id => this.itemKey(id)))
+      if (batch.length < chunkSize) break
     }
-    await this.client.send('DEL', [this.indexKey()])
   }
 
   async prune(hours: number): Promise<number> {
@@ -275,10 +339,22 @@ export class DatabaseFailedJobProvider implements FailedJobProvider {
     return id
   }
 
-  async all(): Promise<FailedJob[]> {
-    const rows = this.db.query(
-      `SELECT id, connection, queue, payload, exception, options, failed_at FROM ${this.table} ORDER BY failed_at ASC`,
-    ).all() as Array<{ id: string, connection: string, queue: string, payload: string, exception: string, options: string | null, failed_at: number }>
+  async all(options?: FailedJobListOptions): Promise<FailedJob[]> {
+    const hasLimit = options?.limit !== undefined && Number.isFinite(options.limit)
+    const limit = hasLimit ? Math.max(0, Math.floor(options!.limit!)) : -1
+    const offset = options?.offset !== undefined && Number.isFinite(options.offset)
+      ? Math.max(0, Math.floor(options.offset))
+      : 0
+
+    if (limit === 0) return []
+
+    const rows = (hasLimit || offset > 0)
+      ? this.db.query(
+          `SELECT id, connection, queue, payload, exception, options, failed_at FROM ${this.table} ORDER BY failed_at ASC LIMIT ? OFFSET ?`,
+        ).all(limit, offset) as Array<{ id: string, connection: string, queue: string, payload: string, exception: string, options: string | null, failed_at: number }>
+      : this.db.query(
+          `SELECT id, connection, queue, payload, exception, options, failed_at FROM ${this.table} ORDER BY failed_at ASC`,
+        ).all() as Array<{ id: string, connection: string, queue: string, payload: string, exception: string, options: string | null, failed_at: number }>
 
     return rows.map(row => ({
       id: row.id,
@@ -289,6 +365,56 @@ export class DatabaseFailedJobProvider implements FailedJobProvider {
       options: parseOptionalJobOptions(row.options),
       failed_at: new Date(row.failed_at),
     }))
+  }
+
+  /**
+   * Atomically claim and remove a failed job inside a write transaction.
+   */
+  async claim(id: string): Promise<FailedJob | null> {
+    this.db.run('BEGIN IMMEDIATE')
+    try {
+      const row = this.db.query(
+        `SELECT id, connection, queue, payload, exception, options, failed_at FROM ${this.table} WHERE id = ?`,
+      ).get(id) as { id: string, connection: string, queue: string, payload: string, exception: string, options: string | null, failed_at: number } | null
+
+      if (!row) {
+        this.db.run('COMMIT')
+        return null
+      }
+
+      this.db.query(`DELETE FROM ${this.table} WHERE id = ?`).run(id)
+      this.db.run('COMMIT')
+
+      return {
+        id: row.id,
+        connection: row.connection,
+        queue: row.queue,
+        payload: row.payload,
+        exception: row.exception,
+        options: parseOptionalJobOptions(row.options),
+        failed_at: new Date(row.failed_at),
+      }
+    }
+    catch (err) {
+      try {
+        this.db.run('ROLLBACK')
+      }
+      catch {
+        // Ignore rollback error
+      }
+      throw err
+    }
+  }
+
+  /**
+   * Restore a previously claimed failed job on retry rollback.
+   */
+  async restore(job: FailedJob): Promise<void> {
+    const failedAtMs = job.failed_at instanceof Date ? job.failed_at.getTime() : Date.now()
+    const optionsJson = job.options ? JSON.stringify(job.options) : null
+    this.db.query(
+      `INSERT OR REPLACE INTO ${this.table} (id, connection, queue, payload, exception, options, failed_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    ).run(job.id, job.connection, job.queue, job.payload, job.exception, optionsJson, failedAtMs)
   }
 
   async find(id: string): Promise<FailedJob | null> {

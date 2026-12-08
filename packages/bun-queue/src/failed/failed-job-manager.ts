@@ -2,7 +2,7 @@ import type { RedisClient } from 'bun'
 import type { Database } from 'bun:sqlite'
 import type { QueueManager } from '../queue-manager'
 import type { JobOptions, QueueConfig, QueueDriverName } from '../types'
-import type { FailedJob, FailedJobProvider } from './failed-job-provider'
+import type { FailedJob, FailedJobListOptions, FailedJobProvider } from './failed-job-provider'
 import { createLogger } from '../logger'
 import { getQueueManager } from '../queue-manager'
 import { toError } from '../utils'
@@ -26,6 +26,9 @@ export class FailedJobManager {
 
   constructor(driver: QueueDriverName = 'redis', options: FailedJobManagerOptions = {}) {
     this.queueManager = options.queueManager
+    if (options.queueConfig?.logLevel) {
+      this.logger.setLevel(options.queueConfig.logLevel)
+    }
     switch (driver) {
       case 'redis':
       case 'dragonfly':
@@ -62,8 +65,8 @@ export class FailedJobManager {
     return this.provider.log(connection, queue, payload, exception, options)
   }
 
-  async all(): Promise<FailedJob[]> {
-    return this.provider.all()
+  async all(options?: FailedJobListOptions): Promise<FailedJob[]> {
+    return this.provider.all(options)
   }
 
   async find(id: string): Promise<FailedJob | null> {
@@ -71,11 +74,14 @@ export class FailedJobManager {
   }
 
   /**
-   * Re-enqueue a failed job (preserving saved `JobOptions`) onto its original
-   * connection/queue BEFORE removing its failed-job record.
+   * Atomically claim and re-enqueue a failed job (preserving saved `JobOptions` while stripping
+   * stale `jobId`, `delay`, `dependsOn`, and `repeat`). Restores the record if enqueue fails.
    */
   async retry(id: string, managerOverride?: QueueManager): Promise<boolean> {
-    const failedJob = await this.find(id)
+    const claimed = typeof this.provider.claim === 'function'
+    const failedJob = claimed
+      ? await this.provider.claim!(id)
+      : await this.find(id)
     if (!failedJob) {
       return false
     }
@@ -86,16 +92,29 @@ export class FailedJobManager {
       const targetConnection = failedJob.connection || manager.getDefaultConnection()
       const targetQueue = manager.connection(targetConnection).queue(failedJob.queue || 'default')
 
-      const retryOpts: JobOptions | undefined = failedJob.options
-        ? { ...failedJob.options, jobId: undefined, delay: undefined }
-        : undefined
+      let retryOpts: JobOptions | undefined
+      if (failedJob.options) {
+        const {
+          jobId: _ignoredJobId,
+          delay: _ignoredDelay,
+          dependsOn: _ignoredDeps,
+          repeat: _ignoredRepeat,
+          ...cleanOpts
+        } = failedJob.options
+        retryOpts = cleanOpts
+      }
 
       this.logger.info(`Retrying failed job ${id} on ${targetConnection}:${failedJob.queue}`)
       await targetQueue.add(payload, retryOpts)
-      await this.provider.forget(id)
+      if (!claimed) {
+        await this.provider.forget(id)
+      }
       return true
     }
     catch (error) {
+      if (claimed && typeof this.provider.restore === 'function') {
+        await this.provider.restore(failedJob).catch(() => {})
+      }
       this.logger.error(`Failed to retry job ${id}: ${toError(error).message}`)
       return false
     }

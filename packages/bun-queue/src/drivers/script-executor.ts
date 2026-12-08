@@ -922,5 +922,21 @@ export function executeBundledScriptSync(
 
       return [1, processedJobs, failedJobs, totalJobs, status, finishedAt, nextSpec]
     }
+
+    case 'dlqPushWithCap': {
+      const [listKey] = keys
+      const [jobId, capStr] = args
+      const cap = Math.floor(Number(capStr) || 0)
+      ops.lrem(listKey, 0, jobId)
+      ops.lpush(listKey, jobId)
+      if (cap > 0) {
+        const evicted = ops.lrange(listKey, cap, -1)
+        if (evicted.length > 0) {
+          ops.ltrim(listKey, 0, cap - 1)
+          return evicted
+        }
+      }
+      return []
+    }
   }
 }

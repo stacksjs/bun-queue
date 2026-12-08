@@ -80,6 +80,10 @@ export class QueueManager {
       failed: config?.failed,
       batching: config?.batching,
     }
+    const defaultConn = this.config.connections?.[this.config.default || 'redis']
+    if (defaultConn?.logLevel) {
+      this.logger.setLevel(defaultConn.logLevel)
+    }
   }
 
   getConfig(): QueueManagerConfig {

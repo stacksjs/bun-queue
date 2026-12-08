@@ -76,6 +76,8 @@ export class Metrics {
   private waitSamples: number[] = []
   private intervalLatencySum = 0
   private intervalLatencyCount = 0
+  private totalDurationSum = 0
+  private totalDurationCount = 0
 
   private metrics: MetricsData = {
     completed: [],
@@ -140,6 +142,8 @@ export class Metrics {
     this.waitSamples = []
     this.intervalLatencySum = 0
     this.intervalLatencyCount = 0
+    this.totalDurationSum = 0
+    this.totalDurationCount = 0
     this.metrics = {
       completed: [],
       failed: [],
@@ -269,6 +273,8 @@ export class Metrics {
     }
     this.intervalLatencySum += durationMs
     this.intervalLatencyCount += 1
+    this.totalDurationSum += durationMs
+    this.totalDurationCount += 1
   }
 
   private recordWaitSample(waitMs: number): void {
@@ -310,40 +316,73 @@ export class Metrics {
   }
 
   /**
-   * Export current queue metrics in Prometheus text exposition format (0.0.4).
+   * Persist the latest metrics snapshot to Redis so external processes/dashboards can read it.
+   */
+  async persistToRedis(ttlSeconds = 3600): Promise<void> {
+    const snap = await this.getMetrics()
+    const key = `${this.queue.keyPrefix}:metrics:snapshot`
+    const payload = JSON.stringify(snap)
+    if (ttlSeconds > 0) {
+      await this.queue.redisClient.send('SET', [key, payload, 'EX', Math.ceil(ttlSeconds).toString()])
+    }
+    else {
+      await this.queue.redisClient.send('SET', [key, payload])
+    }
+  }
+
+  /**
+   * Load the last persisted metrics snapshot from Redis.
+   */
+  async loadFromRedis(): Promise<MetricsData | null> {
+    const key = `${this.queue.keyPrefix}:metrics:snapshot`
+    const raw = await this.queue.redisClient.get(key)
+    if (!raw) return null
+    try {
+      return JSON.parse(raw) as MetricsData
+    }
+    catch {
+      return null
+    }
+  }
+
+  /**
+   * Export current queue metrics in Prometheus text exposition format (0.0.4)
+   * without mutating the periodic time-series history buffer.
    */
   async toPrometheus(metricPrefix = 'bun_queue'): Promise<string> {
-    const snap = await this.getMetrics({ refresh: true })
+    const counts = await this.queue.getJobCounts()
+    const processingTime = computeLatencyStats(this.processingSamples)
     const qLabel = `queue="${escapePrometheusLabel(this.queue.name)}"`
-    const latest = (arr: number[]): number => arr[0] ?? 0
+    const durationSum = Math.round(this.totalDurationSum * 100) / 100
     const lines = [
       `# HELP ${metricPrefix}_jobs_waiting Number of waiting jobs in the queue.`,
       `# TYPE ${metricPrefix}_jobs_waiting gauge`,
-      `${metricPrefix}_jobs_waiting{${qLabel}} ${latest(snap.waiting)}`,
+      `${metricPrefix}_jobs_waiting{${qLabel}} ${counts.waiting}`,
       `# HELP ${metricPrefix}_jobs_active Number of active jobs in the queue.`,
       `# TYPE ${metricPrefix}_jobs_active gauge`,
-      `${metricPrefix}_jobs_active{${qLabel}} ${latest(snap.active)}`,
+      `${metricPrefix}_jobs_active{${qLabel}} ${counts.active}`,
       `# HELP ${metricPrefix}_jobs_delayed Number of delayed jobs in the queue.`,
       `# TYPE ${metricPrefix}_jobs_delayed gauge`,
-      `${metricPrefix}_jobs_delayed{${qLabel}} ${latest(snap.delayed)}`,
+      `${metricPrefix}_jobs_delayed{${qLabel}} ${counts.delayed}`,
       `# HELP ${metricPrefix}_jobs_completed_total Total completed jobs observed.`,
       `# TYPE ${metricPrefix}_jobs_completed_total counter`,
-      `${metricPrefix}_jobs_completed_total{${qLabel}} ${Math.max(snap.totalCompleted, latest(snap.completed))}`,
+      `${metricPrefix}_jobs_completed_total{${qLabel}} ${Math.max(this.metrics.totalCompleted, counts.completed)}`,
       `# HELP ${metricPrefix}_jobs_failed_total Total failed jobs observed.`,
       `# TYPE ${metricPrefix}_jobs_failed_total counter`,
-      `${metricPrefix}_jobs_failed_total{${qLabel}} ${Math.max(snap.totalFailed, latest(snap.failed))}`,
+      `${metricPrefix}_jobs_failed_total{${qLabel}} ${Math.max(this.metrics.totalFailed, counts.failed)}`,
       `# HELP ${metricPrefix}_jobs_added_total Total jobs added by this process.`,
       `# TYPE ${metricPrefix}_jobs_added_total counter`,
-      `${metricPrefix}_jobs_added_total{${qLabel}} ${snap.added}`,
+      `${metricPrefix}_jobs_added_total{${qLabel}} ${this.metrics.added}`,
       `# HELP ${metricPrefix}_processed_rate_per_minute Delta jobs processed per minute.`,
       `# TYPE ${metricPrefix}_processed_rate_per_minute gauge`,
-      `${metricPrefix}_processed_rate_per_minute{${qLabel}} ${snap.processedRate}`,
+      `${metricPrefix}_processed_rate_per_minute{${qLabel}} ${this.metrics.processedRate}`,
       `# HELP ${metricPrefix}_job_duration_ms Job processing duration quantiles in milliseconds.`,
       `# TYPE ${metricPrefix}_job_duration_ms summary`,
-      `${metricPrefix}_job_duration_ms{${qLabel},quantile="0.5"} ${snap.processingTime.p50}`,
-      `${metricPrefix}_job_duration_ms{${qLabel},quantile="0.95"} ${snap.processingTime.p95}`,
-      `${metricPrefix}_job_duration_ms{${qLabel},quantile="0.99"} ${snap.processingTime.p99}`,
-      `${metricPrefix}_job_duration_ms_count{${qLabel}} ${snap.processingTime.count}`,
+      `${metricPrefix}_job_duration_ms{${qLabel},quantile="0.5"} ${processingTime.p50}`,
+      `${metricPrefix}_job_duration_ms{${qLabel},quantile="0.95"} ${processingTime.p95}`,
+      `${metricPrefix}_job_duration_ms{${qLabel},quantile="0.99"} ${processingTime.p99}`,
+      `${metricPrefix}_job_duration_ms_sum{${qLabel}} ${durationSum}`,
+      `${metricPrefix}_job_duration_ms_count{${qLabel}} ${this.totalDurationCount}`,
     ]
     return `${lines.join('\n')}\n`
   }

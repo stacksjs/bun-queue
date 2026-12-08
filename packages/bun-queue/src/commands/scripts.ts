@@ -37,6 +37,7 @@ export type ScriptName =
   | 'middlewareRateLimit'
   | 'batchClaim'
   | 'dlqClearBatch'
+  | 'dlqPushWithCap'
   | 'groupRemoveQueue'
   | 'startJob'
   | 'drainBatch'
@@ -1497,6 +1498,33 @@ if status ~= 'cancelled' and finishedAt == '' then
 end
 
 return { 1, processedJobs, failedJobs, totalJobs, status, finishedAt, nextSpec }
+`.trim(),
+  },
+
+  /**
+   * Atomically deduplicate, push a jobId to a DLQ list, and enforce optional maxSize cap,
+   * returning any evicted jobIds so the caller can delete their hashes cleanly.
+   * KEYS[1] = dlq list key
+   * ARGV[1] = jobId
+   * ARGV[2] = maxSize (0 = unbounded)
+   * Returns: array of evicted jobIds
+   */
+  dlqPushWithCap: {
+    name: 'dlqPushWithCap',
+    numberOfKeys: 1,
+    lua: `
+local jobId = ARGV[1]
+local cap = math.floor(tonumber(ARGV[2]) or 0)
+redis.call('LREM', KEYS[1], 0, jobId)
+redis.call('LPUSH', KEYS[1], jobId)
+if cap > 0 then
+  local evicted = redis.call('LRANGE', KEYS[1], cap, -1)
+  if #evicted > 0 then
+    redis.call('LTRIM', KEYS[1], 0, cap - 1)
+    return evicted
+  end
+end
+return {}
 `.trim(),
   },
 }

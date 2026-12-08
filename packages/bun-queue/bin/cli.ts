@@ -1,15 +1,26 @@
 #!/usr/bin/env bun
 /* eslint-disable no-console */
-import type { JobStatus, LogLevel, QueueConfig, QueueDriverName } from '../src'
+import type { JobOptions, JobStatus, LogFormat, LogLevel, QueueConfig, QueueDriverName, QueueSchedulingStrategy } from '../src'
 import { resolve } from 'node:path'
 import process from 'node:process'
 import { pathToFileURL } from 'node:url'
 import { CLI } from '@stacksjs/clapp'
 import { version } from '../package.json'
-import { FailedJobManager, getConfig, Queue, QueueManager, QueueWorker } from '../src'
+import {
+  FailedJobManager,
+  getConfig,
+  getRegisteredJob,
+  JobBase,
+  Queue,
+  QueueManager,
+  QueueWorker,
+  registerJob,
+} from '../src'
 
 const VALID_DRIVERS = new Set<QueueDriverName>(['redis', 'dragonfly', 'valkey', 'memory', 'database'])
 const VALID_STATUSES = new Set<JobStatus>(['waiting', 'active', 'completed', 'failed', 'delayed', 'paused'])
+const VALID_STRATEGIES = new Set<QueueSchedulingStrategy>(['weighted', 'round-robin', 'priority'])
+const VALID_LOG_FORMATS = new Set<LogFormat>(['text', 'json'])
 
 interface CommonCliOptions {
   driver?: string
@@ -18,6 +29,7 @@ interface CommonCliOptions {
   url?: string
   db?: string
   logLevel?: string
+  logFormat?: string
 }
 
 function parseDriver(raw: string | undefined, fallback: QueueDriverName = 'redis'): QueueDriverName {
@@ -29,14 +41,35 @@ function parseDriver(raw: string | undefined, fallback: QueueDriverName = 'redis
   return normalized
 }
 
+/**
+ * Parse a numeric CLI flag without treating `0` as falsy/missing.
+ */
+function parseFiniteNumber(raw: unknown, fallback: number, min?: number): number {
+  if (raw === undefined || raw === null || raw === '') {
+    return fallback
+  }
+  const n = Number(raw)
+  if (!Number.isFinite(n)) {
+    throw new Error(`Invalid numeric option value "${String(raw)}"`)
+  }
+  if (min !== undefined && n < min) {
+    throw new Error(`Numeric option value ${n} must be >= ${min}`)
+  }
+  return n
+}
+
 async function buildQueueConfig(options: CommonCliOptions): Promise<QueueConfig> {
   const cfg = await getConfig()
   const driver = parseDriver(options.driver ?? options.connection, cfg.driver || 'redis')
+  const logFormat = options.logFormat && VALID_LOG_FORMATS.has(options.logFormat as LogFormat)
+    ? (options.logFormat as LogFormat)
+    : cfg.logFormat
   const merged: QueueConfig = {
     ...cfg,
     driver,
     prefix: options.prefix ?? cfg.prefix ?? 'queue',
     logLevel: (options.logLevel as LogLevel | undefined) ?? 'silent',
+    logFormat,
     stalledJobCheckInterval: 0,
   }
   if (options.url) {
@@ -50,12 +83,32 @@ async function buildQueueConfig(options: CommonCliOptions): Promise<QueueConfig>
   return merged
 }
 
+/**
+ * Import user job modules and automatically register any exported `JobBase` subclasses.
+ */
 async function loadJobModules(spec?: string): Promise<void> {
   if (!spec) return
   const files = spec.split(',').map(s => s.trim()).filter(Boolean)
   for (const file of files) {
     const abs = resolve(process.cwd(), file)
-    await import(pathToFileURL(abs).href)
+    const mod = await import(pathToFileURL(abs).href) as Record<string, unknown>
+    for (const [exportKey, exported] of Object.entries(mod)) {
+      if (typeof exported === 'function' && exported.prototype instanceof JobBase) {
+        const name = exported.name || (exportKey !== 'default' ? exportKey : '')
+        if (name && !getRegisteredJob(name)) {
+          registerJob(exported as new (..._args: any[]) => JobBase, name)
+        }
+      }
+    }
+  }
+}
+
+function outputResult(asJson: boolean, payload: Record<string, unknown>, text: string): void {
+  if (asJson) {
+    console.log(JSON.stringify(payload, null, 2))
+  }
+  else {
+    console.log(text)
   }
 }
 
@@ -64,31 +117,44 @@ const cli = new CLI('bun-queue')
 cli
   .command('work [queues]', 'Start processing jobs from one or more queues (comma-separated, optional :weight)')
   .option('--connection <name>', 'Queue connection/driver (redis, dragonfly, valkey, memory, database)')
+  .option('--driver <driver>', 'Alias for --connection')
   .option('--url <url>', 'Redis/Valkey/Dragonfly connection URL')
   .option('--db <path>', 'SQLite database path (when using database driver)')
   .option('--prefix <prefix>', 'Redis key prefix')
   .option('--jobs <files>', 'Comma-separated TS/JS files to import so JobBase classes and handlers register')
   .option('--require <files>', 'Alias for --jobs')
   .option('--concurrency <count>', 'Concurrent jobs per worker', { default: 1 })
-  .option('--timeout <ms>', 'Job timeout in milliseconds', { default: 60000 })
+  .option('--timeout <ms>', 'Job timeout in milliseconds (0 = no timeout)', { default: 60000 })
   .option('--sleep <ms>', 'Sleep interval in ms when idle', { default: 50 })
   .option('--tries <count>', 'Max retry attempts per job', { default: 3 })
-  .option('--memory <mb>', 'Memory limit in MB', { default: 256 })
+  .option('--memory <mb>', 'Memory limit in MB (0 = unlimited)', { default: 256 })
   .option('--max-jobs <count>', 'Stop after processing N jobs (0 = unlimited)', { default: 0 })
   .option('--max-time <seconds>', 'Stop after running N seconds (0 = unlimited)', { default: 0 })
+  .option('--strategy <mode>', 'Multi-queue selection strategy (weighted, round-robin, priority)', { default: 'weighted' })
+  .option('--shutdown-timeout <ms>', 'Graceful shutdown wait timeout in ms', { default: 30000 })
   .option('--once', 'Stop when the queue is empty', { default: false })
   .option('--log-level <level>', 'Log level (debug, info, warn, error, silent)', { default: 'info' })
+  .option('--log-format <format>', 'Log format (text, json)', { default: 'text' })
   .action(async (queues: string | undefined, options: Record<string, any>) => {
     await loadJobModules(options.jobs || options.require)
 
+    const strategy = String(options.strategy || 'weighted') as QueueSchedulingStrategy
+    if (!VALID_STRATEGIES.has(strategy)) {
+      console.error(`Invalid strategy "${strategy}". Expected one of: ${Array.from(VALID_STRATEGIES).join(', ')}`)
+      process.exit(1)
+    }
+
     const queueCfg = await buildQueueConfig({
+      driver: options.driver,
       connection: options.connection,
       prefix: options.prefix,
       url: options.url,
       db: options.db,
       logLevel: options.logLevel || 'info',
+      logFormat: options.logFormat || 'text',
     })
-    const connectionName = options.connection || queueCfg.driver || 'redis'
+    const connectionName = options.connection || options.driver || queueCfg.driver || 'redis'
+    const shutdownTimeout = parseFiniteNumber(options.shutdownTimeout, 30000, 0)
 
     const manager = new QueueManager({
       default: connectionName,
@@ -103,32 +169,102 @@ cli
     const worker = new QueueWorker(manager, {
       connection: connectionName,
       queue: queues || 'default',
-      concurrency: Number(options.concurrency) || 1,
-      timeout: Number(options.timeout) || 60000,
-      sleep: Number(options.sleep) || 50,
-      maxTries: Number(options.tries) || 3,
-      memory: Number(options.memory) || 256,
-      maxJobs: Number(options.maxJobs) || 0,
-      maxTime: Number(options.maxTime) || 0,
+      concurrency: parseFiniteNumber(options.concurrency, 1, 1),
+      timeout: parseFiniteNumber(options.timeout, 60000, 0),
+      sleep: parseFiniteNumber(options.sleep, 50, 0),
+      maxTries: parseFiniteNumber(options.tries, 3, 1),
+      memory: parseFiniteNumber(options.memory, 256, 0),
+      maxJobs: parseFiniteNumber(options.maxJobs, 0, 0),
+      maxTime: parseFiniteNumber(options.maxTime, 0, 0),
+      queueStrategy: strategy,
       stopWhenEmpty: Boolean(options.once),
+      logLevel: (options.logLevel as LogLevel | undefined) || 'info',
     })
 
+    let shuttingDown = false
     const shutdown = async () => {
+      if (shuttingDown) return
+      shuttingDown = true
       console.log('Shutting down worker...')
-      await worker.stop(0, { wait: true, close: true })
-      await manager.close()
-      process.exit(0)
+      let forceTimer: ReturnType<typeof setTimeout> | null = null
+      if (shutdownTimeout > 0) {
+        forceTimer = setTimeout(() => {
+          console.error(`Shutdown timed out after ${shutdownTimeout}ms; forcing exit`)
+          process.exit(1)
+        }, shutdownTimeout)
+        if (typeof forceTimer.unref === 'function') forceTimer.unref()
+      }
+      try {
+        await worker.stop(0, { wait: true, close: true })
+        await manager.close()
+      }
+      finally {
+        if (forceTimer) clearTimeout(forceTimer)
+      }
+      process.exit(worker.getExitCode() || 0)
     }
 
-    process.once('SIGINT', () => { void shutdown() })
-    process.once('SIGTERM', () => { void shutdown() })
+    const onSignal = () => {
+      void shutdown()
+    }
+    process.on('SIGINT', onSignal)
+    process.on('SIGTERM', onSignal)
 
     try {
       await worker.work()
+      const exitCode = worker.getExitCode()
+      if (exitCode !== 0) {
+        process.exitCode = exitCode
+      }
     }
     finally {
+      process.off('SIGINT', onSignal)
+      process.off('SIGTERM', onSignal)
       worker.close()
       await manager.close()
+    }
+  })
+
+cli
+  .command('enqueue <queue> [data]', 'Enqueue a JSON job payload onto a queue')
+  .option('--data <json>', 'JSON payload string (alternative to positional [data])')
+  .option('--delay <ms>', 'Delay before processing in ms')
+  .option('--priority <n>', 'Job priority (lower number = higher priority)')
+  .option('--attempts <count>', 'Max attempts for this job')
+  .option('--job-id <id>', 'Explicit deduplicated job ID')
+  .option('--json', 'Output JSON', { default: false })
+  .option('--driver <driver>', 'Queue driver')
+  .option('--url <url>', 'Backend connection URL')
+  .option('--db <path>', 'SQLite database path')
+  .option('--prefix <prefix>', 'Key prefix')
+  .action(async (queueName: string, positionalData: string | undefined, options: Record<string, any>) => {
+    const rawData = options.data ?? positionalData ?? '{}'
+    let parsedData: unknown
+    try {
+      parsedData = JSON.parse(String(rawData))
+    }
+    catch {
+      console.error(`Invalid JSON payload: ${String(rawData)}`)
+      process.exit(1)
+    }
+
+    const jobOpts: JobOptions = {}
+    if (options.delay !== undefined) jobOpts.delay = parseFiniteNumber(options.delay, 0, 0)
+    if (options.priority !== undefined) jobOpts.priority = parseFiniteNumber(options.priority, 0)
+    if (options.attempts !== undefined) jobOpts.attempts = parseFiniteNumber(options.attempts, 1, 1)
+    if (options.jobId !== undefined) jobOpts.jobId = String(options.jobId)
+
+    const queue = new Queue(queueName, await buildQueueConfig(options))
+    try {
+      const job = await queue.add(parsedData, jobOpts)
+      outputResult(
+        Boolean(options.json),
+        { id: job.id, queue: queueName, delay: job.delay, timestamp: job.timestamp },
+        `Enqueued job ${job.id} onto "${queueName}"`,
+      )
+    }
+    finally {
+      await queue.close()
     }
   })
 
@@ -173,6 +309,7 @@ cli
 
 cli
   .command('pause <queue>', 'Pause job processing on a queue')
+  .option('--json', 'Output JSON', { default: false })
   .option('--driver <driver>', 'Queue driver')
   .option('--url <url>', 'Backend connection URL')
   .option('--db <path>', 'SQLite database path')
@@ -181,7 +318,7 @@ cli
     const queue = new Queue(queueName, await buildQueueConfig(options))
     try {
       await queue.pause()
-      console.log(`Paused queue "${queueName}"`)
+      outputResult(Boolean(options.json), { queue: queueName, paused: true }, `Paused queue "${queueName}"`)
     }
     finally {
       await queue.close()
@@ -190,6 +327,7 @@ cli
 
 cli
   .command('resume <queue>', 'Resume job processing on a queue')
+  .option('--json', 'Output JSON', { default: false })
   .option('--driver <driver>', 'Queue driver')
   .option('--url <url>', 'Backend connection URL')
   .option('--db <path>', 'SQLite database path')
@@ -198,7 +336,30 @@ cli
     const queue = new Queue(queueName, await buildQueueConfig(options))
     try {
       await queue.resume()
-      console.log(`Resumed queue "${queueName}"`)
+      outputResult(Boolean(options.json), { queue: queueName, paused: false }, `Resumed queue "${queueName}"`)
+    }
+    finally {
+      await queue.close()
+    }
+  })
+
+cli
+  .command('drain <queue>', 'Remove pending waiting/prioritized (and optionally --delayed) jobs without touching active/completed/failed')
+  .option('--delayed', 'Also drain delayed jobs', { default: false })
+  .option('--json', 'Output JSON', { default: false })
+  .option('--driver <driver>', 'Queue driver')
+  .option('--url <url>', 'Backend connection URL')
+  .option('--db <path>', 'SQLite database path')
+  .option('--prefix <prefix>', 'Key prefix')
+  .action(async (queueName: string, options: Record<string, any>) => {
+    const queue = new Queue(queueName, await buildQueueConfig(options))
+    try {
+      await queue.drain(Boolean(options.delayed))
+      outputResult(
+        Boolean(options.json),
+        { queue: queueName, drained: true, includeDelayed: Boolean(options.delayed) },
+        `Drained queue "${queueName}"`,
+      )
     }
     finally {
       await queue.close()
@@ -207,6 +368,7 @@ cli
 
 cli
   .command('empty <queue>', 'Remove all jobs from a queue')
+  .option('--json', 'Output JSON', { default: false })
   .option('--driver <driver>', 'Queue driver')
   .option('--url <url>', 'Backend connection URL')
   .option('--db <path>', 'SQLite database path')
@@ -215,7 +377,30 @@ cli
     const queue = new Queue(queueName, await buildQueueConfig(options))
     try {
       await queue.empty()
-      console.log(`Emptied queue "${queueName}"`)
+      outputResult(Boolean(options.json), { queue: queueName, emptied: true }, `Emptied queue "${queueName}"`)
+    }
+    finally {
+      await queue.close()
+    }
+  })
+
+cli
+  .command('remove <queue> <jobId>', 'Remove a specific job from a queue')
+  .option('--json', 'Output JSON', { default: false })
+  .option('--driver <driver>', 'Queue driver')
+  .option('--url <url>', 'Backend connection URL')
+  .option('--db <path>', 'SQLite database path')
+  .option('--prefix <prefix>', 'Key prefix')
+  .action(async (queueName: string, jobId: string, options: Record<string, any>) => {
+    const queue = new Queue(queueName, await buildQueueConfig(options))
+    try {
+      const existing = await queue.getJob(jobId)
+      if (!existing) {
+        outputResult(Boolean(options.json), { queue: queueName, jobId, removed: false }, `Job "${jobId}" not found in "${queueName}"`)
+        process.exit(1)
+      }
+      await queue.removeJob(jobId)
+      outputResult(Boolean(options.json), { queue: queueName, jobId, removed: true }, `Removed job "${jobId}" from "${queueName}"`)
     }
     finally {
       await queue.close()
@@ -236,7 +421,7 @@ cli
       console.error(`Invalid status "${status}". Expected one of: ${Array.from(VALID_STATUSES).join(', ')}`)
       process.exit(1)
     }
-    const limit = Math.max(1, Number(options.limit) || 25)
+    const limit = parseFiniteNumber(options.limit, 25, 1)
     const queue = new Queue(queueName, await buildQueueConfig(options))
     try {
       const jobs = await queue.getJobs(status, 0, limit - 1)
@@ -287,8 +472,10 @@ cli
   })
 
 cli
-  .command('dlq <action> <queue>', 'Manage dead letter queue (actions: list, count, republish, clear)')
+  .command('dlq <action> <queue>', 'Manage dead letter queue (actions: list, count, republish, prune, clear)')
   .option('--id <jobId>', 'Job ID for single republish (omit to republish all)')
+  .option('--max-age <ms>', 'Max age in ms for dlq prune (in addition to expired ghost pruning)')
+  .option('--json', 'Output JSON', { default: false })
   .option('--driver <driver>', 'Queue driver')
   .option('--url <url>', 'Backend connection URL')
   .option('--db <path>', 'SQLite database path')
@@ -312,19 +499,38 @@ cli
       else if (action === 'republish') {
         if (options.id) {
           const job = await dlq.republishJob(String(options.id))
-          console.log(job ? `Republished DLQ job ${job.id}` : `DLQ job ${options.id} not found`)
+          outputResult(
+            Boolean(options.json),
+            { queue: dlq.name, id: String(options.id), republished: Boolean(job) },
+            job ? `Republished DLQ job ${job.id}` : `DLQ job ${options.id} not found`,
+          )
         }
         else {
           const res = await dlq.republishAll()
-          console.log(`Republished ${res.republished} DLQ job(s) (${res.failed} failed)`)
+          outputResult(
+            Boolean(options.json),
+            { queue: dlq.name, ...res },
+            `Republished ${res.republished} DLQ job(s) (${res.failed} failed)`,
+          )
         }
+      }
+      else if (action === 'prune') {
+        const expired = await dlq.pruneExpired()
+        const aged = options.maxAge !== undefined
+          ? await dlq.pruneOlderThan(parseFiniteNumber(options.maxAge, 0, 0))
+          : 0
+        outputResult(
+          Boolean(options.json),
+          { queue: dlq.name, expired, aged, total: expired + aged },
+          `Pruned ${expired + aged} DLQ job(s) (${expired} expired, ${aged} aged)`,
+        )
       }
       else if (action === 'clear') {
         await dlq.clear()
-        console.log(`Cleared DLQ "${dlq.name}"`)
+        outputResult(Boolean(options.json), { queue: dlq.name, cleared: true }, `Cleared DLQ "${dlq.name}"`)
       }
       else {
-        console.error(`Unknown dlq action "${action}". Expected: list, count, republish, clear`)
+        console.error(`Unknown dlq action "${action}". Expected: list, count, republish, prune, clear`)
         process.exit(1)
       }
     }
@@ -334,8 +540,9 @@ cli
   })
 
 cli
-  .command('cron <action> <queue>', 'Manage cron schedules (actions: list, pause, resume, unschedule)')
-  .option('--id <scheduleId>', 'Schedule ID for pause/resume/unschedule')
+  .command('cron <action> <queue>', 'Manage cron schedules (actions: list, pause, resume, trigger, unschedule)')
+  .option('--id <scheduleId>', 'Schedule ID for pause/resume/trigger/unschedule')
+  .option('--json', 'Output JSON', { default: false })
   .option('--driver <driver>', 'Queue driver')
   .option('--url <url>', 'Backend connection URL')
   .option('--db <path>', 'SQLite database path')
@@ -348,16 +555,28 @@ cli
         console.log(JSON.stringify(await scheduler.listSchedules(), null, 2))
       }
       else if (action === 'pause' && options.id) {
-        console.log(await scheduler.pauseSchedule(String(options.id)) ? `Paused ${options.id}` : `Not found: ${options.id}`)
+        const ok = await scheduler.pauseSchedule(String(options.id))
+        outputResult(Boolean(options.json), { id: String(options.id), paused: ok }, ok ? `Paused ${options.id}` : `Not found: ${options.id}`)
       }
       else if (action === 'resume' && options.id) {
-        console.log(await scheduler.resumeSchedule(String(options.id)) ? `Resumed ${options.id}` : `Not found: ${options.id}`)
+        const ok = await scheduler.resumeSchedule(String(options.id))
+        outputResult(Boolean(options.json), { id: String(options.id), resumed: ok }, ok ? `Resumed ${options.id}` : `Not found: ${options.id}`)
+      }
+      else if (action === 'trigger' && options.id) {
+        const jobId = await scheduler.triggerNow(String(options.id))
+        outputResult(
+          Boolean(options.json),
+          { id: String(options.id), triggered: Boolean(jobId), jobId: jobId ?? null },
+          jobId ? `Triggered schedule ${options.id} -> job ${jobId}` : `Not found: ${options.id}`,
+        )
+        if (!jobId) process.exit(1)
       }
       else if (action === 'unschedule' && options.id) {
-        console.log(await scheduler.unschedule(String(options.id)) ? `Unscheduled ${options.id}` : `Not found: ${options.id}`)
+        const ok = await scheduler.unschedule(String(options.id))
+        outputResult(Boolean(options.json), { id: String(options.id), unscheduled: ok }, ok ? `Unscheduled ${options.id}` : `Not found: ${options.id}`)
       }
       else {
-        console.error(`Invalid cron command. Use: list | pause --id <id> | resume --id <id> | unschedule --id <id>`)
+        console.error(`Invalid cron command. Use: list | pause --id <id> | resume --id <id> | trigger --id <id> | unschedule --id <id>`)
         process.exit(1)
       }
     }
@@ -394,15 +613,22 @@ cli
   .option('--driver <driver>', 'Failed job driver (redis, dragonfly, valkey, memory, database)')
   .option('--url <url>', 'Backend connection URL')
   .option('--db <path>', 'SQLite database path')
-  .option('--prefix <prefix>', 'Failed job key prefix', { default: 'failed_jobs' })
+  .option('--table <name>', 'SQLite failed jobs table name', { default: 'failed_jobs' })
+  .option('--failed-prefix <prefix>', 'Failed job key prefix', { default: 'failed_jobs' })
+  .option('--prefix <prefix>', 'Queue key prefix (default: queue)')
+  .option('--limit <count>', 'Maximum failed jobs to list')
+  .option('--offset <count>', 'Pagination offset', { default: 0 })
   .action(async (options: Record<string, any>) => {
     const queueCfg = await buildQueueConfig(options)
     const manager = new FailedJobManager(queueCfg.driver || 'redis', {
-      prefix: options.prefix || 'failed_jobs',
+      prefix: options.failedPrefix || 'failed_jobs',
+      table: options.table || 'failed_jobs',
       queueConfig: queueCfg,
     })
     try {
-      const jobs = await manager.all()
+      const limit = options.limit !== undefined ? parseFiniteNumber(options.limit, 100, 0) : undefined
+      const offset = parseFiniteNumber(options.offset, 0, 0)
+      const jobs = await manager.all({ limit, offset })
       console.log(JSON.stringify(jobs, null, 2))
     }
     finally {
@@ -415,8 +641,12 @@ cli
   .option('--driver <driver>', 'Failed job driver')
   .option('--url <url>', 'Backend connection URL')
   .option('--db <path>', 'SQLite database path')
-  .option('--prefix <prefix>', 'Failed job key prefix', { default: 'failed_jobs' })
+  .option('--table <name>', 'SQLite failed jobs table name', { default: 'failed_jobs' })
+  .option('--failed-prefix <prefix>', 'Failed job key prefix', { default: 'failed_jobs' })
+  .option('--prefix <prefix>', 'Target queue key prefix (default: queue)')
+  .option('--json', 'Output JSON', { default: false })
   .action(async (id: string, options: Record<string, any>) => {
+    // Queue config uses --prefix (default 'queue'), completely separate from --failed-prefix ('failed_jobs')
     const queueCfg = await buildQueueConfig(options)
     const driver = queueCfg.driver || 'redis'
     const queueManager = new QueueManager({
@@ -426,18 +656,28 @@ cli
       },
     })
     const failedManager = new FailedJobManager(driver, {
-      prefix: options.prefix || 'failed_jobs',
+      prefix: options.failedPrefix || 'failed_jobs',
+      table: options.table || 'failed_jobs',
       queueConfig: queueCfg,
       queueManager,
     })
     try {
       if (id === 'all') {
         const result = await failedManager.retryAll(queueManager)
-        console.log(`Retried ${result.retried} job(s) (${result.failed} failed)`)
+        outputResult(
+          Boolean(options.json),
+          result,
+          `Retried ${result.retried} job(s) (${result.failed} failed)`,
+        )
       }
       else {
         const ok = await failedManager.retry(id, queueManager)
-        console.log(ok ? `Retried failed job ${id}` : `Failed job ${id} not found or could not be retried`)
+        outputResult(
+          Boolean(options.json),
+          { id, retried: ok },
+          ok ? `Retried failed job ${id}` : `Failed job ${id} not found or could not be retried`,
+        )
+        if (!ok) process.exit(1)
       }
     }
     finally {
@@ -451,16 +691,24 @@ cli
   .option('--driver <driver>', 'Failed job driver')
   .option('--url <url>', 'Backend connection URL')
   .option('--db <path>', 'SQLite database path')
-  .option('--prefix <prefix>', 'Failed job key prefix', { default: 'failed_jobs' })
+  .option('--table <name>', 'SQLite failed jobs table name', { default: 'failed_jobs' })
+  .option('--failed-prefix <prefix>', 'Failed job key prefix', { default: 'failed_jobs' })
+  .option('--prefix <prefix>', 'Queue key prefix (default: queue)')
+  .option('--json', 'Output JSON', { default: false })
   .action(async (id: string, options: Record<string, any>) => {
     const queueCfg = await buildQueueConfig(options)
     const manager = new FailedJobManager(queueCfg.driver || 'redis', {
-      prefix: options.prefix || 'failed_jobs',
+      prefix: options.failedPrefix || 'failed_jobs',
+      table: options.table || 'failed_jobs',
       queueConfig: queueCfg,
     })
     try {
       const ok = await manager.forget(id)
-      console.log(ok ? `Deleted failed job ${id}` : `Failed job ${id} not found`)
+      outputResult(
+        Boolean(options.json),
+        { id, deleted: ok },
+        ok ? `Deleted failed job ${id}` : `Failed job ${id} not found`,
+      )
     }
     finally {
       manager.close()
@@ -472,25 +720,29 @@ cli
   .option('--driver <driver>', 'Failed job driver')
   .option('--url <url>', 'Backend connection URL')
   .option('--db <path>', 'SQLite database path')
-  .option('--prefix <prefix>', 'Failed job key prefix', { default: 'failed_jobs' })
+  .option('--table <name>', 'SQLite failed jobs table name', { default: 'failed_jobs' })
+  .option('--failed-prefix <prefix>', 'Failed job key prefix', { default: 'failed_jobs' })
+  .option('--prefix <prefix>', 'Queue key prefix (default: queue)')
   .option('--hours <hours>', 'Only flush jobs older than N hours')
+  .option('--json', 'Output JSON', { default: false })
   .action(async (options: Record<string, any>) => {
     let hours: number | undefined
     if (options.hours !== undefined) {
-      hours = Number(options.hours)
-      if (!Number.isFinite(hours) || hours < 0) {
-        console.error(`Invalid --hours value: "${options.hours}"`)
-        process.exit(1)
-      }
+      hours = parseFiniteNumber(options.hours, 0, 0)
     }
     const queueCfg = await buildQueueConfig(options)
     const manager = new FailedJobManager(queueCfg.driver || 'redis', {
-      prefix: options.prefix || 'failed_jobs',
+      prefix: options.failedPrefix || 'failed_jobs',
+      table: options.table || 'failed_jobs',
       queueConfig: queueCfg,
     })
     try {
       await manager.flush(hours)
-      console.log(hours !== undefined ? `Flushed failed jobs older than ${hours}h` : 'Flushed all failed jobs')
+      outputResult(
+        Boolean(options.json),
+        { flushed: true, hours: hours ?? null },
+        hours !== undefined ? `Flushed failed jobs older than ${hours}h` : 'Flushed all failed jobs',
+      )
     }
     finally {
       manager.close()

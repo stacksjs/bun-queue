@@ -28,6 +28,7 @@ export { JobEvents } from './events'
 export {
   DatabaseFailedJobProvider,
   type FailedJob,
+  type FailedJobListOptions,
   FailedJobManager,
   type FailedJobManagerOptions,
   type FailedJobProvider,
@@ -125,7 +126,10 @@ export {
   type JobOptions,
   type JobState,
   type JobStatus,
+  type LogEntry,
+  type LogFormat,
   type LogLevel,
+  type LogSink,
   MAX_PRIORITY_LEVELS,
   type Observable,
   type ObservableOptions,

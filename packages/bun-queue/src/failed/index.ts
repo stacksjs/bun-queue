@@ -3,6 +3,7 @@ export { FailedJobManager, type FailedJobManagerOptions } from './failed-job-man
 export {
   DatabaseFailedJobProvider,
   type FailedJob,
+  type FailedJobListOptions,
   type FailedJobProvider,
   RedisFailedJobProvider,
 } from './failed-job-provider'

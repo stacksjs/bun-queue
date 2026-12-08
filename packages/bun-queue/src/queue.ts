@@ -283,11 +283,20 @@ export class Queue<T = any> {
     return this.addInternal(data, options, false)
   }
 
+  /**
+   * Enqueue a job with a specific initial `attemptsMade` counter written atomically
+   * before the job enters `:waiting` (used by DeadLetterQueue when `resetRetries: false`).
+   */
+  async addWithInitialAttempts(data: T, options: JobOptions | undefined, initialAttemptsMade: number): Promise<Job<T>> {
+    return this.addInternal(data, options, true, true, Math.max(0, Math.floor(initialAttemptsMade)))
+  }
+
   private async addInternal(
     data: T,
     options: JobOptions | undefined,
     enqueue: boolean,
     shouldWake = true,
+    initialAttemptsMade = 0,
   ): Promise<Job<T>> {
     try {
       await this.ensureReady()
@@ -351,7 +360,7 @@ export class Queue<T = any> {
         'opts',
         serializedOpts,
         'attemptsMade',
-        '0',
+        String(initialAttemptsMade),
         'stalledCount',
         '0',
         'progress',
@@ -485,6 +494,7 @@ export class Queue<T = any> {
       job.opts = opts
       job.delay = delayMs
       job.timestamp = timestamp
+      job.attemptsMade = initialAttemptsMade
       job.dependencies = dependencies ? [...dependencies] : []
 
       this.events.emitJobAdded(jobId, this.name)

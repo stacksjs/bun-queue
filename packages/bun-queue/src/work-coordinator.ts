@@ -241,12 +241,17 @@ export class WorkCoordinator {
 
       const activeInstances: InstanceInfo[] = []
       let totalCapacity = 0
+      const expiredIds: string[] = []
 
-      for (const id of instanceIds) {
-        const infoJson = await this.redisClient.get(this.getInstanceKey(id))
+      // Fetch all instance info payloads in a single MGET round-trip
+      const instanceKeys = instanceIds.map(id => this.getInstanceKey(id))
+      const rawInfos = await this.redisClient.send('MGET', instanceKeys) as Array<string | null>
+
+      for (let i = 0; i < instanceIds.length; i++) {
+        const id = instanceIds[i]
+        const infoJson = Array.isArray(rawInfos) ? rawInfos[i] : null
         if (!infoJson) {
-          await this.redisClient.send('SREM', [instancesKey, id])
-          await this.redisClient.send('DEL', [this.getAssignmentKey(id)])
+          expiredIds.push(id)
           continue
         }
 
@@ -256,20 +261,29 @@ export class WorkCoordinator {
           totalCapacity += Math.max(1, info.maxWorkers || 1)
         }
         catch {
-          await this.redisClient.send('SREM', [instancesKey, id])
+          expiredIds.push(id)
         }
+      }
+
+      if (expiredIds.length > 0) {
+        await this.redisClient.send('SREM', [instancesKey, ...expiredIds])
+        await this.redisClient.send('DEL', expiredIds.map(id => this.getAssignmentKey(id)))
       }
 
       if (activeInstances.length === 0) return
 
       activeInstances.sort((a, b) => a.id.localeCompare(b.id))
 
-      // Calculate target cluster workers from queue backlog (minimum 1 worker per active instance)
+      // Calculate target cluster workers from queue backlog using capacity-weighted jobsPerWorker
       let desiredTotalWorkers = activeInstances.length
       if (this.getPendingJobCount) {
         try {
           const pending = await this.getPendingJobCount()
-          const needed = Math.ceil(pending / this.jobsPerWorker)
+          const weightedJobsPerWorker = activeInstances.reduce(
+            (sum, inst) => sum + Math.max(1, inst.jobsPerWorker || this.jobsPerWorker) * Math.max(1, inst.maxWorkers || 1),
+            0,
+          ) / Math.max(1, totalCapacity)
+          const needed = Math.ceil(pending / Math.max(1, weightedJobsPerWorker))
           desiredTotalWorkers = Math.max(activeInstances.length, needed)
         }
         catch {
@@ -280,8 +294,9 @@ export class WorkCoordinator {
       desiredTotalWorkers = Math.min(totalCapacity, desiredTotalWorkers)
       const workerDistribution = this.calculateWorkerDistribution(activeInstances, desiredTotalWorkers)
 
-      for (const instance of activeInstances) {
-        const assigned = Math.max(1, workerDistribution[instance.id] ?? 1)
+      await Promise.all(activeInstances.map(async (instance) => {
+        const cap = Math.max(1, instance.maxWorkers || 1)
+        const assigned = Math.min(cap, Math.max(1, workerDistribution[instance.id] ?? 1))
         await this.redisClient.send('SET', [
           this.getAssignmentKey(instance.id),
           assigned.toString(),
@@ -291,7 +306,7 @@ export class WorkCoordinator {
         if (instance.id === this.instanceId) {
           this.workers = assigned
         }
-      }
+      }))
     }
     catch (err) {
       this.logger.error(`Error coordinating work: ${toError(err).message}`)
@@ -356,9 +371,9 @@ export class WorkCoordinator {
       const instanceIds = await this.redisClient.send('SMEMBERS', [this.getInstancesKey()]) as string[]
       if (!instanceIds || instanceIds.length === 0) return stats
 
-      const infos = await Promise.all(instanceIds.map(id => this.redisClient.get(this.getInstanceKey(id))))
+      const infos = await this.redisClient.send('MGET', instanceIds.map(id => this.getInstanceKey(id))) as Array<string | null>
       for (let i = 0; i < instanceIds.length; i++) {
-        const infoJson = infos[i]
+        const infoJson = Array.isArray(infos) ? infos[i] : null
         if (!infoJson) continue
         try {
           stats[instanceIds[i]] = JSON.parse(infoJson) as InstanceInfo

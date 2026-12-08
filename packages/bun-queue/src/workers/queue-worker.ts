@@ -1,6 +1,6 @@
 import type { JobMiddleware } from '../job-base'
 import type { QueueManager } from '../queue-manager'
-import type { DeadLetterQueueOptions, QueueDriverName, QueueManagerConfig } from '../types'
+import type { DeadLetterQueueOptions, LogLevel, QueueDriverName, QueueManagerConfig } from '../types'
 import { EventEmitter } from 'node:events'
 import process from 'node:process'
 import { scriptLoader } from '../commands'
@@ -31,6 +31,7 @@ export interface WorkerOptions {
   maxTime?: number // Max time in seconds
   rest?: number // Rest time between jobs in ms
   middleware?: JobMiddleware[]
+  logLevel?: LogLevel
 }
 
 export interface WorkerEvents {
@@ -92,9 +93,10 @@ export class QueueWorker {
   private readonly emitter = new EventEmitter()
   private readonly weightedQueues: WeightedQueueEntry[]
   private readonly expandedWeightedOrder: string[]
-  private readonly options: Required<Omit<WorkerOptions, 'queue' | 'middleware'>> & {
+  private readonly options: Required<Omit<WorkerOptions, 'queue' | 'middleware' | 'logLevel'>> & {
     queues: string[]
     middleware: JobMiddleware[]
+    logLevel?: LogLevel
   }
   private readonly logger = createLogger('queue-worker')
 
@@ -163,6 +165,10 @@ export class QueueWorker {
       maxTime: options.maxTime ?? 0,
       rest: options.rest ?? 0,
       middleware: options.middleware ? [...options.middleware] : [],
+      logLevel: options.logLevel ?? connConfig.logLevel,
+    }
+    if (this.options.logLevel) {
+      this.logger.setLevel(this.options.logLevel)
     }
   }
 

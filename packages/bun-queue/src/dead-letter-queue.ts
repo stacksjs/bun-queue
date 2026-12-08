@@ -11,6 +11,8 @@ export interface RepublishOptions {
   stripDelay?: boolean
   /** Strip stale `dependsOn` from original options (default: true). */
   stripDependencies?: boolean
+  /** Strip stale `repeat` schedule config from original options (default: true). */
+  stripRepeat?: boolean
 }
 
 export class DeadLetterQueue<T = any> {
@@ -47,10 +49,39 @@ export class DeadLetterQueue<T = any> {
 
   /**
    * Return the number of jobs currently in the dead letter queue.
+   * When `ttlSeconds` is configured, prunes expired ghost IDs first so counts stay accurate.
    */
   async count(): Promise<number> {
+    if (this.options.ttlSeconds && this.options.ttlSeconds > 0) {
+      await this.pruneExpired()
+    }
     const len = await this.originalQueue.redisClient.send('LLEN', [this.getListKey()])
     return Number(len) || 0
+  }
+
+  /**
+   * Scan the DLQ list in bounded chunks and remove any ghost IDs whose hash has expired or been deleted.
+   */
+  async pruneExpired(): Promise<number> {
+    const dlqListKey = this.getListKey()
+    const jobIds = await this.originalQueue.redisClient.send('LRANGE', [dlqListKey, '0', '-1']) as string[]
+    if (!jobIds || jobIds.length === 0) return 0
+
+    let pruned = 0
+    const chunkSize = 50
+    for (let i = 0; i < jobIds.length; i += chunkSize) {
+      const slice = jobIds.slice(i, i + chunkSize)
+      const existsFlags = await Promise.all(
+        slice.map(id => this.originalQueue.redisClient.exists(this.getDlqJobKey(id))),
+      )
+      for (let j = 0; j < slice.length; j++) {
+        if (!existsFlags[j]) {
+          const removed = Number(await this.originalQueue.redisClient.send('LREM', [dlqListKey, '0', slice[j]]))
+          if (removed > 0) pruned += 1
+        }
+      }
+    }
+    return pruned
   }
 
   /**
@@ -129,17 +160,20 @@ export class DeadLetterQueue<T = any> {
         await this.originalQueue.redisClient.send('EXPIRE', [dlqJobKey, Math.ceil(this.options.ttlSeconds).toString()])
       }
 
-      // Deduplicate before pushing to DLQ list
-      await this.originalQueue.redisClient.send('LREM', [dlqListKey, '0', job.id])
-      await this.originalQueue.redisClient.send('LPUSH', [dlqListKey, job.id])
-
-      // Enforce optional maxSize cap, deleting evicted DLQ job hashes
-      if (this.options.maxSize !== undefined && this.options.maxSize > 0) {
-        const cap = Math.floor(this.options.maxSize)
-        const evicted = await this.originalQueue.redisClient.send('LRANGE', [dlqListKey, cap.toString(), '-1']) as string[]
-        if (evicted && evicted.length > 0) {
-          await this.originalQueue.redisClient.send('LTRIM', [dlqListKey, '0', (cap - 1).toString()])
-          await this.originalQueue.redisClient.send('DEL', evicted.map(id => this.getDlqJobKey(id)))
+      // Atomically deduplicate, push to DLQ list, and enforce optional maxSize cap
+      const cap = this.options.maxSize !== undefined && this.options.maxSize > 0
+        ? Math.floor(this.options.maxSize)
+        : 0
+      const evicted = await scriptLoader.execCommand(
+        this.originalQueue.redisClient,
+        'dlqPushWithCap',
+        [dlqListKey],
+        [job.id, cap.toString()],
+      ) as string[]
+      if (Array.isArray(evicted) && evicted.length > 0) {
+        const chunkSize = 200
+        for (let i = 0; i < evicted.length; i += chunkSize) {
+          await this.originalQueue.redisClient.send('DEL', evicted.slice(i, i + chunkSize).map(id => this.getDlqJobKey(id)))
         }
       }
 
@@ -158,12 +192,13 @@ export class DeadLetterQueue<T = any> {
   }
 
   /**
-   * Get jobs currently stored in the dead letter queue.
+   * Get jobs currently stored in the dead letter queue (chunked hydration + lazy ghost pruning).
    */
   async getJobs(start = 0, end = -1): Promise<Job<T>[]> {
     try {
+      const dlqListKey = this.getListKey()
       const jobIds = await this.originalQueue.redisClient.send('LRANGE', [
-        this.getListKey(),
+        dlqListKey,
         start.toString(),
         end.toString(),
       ]) as string[]
@@ -172,14 +207,30 @@ export class DeadLetterQueue<T = any> {
         return []
       }
 
-      const hydrated = await Promise.all(jobIds.map(async (jobId) => {
-        const raw = await this.originalQueue.redisClient.send('HGETALL', [this.getDlqJobKey(jobId)])
-        const jobObj = normalizeHash(raw)
-        if (!jobObj) return null
-        return this.hydrateDlqJob(jobId, jobObj)
-      }))
+      const out: Job<T>[] = []
+      const ghostIds: string[] = []
+      const chunkSize = 50
+      for (let i = 0; i < jobIds.length; i += chunkSize) {
+        const slice = jobIds.slice(i, i + chunkSize)
+        const hydrated = await Promise.all(slice.map(async (jobId) => {
+          const raw = await this.originalQueue.redisClient.send('HGETALL', [this.getDlqJobKey(jobId)])
+          const jobObj = normalizeHash(raw)
+          if (!jobObj) return { jobId, job: null }
+          return { jobId, job: this.hydrateDlqJob(jobId, jobObj) }
+        }))
+        for (const entry of hydrated) {
+          if (entry.job) out.push(entry.job)
+          else ghostIds.push(entry.jobId)
+        }
+      }
 
-      return hydrated.filter((j): j is Job<T> => j !== null)
+      if (ghostIds.length > 0) {
+        await Promise.all(ghostIds.map(id =>
+          this.originalQueue.redisClient.send('LREM', [dlqListKey, '0', id]).catch(() => {}),
+        ))
+      }
+
+      return out
     }
     catch (err) {
       this.logger.error(`Error getting jobs from dead letter queue ${this.name}: ${toError(err).message}`)
@@ -236,23 +287,20 @@ export class DeadLetterQueue<T = any> {
       if (options.stripDependencies !== false) {
         delete republishOpts.dependsOn
       }
+      if (options.stripRepeat !== false) {
+        delete republishOpts.repeat
+      }
 
       // Clean any leftover original hash so stale finishedOn/failedReason cannot pollute the republished job
       await this.originalQueue.removeJob(jobId)
 
       const resetRetries = options.resetRetries ?? true
-      const newJob = await this.originalQueue.add(data, republishOpts)
+      const previousAttempts = Number.parseInt(jobObj.attemptsMade || '0', 10) || 0
+      // Write initial attemptsMade atomically BEFORE the job enters :waiting to avoid worker race
+      const newJob = resetRetries
+        ? await this.originalQueue.add(data, republishOpts)
+        : await this.originalQueue.addWithInitialAttempts(data, republishOpts, previousAttempts)
       claimedFromList = false
-
-      if (!resetRetries) {
-        const previousAttempts = Number.parseInt(jobObj.attemptsMade || '0', 10) || 0
-        await this.originalQueue.redisClient.send('HSET', [
-          this.originalQueue.getJobKey(newJob.id),
-          'attemptsMade',
-          previousAttempts.toString(),
-        ])
-        newJob.attemptsMade = previousAttempts
-      }
 
       await this.originalQueue.redisClient.send('DEL', [dlqJobKey])
 
