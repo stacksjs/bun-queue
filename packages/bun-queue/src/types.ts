@@ -1,8 +1,10 @@
 import type { RedisClient } from 'bun'
+import type { MemoryStore } from './drivers/memory-client'
 
 export type LogLevel = 'debug' | 'info' | 'warn' | 'error' | 'silent'
 
 export interface QueueConfig {
+  driver?: QueueDriverName
   verbose?: boolean
   logLevel?: LogLevel
   redis?: {
@@ -17,6 +19,14 @@ export interface QueueConfig {
     url?: string
     client?: RedisClient
   }
+  memory?: {
+    store?: MemoryStore
+  }
+  database?: {
+    path?: string
+    table?: string
+  }
+  table?: string
   prefix?: string
   defaultJobOptions?: JobOptions
   limiter?: RateLimiter
@@ -111,7 +121,7 @@ export interface JobOptions {
   timeout?: number
   jobId?: string
   repeat?: {
-    every: number
+    every?: number
     limit?: number
     count?: number
     cron?: string
@@ -153,6 +163,7 @@ export interface Job<T = any> {
   heartbeatAt?: number
   failedReason?: string
   dependencies?: string[]
+  stalledCount?: number
 }
 
 export interface QueueEvents {
@@ -192,6 +203,8 @@ export interface Batch<T = any> {
   status: JobStatus
   processingAt?: number
   finishedAt?: number
+  progress?: number
+  error?: string
 }
 
 // Group types

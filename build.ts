@@ -1,13 +1,15 @@
 import { dts } from 'bun-plugin-dtsx'
-import { cpSync, rmSync, statSync } from 'node:fs'
+import { rmSync } from 'node:fs'
 
 const packageOutput = 'packages/bun-queue/dist'
 rmSync(packageOutput, { recursive: true, force: true })
 
-await Bun.build({
+const result = await Bun.build({
   entrypoints: ['packages/bun-queue/src/index.ts'],
   outdir: packageOutput,
   target: 'bun',
+  minify: true,
+  packages: 'external',
   plugins: [dts({
     build: {
       config: {
@@ -17,10 +19,10 @@ await Bun.build({
   })],
 })
 
-const commandSource = 'packages/bun-queue/src/commands'
-const commandOutput = `${packageOutput}/commands`
-rmSync(commandOutput, { recursive: true, force: true })
-cpSync(commandSource, commandOutput, {
-  recursive: true,
-  filter: source => statSync(source).isDirectory() || source.endsWith('.lua'),
-})
+if (!result.success) {
+  for (const log of result.logs) {
+    // eslint-disable-next-line no-console
+    console.error(log)
+  }
+  throw new Error('Failed to build packages/bun-queue')
+}

@@ -1,0 +1,845 @@
+/**
+ * Bundled, Dragonfly- and Redis-Cluster-safe atomic Lua scripts for bun-queue.
+ *
+ * Every key accessed by a script is declared explicitly in KEYS[] (no dynamic
+ * key concatenation inside Lua), and every script is embedded as a string so
+ * both ESM builds and `bun build --compile` binaries execute with zero runtime
+ * filesystem I/O.
+ */
+
+export interface BundledScript {
+  readonly name: ScriptName
+  readonly numberOfKeys: number
+  readonly lua: string
+}
+
+export type ScriptName =
+  | 'rateLimit'
+  | 'claimJobs'
+  | 'promoteDelayed'
+  | 'heartbeat'
+  | 'moveToCompleted'
+  | 'moveToFailed'
+  | 'moveToDelayedRetry'
+  | 'retryImmediate'
+  | 'retryFailedJob'
+  | 'removeJob'
+  | 'bulkPauseJob'
+  | 'bulkResumeJob'
+  | 'unblockDependent'
+  | 'stalledRecover'
+  | 'lockRelease'
+  | 'lockExtend'
+  | 'leaderHeartbeat'
+  | 'leaderStepDown'
+  | 'middlewareRateLimit'
+  | 'batchClaim'
+  | 'dlqClearBatch'
+  | 'groupRemoveQueue'
+  | 'priorityMoveBatch'
+  | 'changePriority'
+
+export const BUNDLED_SCRIPTS: Record<ScriptName, BundledScript> = {
+  /**
+   * Sliding-window rate limiter.
+   * KEYS[1] = full rate-limit key
+   * ARGV[1] = max
+   * ARGV[2] = duration (ms)
+   * ARGV[3] = now (ms)
+   * ARGV[4] = unique member id (UUID)
+   * ARGV[5] = peekOnly ('1' for read-only check, '0' to consume)
+   * Returns: { limited (0|1), remaining, timeToResetMs }
+   */
+  rateLimit: {
+    name: 'rateLimit',
+    numberOfKeys: 1,
+    lua: `
+local rateLimitKey = KEYS[1]
+local max = tonumber(ARGV[1])
+local duration = tonumber(ARGV[2])
+local now = tonumber(ARGV[3])
+local memberId = ARGV[4]
+local peekOnly = ARGV[5] == '1'
+
+redis.call('ZREMRANGEBYSCORE', rateLimitKey, '-inf', now - duration)
+local tokenCount = redis.call('ZCARD', rateLimitKey)
+local limited = 0
+if tokenCount >= max then
+  limited = 1
+end
+
+local timeToReset = 0
+if tokenCount > 0 then
+  local oldest = redis.call('ZRANGE', rateLimitKey, 0, 0, 'WITHSCORES')
+  if oldest and oldest[2] then
+    timeToReset = math.max(0, (tonumber(oldest[2]) + duration) - now)
+  end
+end
+
+if limited == 0 and not peekOnly then
+  redis.call('ZADD', rateLimitKey, now, memberId)
+  if duration > 0 then
+    redis.call('PEXPIRE', rateLimitKey, duration)
+  end
+  tokenCount = tokenCount + 1
+  if timeToReset == 0 then
+    timeToReset = duration
+  end
+end
+
+local remaining = math.max(0, max - tokenCount)
+return { limited, remaining, timeToReset }
+`.trim(),
+  },
+
+  /**
+   * Atomically claim up to count jobs from waiting -> active with lease metadata.
+   * FIFO jobs are RPUSHed and LIFO jobs are LPUSHed, so LPOP drains FIFO in order
+   * and LIFO ahead of FIFO.
+   * KEYS[1] = waiting list
+   * KEYS[2] = active list
+   * KEYS[3] = paused flag key
+   * KEYS[4] = active-leases hash
+   * ARGV[1] = maxCount
+   * ARGV[2] = now (ms)
+   * ARGV[3] = leaseToken
+   * Returns: array of claimed jobIds
+   */
+  claimJobs: {
+    name: 'claimJobs',
+    numberOfKeys: 4,
+    lua: `
+if redis.call('EXISTS', KEYS[3]) == 1 then
+  return {}
+end
+
+local maxCount = tonumber(ARGV[1]) or 1
+local leaseValue = ARGV[2] .. ':' .. ARGV[3]
+local claimed = {}
+
+for i = 1, maxCount do
+  local jobId = redis.call('LPOP', KEYS[1])
+  if not jobId then
+    break
+  end
+  redis.call('LPUSH', KEYS[2], jobId)
+  redis.call('HSET', KEYS[4], jobId, leaseValue)
+  claimed[#claimed + 1] = jobId
+end
+
+return claimed
+`.trim(),
+  },
+
+  /**
+   * Atomically promote due delayed jobs to the waiting queue (FIFO tail via RPUSH).
+   * KEYS[1] = delayed zset
+   * KEYS[2] = waiting list
+   * ARGV[1] = now (ms)
+   * ARGV[2] = limit
+   * Returns: array of promoted jobIds
+   */
+  promoteDelayed: {
+    name: 'promoteDelayed',
+    numberOfKeys: 2,
+    lua: `
+local limit = tonumber(ARGV[2]) or 100
+local jobs = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', ARGV[1], 'LIMIT', 0, limit)
+local promoted = {}
+for i = 1, #jobs do
+  local jobId = jobs[i]
+  if redis.call('ZREM', KEYS[1], jobId) == 1 then
+    redis.call('RPUSH', KEYS[2], jobId)
+    promoted[#promoted + 1] = jobId
+  end
+end
+return promoted
+`.trim(),
+  },
+
+  /**
+   * Heartbeat an active job, optionally verifying the active lease token.
+   * KEYS[1] = active list
+   * KEYS[2] = active-leases hash
+   * KEYS[3] = job hash
+   * ARGV[1] = jobId
+   * ARGV[2] = now (ms)
+   * ARGV[3] = leaseToken (empty string skips token check for manual heartbeats)
+   * Returns: 1 if renewed, 0 if job is no longer active or lease was lost
+   */
+  heartbeat: {
+    name: 'heartbeat',
+    numberOfKeys: 3,
+    lua: `
+if not redis.call('LPOS', KEYS[1], ARGV[1]) then
+  return 0
+end
+
+local expectedToken = ARGV[3]
+local currentLease = redis.call('HGET', KEYS[2], ARGV[1])
+if expectedToken ~= '' and currentLease then
+  local sep = string.find(currentLease, ':', 1, true)
+  local storedToken = sep and string.sub(currentLease, sep + 1) or currentLease
+  if storedToken ~= expectedToken then
+    return 0
+  end
+  redis.call('HSET', KEYS[2], ARGV[1], ARGV[2] .. ':' .. expectedToken)
+elseif currentLease then
+  local sep = string.find(currentLease, ':', 1, true)
+  local storedToken = sep and string.sub(currentLease, sep + 1) or ''
+  redis.call('HSET', KEYS[2], ARGV[1], ARGV[2] .. ':' .. storedToken)
+end
+
+redis.call('HSET', KEYS[3], 'heartbeatAt', ARGV[2])
+return 1
+`.trim(),
+  },
+
+  /**
+   * Atomically move an active job to completed (or remove it when removeOnComplete is set).
+   * KEYS[1] = active list
+   * KEYS[2] = completed list
+   * KEYS[3] = job hash
+   * KEYS[4] = active-leases hash
+   * ARGV[1] = jobId
+   * ARGV[2] = now (ms)
+   * ARGV[3] = returnvalue JSON
+   * ARGV[4] = leaseToken (empty string bypasses token check for direct calls)
+   * ARGV[5] = removeOnComplete ('1' = delete immediately, '0' = keep, '>0' = max keep count as positive int string prefixed with 'cap:')
+   * Returns: 1 if moved, 0 if lease mismatch or job not active (when leaseToken set)
+   */
+  moveToCompleted: {
+    name: 'moveToCompleted',
+    numberOfKeys: 4,
+    lua: `
+local jobId = ARGV[1]
+local expectedToken = ARGV[4]
+local currentLease = redis.call('HGET', KEYS[4], jobId)
+
+if expectedToken ~= '' then
+  if currentLease then
+    local sep = string.find(currentLease, ':', 1, true)
+    local storedToken = sep and string.sub(currentLease, sep + 1) or currentLease
+    if storedToken ~= expectedToken then
+      return 0
+    end
+  end
+  if redis.call('LREM', KEYS[1], 0, jobId) == 0 then
+    return 0
+  end
+else
+  redis.call('LREM', KEYS[1], 0, jobId)
+end
+
+redis.call('HDEL', KEYS[4], jobId)
+redis.call('HDEL', KEYS[3], 'failedReason', 'leaseToken')
+
+local removeMode = ARGV[5]
+if removeMode == '1' then
+  redis.call('DEL', KEYS[3])
+  return 1
+end
+
+redis.call('HSET', KEYS[3], 'finishedOn', ARGV[2], 'returnvalue', ARGV[3])
+redis.call('LREM', KEYS[2], 0, jobId)
+redis.call('LPUSH', KEYS[2], jobId)
+
+if string.sub(removeMode, 1, 4) == 'cap:' then
+  local cap = tonumber(string.sub(removeMode, 5))
+  if cap and cap >= 0 then
+    if cap == 0 then
+      redis.call('DEL', KEYS[2])
+    else
+      redis.call('LTRIM', KEYS[2], 0, cap - 1)
+    end
+  end
+end
+
+return 1
+`.trim(),
+  },
+
+  /**
+   * Atomically move an active job to failed (terminal failure).
+   * KEYS[1] = active list
+   * KEYS[2] = failed list
+   * KEYS[3] = job hash
+   * KEYS[4] = active-leases hash
+   * ARGV[1] = jobId
+   * ARGV[2] = now (ms)
+   * ARGV[3] = failedReason
+   * ARGV[4] = stacktrace JSON
+   * ARGV[5] = leaseToken
+   * ARGV[6] = removeOnFail ('1' | '0' | 'cap:<n>')
+   * Returns: new attemptsMade (positive int), or 0 if lease mismatch
+   */
+  moveToFailed: {
+    name: 'moveToFailed',
+    numberOfKeys: 4,
+    lua: `
+local jobId = ARGV[1]
+local expectedToken = ARGV[5]
+local currentLease = redis.call('HGET', KEYS[4], jobId)
+
+if expectedToken ~= '' then
+  if currentLease then
+    local sep = string.find(currentLease, ':', 1, true)
+    local storedToken = sep and string.sub(currentLease, sep + 1) or currentLease
+    if storedToken ~= expectedToken then
+      return 0
+    end
+  end
+  if redis.call('LREM', KEYS[1], 0, jobId) == 0 then
+    return 0
+  end
+else
+  redis.call('LREM', KEYS[1], 0, jobId)
+end
+
+redis.call('HDEL', KEYS[4], jobId)
+redis.call('HDEL', KEYS[3], 'leaseToken')
+
+local attemptsMade = redis.call('HINCRBY', KEYS[3], 'attemptsMade', 1)
+local removeMode = ARGV[6]
+if removeMode == '1' then
+  redis.call('DEL', KEYS[3])
+  return attemptsMade
+end
+
+redis.call('HSET', KEYS[3], 'finishedOn', ARGV[2], 'failedReason', ARGV[3], 'stacktrace', ARGV[4])
+redis.call('LREM', KEYS[2], 0, jobId)
+redis.call('LPUSH', KEYS[2], jobId)
+
+if string.sub(removeMode, 1, 4) == 'cap:' then
+  local cap = tonumber(string.sub(removeMode, 5))
+  if cap and cap >= 0 then
+    if cap == 0 then
+      redis.call('DEL', KEYS[2])
+    else
+      redis.call('LTRIM', KEYS[2], 0, cap - 1)
+    end
+  end
+end
+
+return attemptsMade
+`.trim(),
+  },
+
+  /**
+   * Atomically move a retryable failed active job to delayed (WITHOUT adding to failed or setting finishedOn).
+   * KEYS[1] = active list
+   * KEYS[2] = delayed zset
+   * KEYS[3] = job hash
+   * KEYS[4] = active-leases hash
+   * ARGV[1] = jobId
+   * ARGV[2] = processAt (ms)
+   * ARGV[3] = failedReason
+   * ARGV[4] = stacktrace JSON
+   * ARGV[5] = leaseToken
+   * Returns: new attemptsMade (positive int), or 0 if lease mismatch
+   */
+  moveToDelayedRetry: {
+    name: 'moveToDelayedRetry',
+    numberOfKeys: 4,
+    lua: `
+local jobId = ARGV[1]
+local expectedToken = ARGV[5]
+local currentLease = redis.call('HGET', KEYS[4], jobId)
+
+if expectedToken ~= '' and currentLease then
+  local sep = string.find(currentLease, ':', 1, true)
+  local storedToken = sep and string.sub(currentLease, sep + 1) or currentLease
+  if storedToken ~= expectedToken then
+    return 0
+  end
+end
+
+redis.call('LREM', KEYS[1], 0, jobId)
+redis.call('HDEL', KEYS[4], jobId)
+redis.call('HDEL', KEYS[3], 'finishedOn', 'processedOn', 'heartbeatAt', 'leaseToken')
+local attemptsMade = redis.call('HINCRBY', KEYS[3], 'attemptsMade', 1)
+redis.call('HSET', KEYS[3], 'failedReason', ARGV[3], 'stacktrace', ARGV[4])
+redis.call('ZADD', KEYS[2], tonumber(ARGV[2]), jobId)
+return attemptsMade
+`.trim(),
+  },
+
+  /**
+   * Atomically move a retryable failed active job immediately back to waiting.
+   * KEYS[1] = active list
+   * KEYS[2] = waiting list
+   * KEYS[3] = job hash
+   * KEYS[4] = active-leases hash
+   * ARGV[1] = jobId
+   * ARGV[2] = failedReason
+   * ARGV[3] = stacktrace JSON
+   * ARGV[4] = leaseToken
+   * Returns: new attemptsMade (positive int), or 0 if lease mismatch
+   */
+  retryImmediate: {
+    name: 'retryImmediate',
+    numberOfKeys: 4,
+    lua: `
+local jobId = ARGV[1]
+local expectedToken = ARGV[4]
+local currentLease = redis.call('HGET', KEYS[4], jobId)
+
+if expectedToken ~= '' and currentLease then
+  local sep = string.find(currentLease, ':', 1, true)
+  local storedToken = sep and string.sub(currentLease, sep + 1) or currentLease
+  if storedToken ~= expectedToken then
+    return 0
+  end
+end
+
+redis.call('LREM', KEYS[1], 0, jobId)
+redis.call('HDEL', KEYS[4], jobId)
+redis.call('HDEL', KEYS[3], 'finishedOn', 'processedOn', 'heartbeatAt', 'leaseToken')
+local attemptsMade = redis.call('HINCRBY', KEYS[3], 'attemptsMade', 1)
+redis.call('HSET', KEYS[3], 'failedReason', ARGV[2], 'stacktrace', ARGV[3])
+redis.call('RPUSH', KEYS[2], jobId)
+return attemptsMade
+`.trim(),
+  },
+
+  /**
+   * Atomically retry a job currently in the failed list.
+   * KEYS[1] = failed list
+   * KEYS[2] = waiting list
+   * KEYS[3] = job hash
+   * ARGV[1] = jobId
+   * Returns: 1 if retried, 0 if job was not in failed list
+   */
+  retryFailedJob: {
+    name: 'retryFailedJob',
+    numberOfKeys: 3,
+    lua: `
+local removed = redis.call('LREM', KEYS[1], 0, ARGV[1])
+if removed == 0 then
+  return 0
+end
+redis.call('HDEL', KEYS[3], 'finishedOn', 'failedReason', 'processedOn', 'heartbeatAt', 'leaseToken')
+redis.call('RPUSH', KEYS[2], ARGV[1])
+return 1
+`.trim(),
+  },
+
+  /**
+   * Atomically remove a job from all state collections without WRONGTYPE errors.
+   * KEYS[1] = active list
+   * KEYS[2] = waiting list
+   * KEYS[3] = completed list
+   * KEYS[4] = failed list
+   * KEYS[5] = paused list
+   * KEYS[6] = delayed zset
+   * KEYS[7] = dependency-wait set
+   * KEYS[8] = job hash
+   * KEYS[9] = dependents set
+   * KEYS[10] = active-leases hash
+   * ARGV[1] = jobId
+   * Returns: array of dependent jobIds
+   */
+  removeJob: {
+    name: 'removeJob',
+    numberOfKeys: 10,
+    lua: `
+local jobId = ARGV[1]
+redis.call('LREM', KEYS[1], 0, jobId)
+redis.call('LREM', KEYS[2], 0, jobId)
+redis.call('LREM', KEYS[3], 0, jobId)
+redis.call('LREM', KEYS[4], 0, jobId)
+redis.call('LREM', KEYS[5], 0, jobId)
+redis.call('ZREM', KEYS[6], jobId)
+redis.call('SREM', KEYS[7], jobId)
+redis.call('HDEL', KEYS[10], jobId)
+local dependents = redis.call('SMEMBERS', KEYS[9])
+redis.call('DEL', KEYS[8], KEYS[9])
+return dependents
+`.trim(),
+  },
+
+  /**
+   * Atomically move a job from waiting or delayed into the per-job paused list.
+   * KEYS[1] = waiting list
+   * KEYS[2] = delayed zset
+   * KEYS[3] = paused list
+   * KEYS[4] = job hash
+   * ARGV[1] = jobId
+   * Returns: 1 if paused, 0 otherwise
+   */
+  bulkPauseJob: {
+    name: 'bulkPauseJob',
+    numberOfKeys: 4,
+    lua: `
+local jobId = ARGV[1]
+if redis.call('EXISTS', KEYS[4]) == 0 then
+  return 0
+end
+local fromWaiting = redis.call('LREM', KEYS[1], 0, jobId)
+local delayScore = redis.call('ZSCORE', KEYS[2], jobId)
+local fromDelayed = redis.call('ZREM', KEYS[2], jobId)
+if fromWaiting > 0 or fromDelayed > 0 then
+  if delayScore then
+    redis.call('HSET', KEYS[4], 'pausedDelayScore', tostring(delayScore))
+  end
+  redis.call('HSET', KEYS[4], 'status', 'paused')
+  redis.call('RPUSH', KEYS[3], jobId)
+  return 1
+end
+return 0
+`.trim(),
+  },
+
+  /**
+   * Atomically move a job from per-job paused list back to waiting (or delayed if still in future).
+   * KEYS[1] = paused list
+   * KEYS[2] = waiting list
+   * KEYS[3] = delayed zset
+   * KEYS[4] = job hash
+   * ARGV[1] = jobId
+   * ARGV[2] = now (ms)
+   * Returns: 1 if resumed, 0 otherwise
+   */
+  bulkResumeJob: {
+    name: 'bulkResumeJob',
+    numberOfKeys: 4,
+    lua: `
+local jobId = ARGV[1]
+local removed = redis.call('LREM', KEYS[1], 0, jobId)
+if removed == 0 then
+  return 0
+end
+local delayScore = tonumber(redis.call('HGET', KEYS[4], 'pausedDelayScore'))
+redis.call('HDEL', KEYS[4], 'pausedDelayScore', 'status')
+if delayScore and delayScore > tonumber(ARGV[2]) then
+  redis.call('ZADD', KEYS[3], delayScore, jobId)
+else
+  redis.call('RPUSH', KEYS[2], jobId)
+end
+return 1
+`.trim(),
+  },
+
+  /**
+   * Atomically unblock a dependent job only once (only if SREM returns 1).
+   * KEYS[1] = dependency-wait set
+   * KEYS[2] = waiting list
+   * KEYS[3] = delayed zset
+   * ARGV[1] = depJobId
+   * ARGV[2] = processAt (ms, 0 for immediate)
+   * ARGV[3] = lifo ('1' or '0')
+   * Returns: 1 if unblocked, 0 if already unblocked
+   */
+  unblockDependent: {
+    name: 'unblockDependent',
+    numberOfKeys: 3,
+    lua: `
+if redis.call('SREM', KEYS[1], ARGV[1]) == 0 then
+  return 0
+end
+local processAt = tonumber(ARGV[2]) or 0
+if processAt > 0 then
+  redis.call('ZADD', KEYS[3], processAt, ARGV[1])
+elseif ARGV[3] == '1' then
+  redis.call('LPUSH', KEYS[2], ARGV[1])
+else
+  redis.call('RPUSH', KEYS[2], ARGV[1])
+end
+return 1
+`.trim(),
+  },
+
+  /**
+   * Atomically recover or fail a stalled active job after verifying no recent heartbeat.
+   * KEYS[1] = active list
+   * KEYS[2] = waiting list
+   * KEYS[3] = failed list
+   * KEYS[4] = job hash
+   * KEYS[5] = active-leases hash
+   * ARGV[1] = jobId
+   * ARGV[2] = cutoffTs (now - lease)
+   * ARGV[3] = maxStalledRetries
+   * ARGV[4] = now (ms)
+   * ARGV[5] = failReason
+   * Returns: 0 = not stalled / already moved, 1 = requeued to waiting, 2 = failed (exceeded maxStalledRetries)
+   */
+  stalledRecover: {
+    name: 'stalledRecover',
+    numberOfKeys: 5,
+    lua: `
+local jobId = ARGV[1]
+local cutoff = tonumber(ARGV[2])
+local maxStalled = tonumber(ARGV[3]) or 3
+
+local leaseVal = redis.call('HGET', KEYS[5], jobId)
+local leaseTs = nil
+if leaseVal then
+  local sep = string.find(leaseVal, ':', 1, true)
+  leaseTs = tonumber(sep and string.sub(leaseVal, 1, sep - 1) or leaseVal)
+end
+
+local hbTs = tonumber(redis.call('HGET', KEYS[4], 'heartbeatAt'))
+local procTs = tonumber(redis.call('HGET', KEYS[4], 'processedOn'))
+local seen = hbTs
+if leaseTs and (not seen or leaseTs > seen) then
+  seen = leaseTs
+end
+if not seen then
+  seen = procTs
+end
+
+if seen and seen > cutoff then
+  return 0
+end
+
+if redis.call('LREM', KEYS[1], 0, jobId) == 0 then
+  return 0
+end
+
+redis.call('HDEL', KEYS[5], jobId)
+redis.call('HDEL', KEYS[4], 'leaseToken', 'heartbeatAt', 'processedOn')
+
+local stalledCount = tonumber(redis.call('HGET', KEYS[4], 'stalledCount')) or 0
+if stalledCount < maxStalled then
+  redis.call('HINCRBY', KEYS[4], 'stalledCount', 1)
+  redis.call('HINCRBY', KEYS[4], 'attemptsMade', 1)
+  redis.call('RPUSH', KEYS[2], jobId)
+  return 1
+end
+
+redis.call('HINCRBY', KEYS[4], 'stalledCount', 1)
+redis.call('HINCRBY', KEYS[4], 'attemptsMade', 1)
+redis.call('HSET', KEYS[4], 'finishedOn', ARGV[4], 'failedReason', ARGV[5])
+redis.call('LREM', KEYS[3], 0, jobId)
+redis.call('LPUSH', KEYS[3], jobId)
+return 2
+`.trim(),
+  },
+
+  /**
+   * Atomic compare-and-delete for distributed lock release.
+   * KEYS[1] = lockKey
+   * ARGV[1] = token
+   * Returns: 1 if released, 0 if not owned
+   */
+  lockRelease: {
+    name: 'lockRelease',
+    numberOfKeys: 1,
+    lua: `
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+  return redis.call('DEL', KEYS[1])
+end
+return 0
+`.trim(),
+  },
+
+  /**
+   * Atomic compare-and-pexpire for distributed lock extension.
+   * KEYS[1] = lockKey
+   * ARGV[1] = token
+   * ARGV[2] = durationMs
+   * Returns: 1 if extended, 0 if not owned
+   */
+  lockExtend: {
+    name: 'lockExtend',
+    numberOfKeys: 1,
+    lua: `
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+  return redis.call('PEXPIRE', KEYS[1], tonumber(ARGV[2]))
+end
+return 0
+`.trim(),
+  },
+
+  /**
+   * Atomic leader heartbeat (only refreshes if this instance still owns leadership).
+   * Stored value format: JSON or "<instanceId>|<term>|<timestamp>"
+   * KEYS[1] = leaderKey
+   * ARGV[1] = expectedPrefix ("<instanceId>|")
+   * ARGV[2] = newValue
+   * ARGV[3] = ttlMs
+   * Returns: 1 if refreshed, 0 if leadership was lost
+   */
+  leaderHeartbeat: {
+    name: 'leaderHeartbeat',
+    numberOfKeys: 1,
+    lua: `
+local current = redis.call('GET', KEYS[1])
+if not current then
+  return 0
+end
+local prefix = ARGV[1]
+if string.sub(current, 1, #prefix) ~= prefix then
+  return 0
+end
+redis.call('SET', KEYS[1], ARGV[2], 'PX', tonumber(ARGV[3]))
+return 1
+`.trim(),
+  },
+
+  /**
+   * Atomic leader step-down (exact prefix check prevents worker-1 matching worker-10).
+   * KEYS[1] = leaderKey
+   * ARGV[1] = expectedPrefix ("<instanceId>|")
+   * Returns: 1 if deleted, 0 if not leader
+   */
+  leaderStepDown: {
+    name: 'leaderStepDown',
+    numberOfKeys: 1,
+    lua: `
+local current = redis.call('GET', KEYS[1])
+if not current then
+  return 0
+end
+local prefix = ARGV[1]
+if string.sub(current, 1, #prefix) == prefix then
+  return redis.call('DEL', KEYS[1])
+end
+return 0
+`.trim(),
+  },
+
+  /**
+   * Atomic fixed-window counter for middleware rate-limiting / throttling.
+   * KEYS[1] = counter key
+   * ARGV[1] = max allowed
+   * ARGV[2] = ttlSeconds
+   * Returns: { allowed (0|1), currentCount }
+   */
+  middlewareRateLimit: {
+    name: 'middlewareRateLimit',
+    numberOfKeys: 1,
+    lua: `
+local max = tonumber(ARGV[1])
+local ttl = tonumber(ARGV[2])
+local current = tonumber(redis.call('GET', KEYS[1])) or 0
+if current >= max then
+  return { 0, current }
+end
+local nextVal = redis.call('INCR', KEYS[1])
+if nextVal == 1 and ttl > 0 then
+  redis.call('EXPIRE', KEYS[1], ttl)
+end
+return { 1, nextVal }
+`.trim(),
+  },
+
+  /**
+   * Atomically claim a waiting batch so only one caller can process it.
+   * KEYS[1] = batch hash key
+   * ARGV[1] = now (ms)
+   * Returns: 1 if claimed, 0 if missing or already active/completed/failed
+   */
+  batchClaim: {
+    name: 'batchClaim',
+    numberOfKeys: 1,
+    lua: `
+if redis.call('EXISTS', KEYS[1]) == 0 then
+  return 0
+end
+local status = redis.call('HGET', KEYS[1], 'status')
+if status ~= 'waiting' then
+  return 0
+end
+redis.call('HSET', KEYS[1], 'status', 'active', 'processingAt', ARGV[1])
+return 1
+`.trim(),
+  },
+
+  /**
+   * Atomically pop a batch of IDs from a DLQ list without dropping concurrently added items.
+   * KEYS[1] = dlq list key
+   * ARGV[1] = batchSize
+   * Returns: array of popped jobIds
+   */
+  dlqClearBatch: {
+    name: 'dlqClearBatch',
+    numberOfKeys: 1,
+    lua: `
+local count = tonumber(ARGV[1]) or 100
+local items = redis.call('LRANGE', KEYS[1], 0, count - 1)
+if #items > 0 then
+  redis.call('LTRIM', KEYS[1], #items, -1)
+end
+return items
+`.trim(),
+  },
+
+  /**
+   * Atomically remove a queue from a group and clean up empty group metadata.
+   * KEYS[1] = group members set
+   * KEYS[2] = group meta hash
+   * KEYS[3] = global groups set
+   * ARGV[1] = queueName
+   * ARGV[2] = groupName
+   * Returns: remaining member count
+   */
+  groupRemoveQueue: {
+    name: 'groupRemoveQueue',
+    numberOfKeys: 3,
+    lua: `
+redis.call('SREM', KEYS[1], ARGV[1])
+local remaining = redis.call('SCARD', KEYS[1])
+if remaining == 0 then
+  redis.call('DEL', KEYS[1], KEYS[2])
+  redis.call('SREM', KEYS[3], ARGV[2])
+end
+return remaining
+`.trim(),
+  },
+
+  /**
+   * Atomically move up to count jobs from a priority bucket list to the waiting list.
+   * Priority lists store FIFO items via RPUSH (or LIFO via LPUSH), so LPOP drains
+   * each bucket in order and RPUSH preserves highest-to-lowest priority order in waiting.
+   * KEYS[1] = priority bucket list
+   * KEYS[2] = waiting list
+   * ARGV[1] = maxCount
+   * Returns: number of moved jobs
+   */
+  priorityMoveBatch: {
+    name: 'priorityMoveBatch',
+    numberOfKeys: 2,
+    lua: `
+local maxCount = tonumber(ARGV[1]) or 100
+local moved = 0
+for i = 1, maxCount do
+  local jobId = redis.call('LPOP', KEYS[1])
+  if not jobId then
+    break
+  end
+  redis.call('RPUSH', KEYS[2], jobId)
+  moved = moved + 1
+end
+return moved
+`.trim(),
+  },
+
+  /**
+   * Atomically move a job between priority lists and update its serialized opts.
+   * KEYS[1] = old priority list
+   * KEYS[2] = new priority list
+   * KEYS[3] = job hash
+   * ARGV[1] = jobId
+   * ARGV[2] = updated opts JSON
+   * ARGV[3] = lifo ('1' or '0')
+   * Returns: 1 if moved, 0 if not found in old priority list
+   */
+  changePriority: {
+    name: 'changePriority',
+    numberOfKeys: 3,
+    lua: `
+local removed = redis.call('LREM', KEYS[1], 0, ARGV[1])
+if removed == 0 then
+  return 0
+end
+redis.call('HSET', KEYS[3], 'opts', ARGV[2])
+if ARGV[3] == '1' then
+  redis.call('LPUSH', KEYS[2], ARGV[1])
+else
+  redis.call('RPUSH', KEYS[2], ARGV[1])
+end
+return 1
+`.trim(),
+  },
+}

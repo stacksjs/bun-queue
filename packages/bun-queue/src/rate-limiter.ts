@@ -8,73 +8,109 @@ export interface RateLimitResult {
   resetIn: number
 }
 
+function getPropertyByPath(obj: unknown, path: string): unknown {
+  if (!obj || typeof obj !== 'object') return undefined
+  if (!path.includes('.')) {
+    return (obj as Record<string, unknown>)[path]
+  }
+  let cur: unknown = obj
+  for (const segment of path.split('.')) {
+    if (cur === null || cur === undefined || typeof cur !== 'object') return undefined
+    cur = (cur as Record<string, unknown>)[segment]
+  }
+  return cur
+}
+
 export class RateLimiter {
   queue: Queue
   options: RateLimiterOptions
 
   constructor(queue: Queue, options: RateLimiterOptions) {
+    if (!Number.isFinite(options.max) || options.max <= 0) {
+      throw new Error('RateLimiter max must be a positive number')
+    }
+    if (!Number.isFinite(options.duration) || options.duration <= 0) {
+      throw new Error('RateLimiter duration must be a positive number')
+    }
     this.queue = queue
     this.options = options
   }
 
-  /**
-   * Check if the rate limit has been exceeded
-   */
-  async check(data?: any): Promise<RateLimitResult> {
-    const key = this.queue.getKey('limit')
-    const now = Date.now()
+  private buildFullKey(identifier: string): string {
+    return `${this.queue.getKey('limit')}:${identifier}`
+  }
 
-    // Determine the identifier based on keyPrefix if provided
+  private resolveIdentifier(data?: any): string {
     let identifier = this.queue.name
 
-    if (this.options.keyPrefix && data) {
+    if (this.options.keyPrefix && data !== undefined && data !== null) {
       if (typeof this.options.keyPrefix === 'function') {
-        // Use the function to generate a key from the data
         const keyValue = this.options.keyPrefix(data)
-        identifier = `${this.queue.name}:${keyValue}`
+        if (keyValue !== undefined && keyValue !== null) {
+          identifier = `${this.queue.name}:${String(keyValue)}`
+        }
       }
       else {
-        // Use the keyPrefix as a property path in the data object
-        const keyValue = data[this.options.keyPrefix]
-        if (keyValue) {
-          identifier = `${this.queue.name}:${keyValue}`
+        const keyValue = getPropertyByPath(data, this.options.keyPrefix)
+        if (keyValue !== undefined && keyValue !== null) {
+          identifier = `${this.queue.name}:${String(keyValue)}`
         }
       }
     }
 
+    return identifier
+  }
+
+  private async runCheck(identifier: string, peekOnly: boolean): Promise<RateLimitResult> {
+    const fullKey = this.buildFullKey(identifier)
+    const now = Date.now()
+    const memberId = `${now}:${crypto.randomUUID()}`
+
     const result = await scriptLoader.execCommand(
       this.queue.redisClient,
       'rateLimit',
-      [key],
-      [identifier, this.options.max.toString(), this.options.duration.toString(), now.toString()],
+      [fullKey],
+      [
+        this.options.max.toString(),
+        this.options.duration.toString(),
+        now.toString(),
+        memberId,
+        peekOnly ? '1' : '0',
+      ],
     )
 
     return {
-      limited: result[0] === 1,
-      remaining: result[1],
-      resetIn: result[2],
+      limited: Number(result[0]) === 1,
+      remaining: Number(result[1]) || 0,
+      resetIn: Number(result[2]) || 0,
     }
   }
 
   /**
-   * Check if the rate limit has been exceeded for a specific key
+   * Check and consume a rate-limit token.
+   */
+  async check(data?: any): Promise<RateLimitResult> {
+    return this.runCheck(this.resolveIdentifier(data), false)
+  }
+
+  /**
+   * Peek rate-limit status without consuming a token.
+   */
+  async peek(data?: any): Promise<RateLimitResult> {
+    return this.runCheck(this.resolveIdentifier(data), true)
+  }
+
+  /**
+   * Check and consume a rate-limit token for an explicit key.
    */
   async checkByKey(key: string): Promise<RateLimitResult> {
-    const identifier = `${this.queue.name}:${key}`
-    const limitKey = this.queue.getKey('limit')
-    const now = Date.now()
+    return this.runCheck(`${this.queue.name}:${key}`, false)
+  }
 
-    const result = await scriptLoader.execCommand(
-      this.queue.redisClient,
-      'rateLimit',
-      [limitKey],
-      [identifier, this.options.max.toString(), this.options.duration.toString(), now.toString()],
-    )
-
-    return {
-      limited: result[0] === 1,
-      remaining: result[1],
-      resetIn: result[2],
-    }
+  /**
+   * Peek rate-limit status for an explicit key without consuming a token.
+   */
+  async peekByKey(key: string): Promise<RateLimitResult> {
+    return this.runCheck(`${this.queue.name}:${key}`, true)
   }
 }

@@ -1,24 +1,25 @@
 import { dts } from 'bun-plugin-dtsx'
-import { cpSync, rmSync, statSync } from 'node:fs'
+import { rmSync } from 'node:fs'
 
 // Library build only. The CLI (bin/cli.ts) is shipped as a compiled
-// binary via the `compile` script, not through dist — including it here
-// shifted Bun's output root and emitted dist/src/index.js instead of the
-// dist/index.js that package exports resolve to.
+// binary via the `compile` script or invoked directly via `bin`.
+// All Redis Lua scripts are bundled directly inside src/commands/scripts.ts,
+// so dist/ requires no external .lua runtime assets.
 rmSync('./dist', { recursive: true, force: true })
 
-await Bun.build({
+const result = await Bun.build({
   entrypoints: ['src/index.ts'],
   outdir: './dist',
   target: 'bun',
   minify: true,
+  packages: 'external',
   plugins: [dts({ build: { config: { root: 'src' } } })],
 })
 
-// Redis commands are runtime assets loaded relative to the compiled module.
-// Keep the package-local build used by prepublishOnly complete on a clean
-// checkout instead of relying on a prior root build to populate dist.
-cpSync('src/commands', 'dist/commands', {
-  recursive: true,
-  filter: source => statSync(source).isDirectory() || source.endsWith('.lua'),
-})
+if (!result.success) {
+  for (const log of result.logs) {
+    // eslint-disable-next-line no-console
+    console.error(log)
+  }
+  throw new Error('Failed to build @stacksjs/bun-queue')
+}

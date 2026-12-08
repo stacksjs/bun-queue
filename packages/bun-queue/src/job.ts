@@ -59,6 +59,9 @@ export class Job<T = any> {
     }
 
     const parsed = parseJob(jobObj)
+    if (!parsed) {
+      throw new Error(`Job ${this.id} not found`)
+    }
 
     this.data = parsed.data
     this.name = parsed.name

@@ -21,33 +21,54 @@ const pack = Bun.spawnSync([
 if (!pack.success)
   throw new Error(`npm pack verification failed: ${pack.stderr.toString()}`)
 
-const reports = JSON.parse(pack.stdout.toString()) as PackReport[]
-const packedFiles = new Set(reports[0]?.files?.map(file => file.path) || [])
-if (!packedFiles.has('dist/commands/addStandardJob-8.lua') || !packedFiles.has('dist/commands/includes/storeJob.lua'))
-  throw new Error('Publishable npm tarball is missing Redis command assets')
+const parsed = JSON.parse(pack.stdout.toString()) as PackReport[] | Record<string, PackReport>
+const report = Array.isArray(parsed) ? parsed[0] : Object.values(parsed)[0]
+const packedFiles = new Set(report?.files?.map(file => file.path) || [])
+if (!packedFiles.has('dist/index.js') || !packedFiles.has('dist/index.d.ts'))
+  throw new Error('Publishable npm tarball is missing dist/index.js or dist/index.d.ts')
 
-const commandDir = resolve(import.meta.dir, '../packages/bun-queue/dist/commands')
-if (!existsSync(resolve(commandDir, 'addStandardJob-8.lua')) || !existsSync(resolve(commandDir, 'includes/storeJob.lua')))
-  throw new Error('Published dist is missing Redis command assets')
+const distIndex = resolve(import.meta.dir, '../packages/bun-queue/dist/index.js')
+if (!existsSync(distIndex))
+  throw new Error('Published dist/index.js does not exist')
 
 const artifactUrl = new URL('../packages/bun-queue/dist/index.js', import.meta.url).href
 const { Queue } = await import(artifactUrl)
-const queue = new Queue(`published-contract-${process.pid}`, {
-  driver: 'redis',
-  redis: { url: process.env.REDIS_URL || 'redis://127.0.0.1:6379/0' },
-})
 
+// Always verify the bundled artifact with the in-memory driver
+const memQueue = new Queue(`published-memory-${process.pid}`, { driver: 'memory', logLevel: 'silent' })
 try {
-  if (!await queue.ping()) throw new Error('Published queue could not ping Redis')
-  await queue.empty()
-  const job = await queue.add({ artifact: 'published-dist' })
-  const stored = await queue.getJob(job.id)
-  if (stored?.data?.artifact !== 'published-dist') throw new Error('Published queue could not round-trip a job')
-  await queue.removeJob(job.id)
-  if (await queue.getJob(job.id)) throw new Error('Published queue could not remove a job')
-  console.log(`Publishable npm artifact includes ${packedFiles.size} files, loaded ${commandDir}, and passed a live Redis round trip`)
+  if (!await memQueue.ping()) throw new Error('Published memory queue could not ping')
+  const job = await memQueue.add({ artifact: 'published-memory' })
+  const stored = await memQueue.getJob(job.id)
+  if (stored?.data?.artifact !== 'published-memory') throw new Error('Published memory queue could not round-trip a job')
+  await memQueue.removeJob(job.id)
+  if (await memQueue.getJob(job.id)) throw new Error('Published memory queue could not remove a job')
 }
 finally {
-  await queue.empty()
-  await queue.close()
+  await memQueue.empty()
+  await memQueue.close()
 }
+
+// Verify live Redis round-trip when REDIS_URL is configured (e.g., CI)
+if (process.env.REDIS_URL) {
+  const queue = new Queue(`published-contract-${process.pid}`, {
+    driver: 'redis',
+    redis: { url: process.env.REDIS_URL },
+  })
+  try {
+    if (!await queue.ping()) throw new Error('Published queue could not ping Redis')
+    await queue.empty()
+    const job = await queue.add({ artifact: 'published-dist' })
+    const stored = await queue.getJob(job.id)
+    if (stored?.data?.artifact !== 'published-dist') throw new Error('Published queue could not round-trip a job')
+    await queue.removeJob(job.id)
+    if (await queue.getJob(job.id)) throw new Error('Published queue could not remove a job')
+  }
+  finally {
+    await queue.empty()
+    await queue.close()
+  }
+}
+
+// eslint-disable-next-line no-console
+console.log(`Publishable npm artifact includes ${packedFiles.size} files and passed round-trip verification`)

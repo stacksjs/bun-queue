@@ -2,12 +2,48 @@ import type { BackoffOptions, JobOptions, QueueConfig } from './types'
 import { RedisClient } from 'bun'
 import process from 'node:process'
 import { config } from './config'
+import { DatabaseRedisClient, MemoryRedisClient } from './drivers'
+
+const MAX_BACKOFF_MS = 24 * 60 * 60 * 1000 * 30 // 30 days cap to prevent overflow to Infinity
 
 /**
  * Resolves the connection URL for Redis / Dragonfly / Valkey drivers.
+ * When `driver` is explicitly specified on `queueConfig`, that driver's URL
+ * and environment variable take priority before falling back to the generic
+ * dragonfly > valkey > redis precedence.
  */
 export function resolveRedisUrl(queueConfig?: QueueConfig): string {
   const cfg = queueConfig || config
+  const driver = cfg.driver
+
+  if (driver === 'redis') {
+    return (
+      cfg.redis?.url
+      || process.env.REDIS_URL
+      || 'redis://localhost:6379'
+    )
+  }
+
+  if (driver === 'valkey') {
+    return (
+      cfg.valkey?.url
+      || process.env.VALKEY_URL
+      || cfg.redis?.url
+      || process.env.REDIS_URL
+      || 'redis://localhost:6379'
+    )
+  }
+
+  if (driver === 'dragonfly') {
+    return (
+      cfg.dragonfly?.url
+      || process.env.DRAGONFLY_URL
+      || cfg.redis?.url
+      || process.env.REDIS_URL
+      || 'redis://localhost:6379'
+    )
+  }
+
   return (
     cfg.dragonfly?.url
     || cfg.valkey?.url
@@ -20,7 +56,16 @@ export function resolveRedisUrl(queueConfig?: QueueConfig): string {
 }
 
 /**
- * Gets a Redis-compatible client (Redis, Dragonfly, or Valkey) from the config or creates a new one
+ * Checks whether the config supplies a caller-owned client instance.
+ */
+export function hasExternalClient(queueConfig?: QueueConfig): boolean {
+  const cfg = queueConfig || config
+  return Boolean(cfg.dragonfly?.client || cfg.valkey?.client || cfg.redis?.client)
+}
+
+/**
+ * Gets a Redis-compatible client (Redis, Dragonfly, Valkey, Memory, or SQLite Database)
+ * from the config or creates a new one.
  */
 export function getRedisClient(queueConfig?: QueueConfig): RedisClient {
   const cfg = queueConfig || config
@@ -30,35 +75,53 @@ export function getRedisClient(queueConfig?: QueueConfig): RedisClient {
     return existingClient
   }
 
+  if (cfg.driver === 'memory') {
+    return new MemoryRedisClient(cfg.memory?.store) as unknown as RedisClient
+  }
+
+  if (cfg.driver === 'database') {
+    return new DatabaseRedisClient({
+      path: cfg.database?.path,
+      table: cfg.database?.table || cfg.table,
+    }) as unknown as RedisClient
+  }
+
   return new RedisClient(resolveRedisUrl(cfg))
 }
 
 /**
- * Generates a unique job ID
+ * Generates a cryptographically strong unique ID.
  */
 export function generateId(): string {
-  return Date.now().toString(36) + Math.random().toString(36).substring(2, 15)
+  return crypto.randomUUID()
+}
+
+function stripUndefined<T extends Record<string, any>>(obj?: T): Partial<T> {
+  if (!obj) return {}
+  const out: Partial<T> = {}
+  for (const [k, v] of Object.entries(obj)) {
+    if (v !== undefined) {
+      (out as Record<string, any>)[k] = v
+    }
+  }
+  return out
 }
 
 /**
- * Merges job options with defaults
+ * Merges job options with global defaults and optional queue-level defaults,
+ * ignoring explicit `undefined` values so defaults are preserved.
  */
-export function mergeOptions(options?: JobOptions): JobOptions {
+export function mergeOptions(options?: JobOptions, queueDefaults?: JobOptions): JobOptions {
   return {
-    ...config.defaultJobOptions,
-    ...options,
+    ...stripUndefined(config.defaultJobOptions),
+    ...stripUndefined(queueDefaults),
+    ...stripUndefined(options),
   }
 }
 
 /**
  * Resolves a backoff setting into the delay, in milliseconds, to wait before
  * the next attempt.
- *
- * `attemptsMade` is the number of attempts that have already failed, so it is
- * 1 when the first attempt has just failed. An explicit per-attempt array is
- * indexed by that attempt (`backoff[attemptsMade - 1]`) and clamps to its last
- * entry once the schedule runs out, which is what makes `[1000, 5000]` mean
- * "1s, then 5s from here on" rather than "1s, 5s, then no wait at all".
  */
 export function backoffDelay(backoff: BackoffOptions | undefined, attemptsMade: number): number {
   if (!backoff)
@@ -69,52 +132,144 @@ export function backoffDelay(backoff: BackoffOptions | undefined, attemptsMade: 
       return 0
 
     const index = Math.min(Math.max(attemptsMade - 1, 0), backoff.length - 1)
-    return Number(backoff[index]) || 0
+    const delay = Number(backoff[index])
+    return Number.isFinite(delay) && delay > 0 ? Math.min(delay, MAX_BACKOFF_MS) : 0
   }
 
-  if (backoff.type === 'exponential')
-    return backoff.delay * 2 ** Math.max(attemptsMade - 1, 0)
+  const base = Number(backoff.delay)
+  if (!Number.isFinite(base) || base <= 0)
+    return 0
 
-  return backoff.delay
+  if (backoff.type === 'exponential') {
+    const exponent = Math.min(Math.max(attemptsMade - 1, 0), 30)
+    const delay = base * 2 ** exponent
+    return Number.isFinite(delay) ? Math.min(delay, MAX_BACKOFF_MS) : MAX_BACKOFF_MS
+  }
+
+  return Math.min(base, MAX_BACKOFF_MS)
 }
 
 /**
- * Gets key with prefix
+ * Gets key with prefix.
  */
 export function getKey(key: string, prefix?: string): string {
-  const keyPrefix = prefix || config.prefix
+  const keyPrefix = prefix || config.prefix || 'queue'
   return `${keyPrefix}:${key}`
 }
 
 /**
- * Parses Redis hash into a job
+ * Normalize Redis HGETALL replies (both Bun object format and ioredis flat-array format).
  */
-export function parseJob(hash: Record<string, string>): any {
-  if (!hash)
-    return null
-
-  const job = {
-    ...hash,
-    data: hash.data ? JSON.parse(hash.data) : {},
-    opts: hash.opts ? JSON.parse(hash.opts) : {},
-    progress: Number(hash.progress || 0),
-    delay: Number(hash.delay || 0),
-    timestamp: Number(hash.timestamp || 0),
-    attemptsMade: Number(hash.attemptsMade || 0),
-    stacktrace: hash.stacktrace ? JSON.parse(hash.stacktrace) : [],
-    returnvalue: hash.returnvalue ? JSON.parse(hash.returnvalue) : null,
-    finishedOn: hash.finishedOn ? Number(hash.finishedOn) : undefined,
-    processedOn: hash.processedOn ? Number(hash.processedOn) : undefined,
-    heartbeatAt: hash.heartbeatAt ? Number(hash.heartbeatAt) : undefined,
-    dependencies: hash.dependencies ? JSON.parse(hash.dependencies) : [],
+export function normalizeHash(raw: unknown): Record<string, string> | null {
+  if (!raw) return null
+  if (Array.isArray(raw)) {
+    if (raw.length === 0) return null
+    const obj: Record<string, string> = {}
+    for (let i = 0; i < raw.length; i += 2) {
+      obj[String(raw[i])] = String(raw[i + 1] ?? '')
+    }
+    return obj
   }
+  if (typeof raw === 'object') {
+    const obj = raw as Record<string, string>
+    return Object.keys(obj).length > 0 ? obj : null
+  }
+  return null
+}
 
-  return job
+function safeJsonParse<T>(raw: string | undefined, fallback: T): T {
+  if (!raw) return fallback
+  try {
+    return JSON.parse(raw) as T
+  }
+  catch {
+    return fallback
+  }
+}
+
+export interface ParsedJobHash {
+  id: string
+  name: string
+  data: any
+  opts: JobOptions
+  progress: number
+  delay: number
+  timestamp: number
+  attemptsMade: number
+  stalledCount: number
+  stacktrace: string[]
+  returnvalue: any
+  finishedOn?: number
+  processedOn?: number
+  heartbeatAt?: number
+  failedReason?: string
+  dependencies: string[]
 }
 
 /**
- * Wait for the specified number of milliseconds
+ * Parses Redis hash into a job object safely.
+ */
+export function parseJob(hash: Record<string, string> | null | undefined): ParsedJobHash | null {
+  if (!hash || Object.keys(hash).length === 0)
+    return null
+
+  const toOptNum = (v?: string): number | undefined => {
+    if (!v) return undefined
+    const n = Number(v)
+    return Number.isFinite(n) ? n : undefined
+  }
+
+  return {
+    id: hash.id || '',
+    name: hash.name || '',
+    data: safeJsonParse(hash.data, {}),
+    opts: safeJsonParse<JobOptions>(hash.opts, {}),
+    progress: Number(hash.progress || 0) || 0,
+    delay: Number(hash.delay || 0) || 0,
+    timestamp: Number(hash.timestamp || 0) || 0,
+    attemptsMade: Number(hash.attemptsMade || 0) || 0,
+    stalledCount: Number(hash.stalledCount || 0) || 0,
+    stacktrace: safeJsonParse<string[]>(hash.stacktrace, []),
+    returnvalue: safeJsonParse<any>(hash.returnvalue, null),
+    finishedOn: toOptNum(hash.finishedOn),
+    processedOn: toOptNum(hash.processedOn),
+    heartbeatAt: toOptNum(hash.heartbeatAt),
+    failedReason: hash.failedReason || undefined,
+    dependencies: safeJsonParse<string[]>(hash.dependencies, []),
+  }
+}
+
+/**
+ * Incrementally scan Redis keys matching a pattern without blocking Redis via KEYS.
+ */
+export async function scanKeys(client: RedisClient, pattern: string, count = 200): Promise<string[]> {
+  const found = new Set<string>()
+  let cursor = '0'
+  do {
+    const reply = await client.send('SCAN', [cursor, 'MATCH', pattern, 'COUNT', String(count)]) as [string, string[]]
+    if (!Array.isArray(reply) || reply.length < 2) break
+    cursor = String(reply[0])
+    const batch = reply[1]
+    if (Array.isArray(batch)) {
+      for (const k of batch) {
+        found.add(String(k))
+      }
+    }
+  } while (cursor !== '0')
+  return Array.from(found)
+}
+
+/**
+ * Wait for the specified number of milliseconds.
  */
 export function wait(ms: number): Promise<void> {
   return new Promise(resolve => setTimeout(resolve, ms))
+}
+
+/**
+ * Normalize an unknown thrown value into an Error instance.
+ */
+export function toError(value: unknown): Error {
+  if (value instanceof Error) return value
+  return new Error(typeof value === 'string' ? value : String(value))
 }
