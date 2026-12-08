@@ -69,22 +69,23 @@ export function hasExternalClient(queueConfig?: QueueConfig): boolean {
  */
 export function getRedisClient(queueConfig?: QueueConfig): RedisClient {
   const cfg = queueConfig || config
+  const driver = cfg.driver ?? config.driver
+
+  if (driver === 'memory') {
+    return new MemoryRedisClient(cfg.memory?.store) as unknown as RedisClient
+  }
+
+  if (driver === 'database') {
+    return new DatabaseRedisClient({
+      path: cfg.database?.path ?? config.database?.path,
+      table: cfg.database?.table || cfg.table || config.database?.table,
+      db: cfg.database?.db ?? config.database?.db,
+    }) as unknown as RedisClient
+  }
 
   const existingClient = cfg.dragonfly?.client || cfg.valkey?.client || cfg.redis?.client
   if (existingClient) {
     return existingClient
-  }
-
-  if (cfg.driver === 'memory') {
-    return new MemoryRedisClient(cfg.memory?.store) as unknown as RedisClient
-  }
-
-  if (cfg.driver === 'database') {
-    return new DatabaseRedisClient({
-      path: cfg.database?.path,
-      table: cfg.database?.table || cfg.table,
-      db: cfg.database?.db,
-    }) as unknown as RedisClient
   }
 
   return new RedisClient(resolveRedisUrl(cfg))
@@ -164,16 +165,33 @@ export function backoffDelay(backoff: BackoffOptions | undefined, attemptsMade: 
   return computed
 }
 
-let prioritySeqCounter = 0
+let lastPrioritySeq = 0
 
 /**
- * Encode a numeric priority (higher = processed first) + monotonic sequence number
- * into an IEEE-754 exact integer ZSET score (lower score = popped first).
+ * Encode a numeric priority (higher = processed first) + cross-process time-ordered
+ * monotonic sequence into an IEEE-754 exact integer ZSET score (lower score = popped first).
  */
 export function encodePriorityScore(priority: number, seq?: number): number {
   const clamped = Math.max(-1_000_000, Math.min(1_000_000, Math.floor(priority)))
-  const nextSeq = (seq ?? (prioritySeqCounter = (prioritySeqCounter + 1) % 1_000_000_000)) % 1_000_000_000
+  let nextSeq: number
+  if (seq !== undefined) {
+    nextSeq = ((Math.floor(seq) % 1_000_000_000) + 1_000_000_000) % 1_000_000_000
+  }
+  else {
+    const timeSlot = (Date.now() % 86_400_000) * 10
+    lastPrioritySeq = (timeSlot > lastPrioritySeq ? timeSlot : lastPrioritySeq + 1) % 1_000_000_000
+    nextSeq = lastPrioritySeq
+  }
   return (1_000_000 - clamped) * 1_000_000_000 + nextSeq
+}
+
+/**
+ * Return the inclusive `[min, max]` ZSET score range covering all jobs at `priority`.
+ */
+export function priorityScoreRange(priority: number): [number, number] {
+  const clamped = Math.max(-1_000_000, Math.min(1_000_000, Math.floor(priority)))
+  const min = (1_000_000 - clamped) * 1_000_000_000
+  return [min, min + 999_999_999]
 }
 
 /**

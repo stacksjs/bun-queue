@@ -177,13 +177,13 @@ export class Worker<T = any> {
       if (this.running) {
         const woke = this.wakePending
         this.wakePending = false
-        if (woke || (claimedCount > 0 && this.processing.size < this.concurrency)) {
+        if (this.processing.size >= this.concurrency) {
+          // Saturated: processJob() finally will call wake() as soon as a slot opens
+          this.idleDelayMs = this.minPollDelayMs
+        }
+        else if (woke || claimedCount > 0) {
           this.idleDelayMs = this.minPollDelayMs
           this.scheduleNextTick(0)
-        }
-        else if (claimedCount > 0) {
-          this.idleDelayMs = this.minPollDelayMs
-          this.scheduleNextTick(this.minPollDelayMs)
         }
         else {
           const nextDelay = this.idleDelayMs
@@ -217,6 +217,7 @@ export class Worker<T = any> {
           this.queue.getKey('meta:paused'),
           this.queue.getKey('active-leases'),
           this.queue.getKey('prioritized'),
+          this.queue.getKey('delayed-priorities'),
         ],
         [availableSlots.toString(), now.toString(), leaseToken, '100'],
       ) as string[]
@@ -382,7 +383,6 @@ export class Worker<T = any> {
         }
       }
       finally {
-        this.activeControllers.delete(jobId)
         if (this.processing.get(jobId) === promise) {
           this.processing.delete(jobId)
         }
@@ -415,18 +415,33 @@ export class Worker<T = any> {
     this.activeControllers.set(job.id, abortController)
 
     const lease = Number(job.opts.lease) > 0 ? Number(job.opts.lease) : this.queue.stalledThreshold
-    const beatInterval = Math.max(100, Math.floor(lease / 3))
+    // Clamp beatInterval below lease/2 so short leases (e.g. 50-150ms) still heartbeat in time
+    const beatInterval = Math.max(10, Math.min(Math.max(10, Math.floor(lease / 2)), Math.floor(lease / 3) || 10))
+    let beatInFlight = false
+    let rejectLeaseLost: ((_err: Error) => void) | null = null
+    const leaseLostPromise = new Promise<never>((_, reject) => {
+      rejectLeaseLost = reject
+    })
+    // Prevent unhandled rejection if handler completes before lease loss
+    leaseLostPromise.catch(() => {})
+
     let beatTimer: ReturnType<typeof setInterval> | null = setInterval(() => {
+      if (beatInFlight) return
+      beatInFlight = true
       job.heartbeat(job.leaseToken).then((alive) => {
         if (!alive) {
           if (beatTimer) {
             clearInterval(beatTimer)
             beatTimer = null
           }
-          abortController.abort(new Error(`Lease lost for job ${job.id}`))
+          const lossErr = new LockContentionError(job.id)
+          abortController.abort(lossErr)
+          rejectLeaseLost?.(lossErr)
         }
       }).catch((error) => {
         this.logger.warn(`Heartbeat for job ${job.id} failed: ${toError(error).message}`)
+      }).finally(() => {
+        beatInFlight = false
       })
     }, beatInterval)
 
@@ -438,6 +453,7 @@ export class Worker<T = any> {
     let timeoutHandle: ReturnType<typeof setTimeout> | null = null
 
     try {
+      const racers: Array<Promise<any>> = [this.handler(job, abortController.signal), leaseLostPromise]
       if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
         const timeoutPromise = new Promise<never>((_, reject) => {
           timeoutHandle = setTimeout(() => {
@@ -449,11 +465,15 @@ export class Worker<T = any> {
             timeoutHandle.unref()
           }
         })
-        return await Promise.race([this.handler(job, abortController.signal), timeoutPromise])
+        racers.push(timeoutPromise)
       }
-      return await this.handler(job, abortController.signal)
+      return await Promise.race(racers)
     }
     finally {
+      // Identity-guarded deletion prevents attempt #1 from deleting attempt #2's AbortController
+      if (this.activeControllers.get(job.id) === abortController) {
+        this.activeControllers.delete(job.id)
+      }
       if (beatTimer) {
         clearInterval(beatTimer)
         beatTimer = null

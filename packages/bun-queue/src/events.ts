@@ -125,6 +125,10 @@ export class JobEvents extends EventEmitter {
     this.safeEmit('queueDrained', queueName)
   }
 
+  emitQueueClosed(queueName: string): void {
+    this.safeEmit('queueClosed', queueName)
+  }
+
   emitCronScheduled(jobId: string, nextRunAt: number): void {
     this.safeEmit('cronScheduled', jobId, nextRunAt)
   }

@@ -650,6 +650,8 @@ export class MemoryStore {
       return set ? Array.from(set) : []
     },
 
+    sismember: (key: string, member: string): number => this.sismember(key, member),
+
     scard: (key: string): number => {
       const set = this.readType<Set<string>>(key, 'set')
       return set ? set.size : 0

@@ -40,6 +40,11 @@ export type ScriptName =
   | 'groupRemoveQueue'
   | 'startJob'
   | 'drainBatch'
+  | 'updatePriority'
+  | 'lockAcquireWithFence'
+  | 'jobUpdateField'
+  | 'jobLog'
+  | 'jobGetState'
 
 export const BUNDLED_SCRIPTS: Record<ScriptName, BundledScript> = {
   /**
@@ -183,16 +188,18 @@ return claimed
   },
 
   /**
-   * Atomically promote due delayed jobs to the waiting queue (FIFO tail via RPUSH).
+   * Atomically promote due delayed jobs to prioritized (if priority recorded) or waiting (FIFO tail).
    * KEYS[1] = delayed zset
    * KEYS[2] = waiting list
+   * KEYS[3] = prioritized zset
+   * KEYS[4] = delayed-priorities hash
    * ARGV[1] = now (ms)
    * ARGV[2] = limit
    * Returns: array of promoted jobIds
    */
   promoteDelayed: {
     name: 'promoteDelayed',
-    numberOfKeys: 2,
+    numberOfKeys: 4,
     lua: `
 local limit = tonumber(ARGV[2])
 if not limit then
@@ -206,7 +213,13 @@ local promoted = {}
 for i = 1, #jobs do
   local jobId = jobs[i]
   if redis.call('ZREM', KEYS[1], jobId) == 1 then
-    redis.call('RPUSH', KEYS[2], jobId)
+    local pScore = redis.call('HGET', KEYS[4], jobId)
+    if pScore then
+      redis.call('HDEL', KEYS[4], jobId)
+      redis.call('ZADD', KEYS[3], tonumber(pScore), jobId)
+    else
+      redis.call('RPUSH', KEYS[2], jobId)
+    end
     promoted[#promoted + 1] = jobId
   end
 end
@@ -215,14 +228,15 @@ return promoted
   },
 
   /**
-   * Atomically promote due delayed jobs AND claim up to maxCount jobs (prioritized ZSET first, then waiting list).
-   * Combines promoteDelayed + claimJobs into a single Redis RTT.
+   * Atomically promote due delayed jobs (preserving priority) AND claim up to maxCount jobs
+   * (prioritized ZSET first, then waiting list).
    * KEYS[1] = delayed zset
    * KEYS[2] = waiting list
    * KEYS[3] = active list
    * KEYS[4] = paused flag key
    * KEYS[5] = active-leases hash
    * KEYS[6] = prioritized zset
+   * KEYS[7] = delayed-priorities hash
    * ARGV[1] = maxCount
    * ARGV[2] = now (ms)
    * ARGV[3] = leaseToken
@@ -231,7 +245,7 @@ return promoted
    */
   promoteAndClaim: {
     name: 'promoteAndClaim',
-    numberOfKeys: 6,
+    numberOfKeys: 7,
     lua: `
 local promoteLimit = tonumber(ARGV[4])
 if not promoteLimit then
@@ -242,7 +256,13 @@ if promoteLimit > 0 then
   for i = 1, #due do
     local jid = due[i]
     if redis.call('ZREM', KEYS[1], jid) == 1 then
-      redis.call('RPUSH', KEYS[2], jid)
+      local pScore = redis.call('HGET', KEYS[7], jid)
+      if pScore then
+        redis.call('HDEL', KEYS[7], jid)
+        redis.call('ZADD', KEYS[6], tonumber(pScore), jid)
+      else
+        redis.call('RPUSH', KEYS[2], jid)
+      end
     end
   end
 end
@@ -371,6 +391,7 @@ if expectedToken ~= '' then
     return wantEvicted and { 0 } or 0
   end
   if redis.call('LREM', KEYS[1], 0, jobId) == 0 then
+    redis.call('HDEL', KEYS[4], jobId)
     return wantEvicted and { 0 } or 0
   end
 else
@@ -469,6 +490,7 @@ if expectedToken ~= '' then
     return wantEvicted and { 0 } or 0
   end
   if redis.call('LREM', KEYS[1], 0, jobId) == 0 then
+    redis.call('HDEL', KEYS[4], jobId)
     return wantEvicted and { 0 } or 0
   end
 else
@@ -530,26 +552,30 @@ return attemptsMade
   },
 
   /**
-   * Atomically move a retryable failed active job to delayed (with strict lease + existence fencing).
+   * Atomically move a retryable failed active job to delayed (with strict lease + existence fencing
+   * and optional priority preservation).
    * KEYS[1] = active list
    * KEYS[2] = delayed zset
    * KEYS[3] = job hash
    * KEYS[4] = active-leases hash
+   * KEYS[5] = delayed-priorities hash
    * ARGV[1] = jobId
    * ARGV[2] = processAt (ms)
    * ARGV[3] = failedReason
    * ARGV[4] = stacktrace JSON
    * ARGV[5] = leaseToken
-   * ARGV[6] = optional '1' to preserve attemptsMade (e.g. middleware release without burning an attempt)
+   * ARGV[6] = optional '1' to preserve attemptsMade
+   * ARGV[7] = optional priorityScore (non-empty preserves priority upon delayed promotion)
    * Returns: new attemptsMade (or current attemptsMade when ARGV[6]=='1', minimum 1), or 0 if lease mismatch / deleted
    */
   moveToDelayedRetry: {
     name: 'moveToDelayedRetry',
-    numberOfKeys: 4,
+    numberOfKeys: 5,
     lua: `
 local jobId = ARGV[1]
 local expectedToken = ARGV[5]
 local preserveAttempt = ARGV[6] == '1'
+local priorityScore = ARGV[7]
 local currentLease = redis.call('HGET', KEYS[4], jobId)
 
 if expectedToken ~= '' then
@@ -567,6 +593,7 @@ if expectedToken ~= '' then
     return 0
   end
   if redis.call('LREM', KEYS[1], 0, jobId) == 0 then
+    redis.call('HDEL', KEYS[4], jobId)
     return 0
   end
 else
@@ -585,31 +612,38 @@ if not preserveAttempt then
   attemptsMade = redis.call('HINCRBY', KEYS[3], 'attemptsMade', 1)
   redis.call('HSET', KEYS[3], 'failedReason', ARGV[3], 'stacktrace', ARGV[4])
 end
+if priorityScore and priorityScore ~= '' then
+  redis.call('HSET', KEYS[5], jobId, priorityScore)
+end
 redis.call('ZADD', KEYS[2], tonumber(ARGV[2]), jobId)
 return preserveAttempt and math.max(1, attemptsMade) or attemptsMade
 `.trim(),
   },
 
   /**
-   * Atomically move a retryable failed active job immediately back to waiting (with strict lease + existence fencing).
+   * Atomically move a retryable failed active job immediately back to prioritized or waiting
+   * (with strict lease + existence fencing).
    * KEYS[1] = active list
    * KEYS[2] = waiting list
    * KEYS[3] = job hash
    * KEYS[4] = active-leases hash
+   * KEYS[5] = prioritized zset
    * ARGV[1] = jobId
    * ARGV[2] = failedReason
    * ARGV[3] = stacktrace JSON
    * ARGV[4] = leaseToken
    * ARGV[5] = optional '1' to preserve attemptsMade
+   * ARGV[6] = optional priorityScore (non-empty routes to prioritized zset)
    * Returns: new attemptsMade (positive int), or 0 if lease mismatch / deleted
    */
   retryImmediate: {
     name: 'retryImmediate',
-    numberOfKeys: 4,
+    numberOfKeys: 5,
     lua: `
 local jobId = ARGV[1]
 local expectedToken = ARGV[4]
 local preserveAttempt = ARGV[5] == '1'
+local priorityScore = ARGV[6]
 local currentLease = redis.call('HGET', KEYS[4], jobId)
 
 if expectedToken ~= '' then
@@ -627,6 +661,7 @@ if expectedToken ~= '' then
     return 0
   end
   if redis.call('LREM', KEYS[1], 0, jobId) == 0 then
+    redis.call('HDEL', KEYS[4], jobId)
     return 0
   end
 else
@@ -646,22 +681,28 @@ if not preserveAttempt then
   redis.call('HSET', KEYS[3], 'failedReason', ARGV[2], 'stacktrace', ARGV[3])
 end
 redis.call('LREM', KEYS[2], 0, jobId)
-redis.call('RPUSH', KEYS[2], jobId)
+if priorityScore and priorityScore ~= '' then
+  redis.call('ZADD', KEYS[5], tonumber(priorityScore), jobId)
+else
+  redis.call('RPUSH', KEYS[2], jobId)
+end
 return preserveAttempt and math.max(1, attemptsMade) or attemptsMade
 `.trim(),
   },
 
   /**
-   * Atomically retry a job currently in the failed list.
+   * Atomically retry a job currently in the failed list (preserving priority if provided).
    * KEYS[1] = failed list
    * KEYS[2] = waiting list
    * KEYS[3] = job hash
+   * KEYS[4] = prioritized zset
    * ARGV[1] = jobId
+   * ARGV[2] = optional priorityScore (non-empty routes to prioritized zset)
    * Returns: 1 if retried, 0 if job was not in failed list or hash missing
    */
   retryFailedJob: {
     name: 'retryFailedJob',
-    numberOfKeys: 3,
+    numberOfKeys: 4,
     lua: `
 local removed = redis.call('LREM', KEYS[1], 0, ARGV[1])
 if removed == 0 then
@@ -672,7 +713,12 @@ if redis.call('EXISTS', KEYS[3]) == 0 then
 end
 redis.call('HDEL', KEYS[3], 'finishedOn', 'failedReason', 'processedOn', 'heartbeatAt', 'leaseToken')
 redis.call('LREM', KEYS[2], 0, ARGV[1])
-redis.call('RPUSH', KEYS[2], ARGV[1])
+local priorityScore = ARGV[2]
+if priorityScore and priorityScore ~= '' then
+  redis.call('ZADD', KEYS[4], tonumber(priorityScore), ARGV[1])
+else
+  redis.call('RPUSH', KEYS[2], ARGV[1])
+end
 return 1
 `.trim(),
   },
@@ -691,12 +737,14 @@ return 1
    * KEYS[10] = active-leases hash
    * KEYS[11] = prioritized zset
    * KEYS[12] = job logs list
+   * KEYS[13] = pending-deps set
+   * KEYS[14] = delayed-priorities hash
    * ARGV[1] = jobId
    * Returns: array of dependent jobIds
    */
   removeJob: {
     name: 'removeJob',
-    numberOfKeys: 12,
+    numberOfKeys: 14,
     lua: `
 local jobId = ARGV[1]
 redis.call('LREM', KEYS[1], 0, jobId)
@@ -708,24 +756,26 @@ redis.call('ZREM', KEYS[6], jobId)
 redis.call('SREM', KEYS[7], jobId)
 redis.call('HDEL', KEYS[10], jobId)
 redis.call('ZREM', KEYS[11], jobId)
+redis.call('HDEL', KEYS[14], jobId)
 local dependents = redis.call('SMEMBERS', KEYS[9])
-redis.call('DEL', KEYS[8], KEYS[9], KEYS[12])
+redis.call('DEL', KEYS[8], KEYS[9], KEYS[12], KEYS[13])
 return dependents
 `.trim(),
   },
 
   /**
-   * Atomically move a job from waiting or delayed into the per-job paused list.
+   * Atomically move a job from waiting, delayed, or prioritized into the per-job paused list.
    * KEYS[1] = waiting list
    * KEYS[2] = delayed zset
    * KEYS[3] = paused list
    * KEYS[4] = job hash
+   * KEYS[5] = prioritized zset
    * ARGV[1] = jobId
    * Returns: 1 if paused, 0 otherwise
    */
   bulkPauseJob: {
     name: 'bulkPauseJob',
-    numberOfKeys: 4,
+    numberOfKeys: 5,
     lua: `
 local jobId = ARGV[1]
 if redis.call('EXISTS', KEYS[4]) == 0 then
@@ -734,9 +784,14 @@ end
 local fromWaiting = redis.call('LREM', KEYS[1], 0, jobId)
 local delayScore = redis.call('ZSCORE', KEYS[2], jobId)
 local fromDelayed = redis.call('ZREM', KEYS[2], jobId)
-if fromWaiting > 0 or fromDelayed > 0 then
+local prioScore = redis.call('ZSCORE', KEYS[5], jobId)
+local fromPrioritized = redis.call('ZREM', KEYS[5], jobId)
+if fromWaiting > 0 or fromDelayed > 0 or fromPrioritized > 0 then
   if delayScore then
     redis.call('HSET', KEYS[4], 'pausedDelayScore', tostring(delayScore))
+  end
+  if prioScore then
+    redis.call('HSET', KEYS[4], 'pausedPriorityScore', tostring(prioScore))
   end
   redis.call('HSET', KEYS[4], 'status', 'paused')
   redis.call('RPUSH', KEYS[3], jobId)
@@ -747,18 +802,19 @@ return 0
   },
 
   /**
-   * Atomically move a job from per-job paused list back to waiting (or delayed if still in future).
+   * Atomically move a job from per-job paused list back to waiting, prioritized, or delayed.
    * KEYS[1] = paused list
    * KEYS[2] = waiting list
    * KEYS[3] = delayed zset
    * KEYS[4] = job hash
+   * KEYS[5] = prioritized zset
    * ARGV[1] = jobId
    * ARGV[2] = now (ms)
    * Returns: 1 if resumed, 0 otherwise
    */
   bulkResumeJob: {
     name: 'bulkResumeJob',
-    numberOfKeys: 4,
+    numberOfKeys: 5,
     lua: `
 local jobId = ARGV[1]
 local removed = redis.call('LREM', KEYS[1], 0, jobId)
@@ -769,9 +825,12 @@ if redis.call('EXISTS', KEYS[4]) == 0 then
   return 0
 end
 local delayScore = tonumber(redis.call('HGET', KEYS[4], 'pausedDelayScore'))
-redis.call('HDEL', KEYS[4], 'pausedDelayScore', 'status')
+local prioScore = tonumber(redis.call('HGET', KEYS[4], 'pausedPriorityScore'))
+redis.call('HDEL', KEYS[4], 'pausedDelayScore', 'pausedPriorityScore', 'status')
 if delayScore and delayScore > tonumber(ARGV[2]) then
   redis.call('ZADD', KEYS[3], delayScore, jobId)
+elseif prioScore then
+  redis.call('ZADD', KEYS[5], prioScore, jobId)
 else
   redis.call('RPUSH', KEYS[2], jobId)
 end
@@ -780,25 +839,34 @@ return 1
   },
 
   /**
-   * Atomically unblock a dependent job only once (only if SREM returns 1).
+   * Atomically unblock a dependent job only once (preserving priority for immediate & delayed jobs).
    * KEYS[1] = dependency-wait set
    * KEYS[2] = waiting list
    * KEYS[3] = delayed zset
+   * KEYS[4] = prioritized zset
+   * KEYS[5] = delayed-priorities hash
    * ARGV[1] = depJobId
    * ARGV[2] = processAt (ms, 0 for immediate)
    * ARGV[3] = lifo ('1' or '0')
+   * ARGV[4] = optional priorityScore
    * Returns: 1 if unblocked, 0 if already unblocked
    */
   unblockDependent: {
     name: 'unblockDependent',
-    numberOfKeys: 3,
+    numberOfKeys: 5,
     lua: `
 if redis.call('SREM', KEYS[1], ARGV[1]) == 0 then
   return 0
 end
 local processAt = tonumber(ARGV[2]) or 0
+local priorityScore = ARGV[4]
 if processAt > 0 then
+  if priorityScore and priorityScore ~= '' then
+    redis.call('HSET', KEYS[5], ARGV[1], priorityScore)
+  end
   redis.call('ZADD', KEYS[3], processAt, ARGV[1])
+elseif priorityScore and priorityScore ~= '' then
+  redis.call('ZADD', KEYS[4], tonumber(priorityScore), ARGV[1])
 elseif ARGV[3] == '1' then
   redis.call('LPUSH', KEYS[2], ARGV[1])
 else
@@ -810,27 +878,32 @@ return 1
 
   /**
    * Atomically recover or fail a stalled active job after verifying no recent heartbeat
-   * and guarding against missing/deleted job hashes (preventing ghost job resurrection).
+   * and guarding against missing/deleted job hashes (preserving priority & removeOnFail caps).
    * KEYS[1] = active list
    * KEYS[2] = waiting list
    * KEYS[3] = failed list
    * KEYS[4] = job hash
    * KEYS[5] = active-leases hash
+   * KEYS[6] = prioritized zset
+   * KEYS[7] = job logs list
    * ARGV[1] = jobId
    * ARGV[2] = cutoffTs (now - lease)
    * ARGV[3] = maxStalledRetries
    * ARGV[4] = now (ms)
    * ARGV[5] = failReason
    * ARGV[6] = optional removeOnFail ('1' | '0' | 'cap:<n>')
-   * Returns: 0 = not stalled / already moved / orphan cleaned, 1 = requeued to waiting, 2 = failed (exceeded maxStalledRetries)
+   * ARGV[7] = optional priorityScore
+   * ARGV[8] = optional '1' to return { outcome, ...evictedIds }
+   * Returns: 0 = not stalled / orphan cleaned, 1 = requeued, 2 = failed (or array when ARGV[8]=='1')
    */
   stalledRecover: {
     name: 'stalledRecover',
-    numberOfKeys: 5,
+    numberOfKeys: 7,
     lua: `
 local jobId = ARGV[1]
 local cutoff = tonumber(ARGV[2])
 local maxStalled = tonumber(ARGV[3])
+local wantEvicted = ARGV[8] == '1'
 if not maxStalled then
   maxStalled = 3
 end
@@ -838,7 +911,7 @@ end
 if redis.call('EXISTS', KEYS[4]) == 0 then
   redis.call('LREM', KEYS[1], 0, jobId)
   redis.call('HDEL', KEYS[5], jobId)
-  return 0
+  return wantEvicted and { 0 } or 0
 end
 
 local leaseVal = redis.call('HGET', KEYS[5], jobId)
@@ -859,11 +932,11 @@ if not seen then
 end
 
 if seen and seen > cutoff then
-  return 0
+  return wantEvicted and { 0 } or 0
 end
 
 if redis.call('LREM', KEYS[1], 0, jobId) == 0 then
-  return 0
+  return wantEvicted and { 0 } or 0
 end
 
 redis.call('HDEL', KEYS[5], jobId)
@@ -873,22 +946,59 @@ local stalledCount = tonumber(redis.call('HGET', KEYS[4], 'stalledCount')) or 0
 if stalledCount < maxStalled then
   redis.call('HINCRBY', KEYS[4], 'stalledCount', 1)
   redis.call('HINCRBY', KEYS[4], 'attemptsMade', 1)
-  redis.call('RPUSH', KEYS[2], jobId)
-  return 1
+  local priorityScore = ARGV[7]
+  if priorityScore and priorityScore ~= '' then
+    redis.call('ZADD', KEYS[6], tonumber(priorityScore), jobId)
+  else
+    redis.call('RPUSH', KEYS[2], jobId)
+  end
+  return wantEvicted and { 1 } or 1
 end
 
 redis.call('HINCRBY', KEYS[4], 'stalledCount', 1)
 redis.call('HINCRBY', KEYS[4], 'attemptsMade', 1)
 
 local removeMode = ARGV[6] or '0'
-if removeMode == '1' or removeMode == 'cap:0' then
-  redis.call('DEL', KEYS[4])
-  return 2
+local isCapZero = false
+local cap = nil
+if string.sub(removeMode, 1, 4) == 'cap:' then
+  cap = tonumber(string.sub(removeMode, 5))
+  if cap and cap == 0 then
+    isCapZero = true
+  end
+end
+
+if removeMode == '1' or isCapZero then
+  redis.call('DEL', KEYS[4], KEYS[7])
+  if isCapZero then
+    local existing = redis.call('LRANGE', KEYS[3], 0, -1)
+    redis.call('DEL', KEYS[3])
+    if wantEvicted then
+      local out = { 2 }
+      for i = 1, #existing do out[#out + 1] = existing[i] end
+      return out
+    end
+  end
+  return wantEvicted and { 2 } or 2
 end
 
 redis.call('HSET', KEYS[4], 'finishedOn', ARGV[4], 'failedReason', ARGV[5])
 redis.call('LREM', KEYS[3], 0, jobId)
 redis.call('LPUSH', KEYS[3], jobId)
+
+local evicted = {}
+if cap and cap > 0 then
+  evicted = redis.call('LRANGE', KEYS[3], cap, -1)
+  if #evicted > 0 then
+    redis.call('LTRIM', KEYS[3], 0, cap - 1)
+  end
+end
+
+if wantEvicted then
+  local out = { 2 }
+  for i = 1, #evicted do out[#out + 1] = evicted[i] end
+  return out
+end
 return 2
 `.trim(),
   },
@@ -1167,6 +1277,148 @@ if includeDelayed and rem > 0 then
 end
 
 return popped
+`.trim(),
+  },
+
+  /**
+   * Atomically update a pending prioritized job's score and hash metadata without resurrecting
+   * claimed/completed/removed jobs.
+   * KEYS[1] = prioritized zset
+   * KEYS[2] = job hash
+   * ARGV[1] = jobId
+   * ARGV[2] = nextScore
+   * ARGV[3] = newPriority
+   * ARGV[4] = updatedOptsJson
+   * Returns: 1 if updated, 0 if job not in prioritized zset or hash missing
+   */
+  updatePriority: {
+    name: 'updatePriority',
+    numberOfKeys: 2,
+    lua: `
+local jobId = ARGV[1]
+if redis.call('EXISTS', KEYS[2]) == 0 then
+  return 0
+end
+if not redis.call('ZSCORE', KEYS[1], jobId) then
+  return 0
+end
+redis.call('ZADD', KEYS[1], tonumber(ARGV[2]), jobId)
+redis.call('HSET', KEYS[2], 'opts', ARGV[4], 'priority', ARGV[3])
+return 1
+`.trim(),
+  },
+
+  /**
+   * Atomically acquire a distributed lock AND increment its monotonic fencing token
+   * with a bounded TTL so expired workers can never obtain higher fence tokens than live owners.
+   * KEYS[1] = lockKey
+   * KEYS[2] = fenceKey
+   * ARGV[1] = token
+   * ARGV[2] = durationMs
+   * ARGV[3] = fenceTtlMs
+   * Returns: positive fencingToken integer if acquired, 0 if already locked
+   */
+  lockAcquireWithFence: {
+    name: 'lockAcquireWithFence',
+    numberOfKeys: 2,
+    lua: `
+local ttl = math.max(1, math.floor(tonumber(ARGV[2]) or 1000))
+local acquired = redis.call('SET', KEYS[1], ARGV[1], 'NX', 'PX', ttl)
+if not acquired then
+  return 0
+end
+local fence = redis.call('INCR', KEYS[2])
+local fenceTtl = math.floor(tonumber(ARGV[3]) or 0)
+if fenceTtl > 0 then
+  redis.call('PEXPIRE', KEYS[2], fenceTtl)
+end
+return fence
+`.trim(),
+  },
+
+  /**
+   * Atomically update a field on an existing job hash (eliminates TOCTOU ghost hashes).
+   * KEYS[1] = job hash
+   * ARGV[1] = field
+   * ARGV[2] = value
+   * Returns: 1 if updated, 0 if job hash does not exist
+   */
+  jobUpdateField: {
+    name: 'jobUpdateField',
+    numberOfKeys: 1,
+    lua: `
+if redis.call('EXISTS', KEYS[1]) == 0 then
+  return 0
+end
+redis.call('HSET', KEYS[1], ARGV[1], ARGV[2])
+return 1
+`.trim(),
+  },
+
+  /**
+   * Atomically append a capped log line only if the job hash still exists.
+   * KEYS[1] = job hash
+   * KEYS[2] = logs list
+   * ARGV[1] = log entry
+   * ARGV[2] = maxLogs (0 = unbounded)
+   * Returns: 1 if appended, 0 if job hash missing
+   */
+  jobLog: {
+    name: 'jobLog',
+    numberOfKeys: 2,
+    lua: `
+if redis.call('EXISTS', KEYS[1]) == 0 then
+  return 0
+end
+redis.call('RPUSH', KEYS[2], ARGV[1])
+local maxLogs = math.floor(tonumber(ARGV[2]) or 0)
+if maxLogs > 0 then
+  redis.call('LTRIM', KEYS[2], -maxLogs, -1)
+end
+return 1
+`.trim(),
+  },
+
+  /**
+   * Atomically inspect a job's current state in a single RTT.
+   * KEYS[1] = active list
+   * KEYS[2] = waiting list
+   * KEYS[3] = prioritized zset
+   * KEYS[4] = delayed zset
+   * KEYS[5] = paused list
+   * KEYS[6] = dependency-wait set
+   * KEYS[7] = completed list
+   * KEYS[8] = failed list
+   * ARGV[1] = jobId
+   * Returns: state string ('active' | 'waiting' | 'delayed' | 'paused' | 'dependency-wait' | 'completed' | 'failed' | 'unknown')
+   */
+  jobGetState: {
+    name: 'jobGetState',
+    numberOfKeys: 8,
+    lua: `
+local id = ARGV[1]
+if redis.call('LPOS', KEYS[1], id) then
+  return 'active'
+end
+if redis.call('LPOS', KEYS[2], id) or redis.call('ZSCORE', KEYS[3], id) then
+  return 'waiting'
+end
+if redis.call('ZSCORE', KEYS[4], id) then
+  return 'delayed'
+end
+if redis.call('LPOS', KEYS[5], id) then
+  return 'paused'
+end
+if redis.call('SISMEMBER', KEYS[6], id) == 1 then
+  return 'dependency-wait'
+end
+if redis.call('LPOS', KEYS[7], id) then
+  return 'completed'
+end
+if redis.call('LPOS', KEYS[8], id) then
+  return 'failed'
+end
+return 'unknown'
 `.trim(),
   },
 }

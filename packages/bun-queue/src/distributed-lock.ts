@@ -89,7 +89,9 @@ export class DistributedLock {
         this.logger.debug(`Acquired lock ${resource} with token ${token}`)
 
         if (options.autoExtend !== false) {
-          const extendInterval = Math.max(50, Math.floor(options.extendInterval ?? (duration * 2 / 3)))
+          const requested = Math.floor(options.extendInterval ?? (duration * 2 / 3))
+          const maxSafe = Math.max(10, Math.floor(duration * 0.8))
+          const extendInterval = Math.max(10, Math.min(maxSafe, requested))
           this.setupAutoExtend(resource, token, duration, extendInterval, options.onLockLost)
         }
 
@@ -108,20 +110,53 @@ export class DistributedLock {
   }
 
   /**
-   * Acquire a lock and return a monotonic fencing token from Redis INCR.
+   * Atomically acquire a lock and obtain a monotonic fencing token in a single Lua script
+   * with bounded fence-key TTL (prevents expired workers from receiving higher fence tokens).
    */
   async acquireWithFence(resource: string, options: LockOptions = {}): Promise<FencedLockResult | null> {
-    const token = await this.acquire(resource, options)
-    if (!token) return null
-    try {
-      const fenceKey = `${this.getLockKey(resource)}:fence`
-      const fencingToken = Number(await this.redisClient.send('INCR', [fenceKey]))
-      return { token, fencingToken }
+    const lockKey = this.getLockKey(resource)
+    const fenceKey = `${lockKey}:fence`
+    const token = generateId()
+    const duration = options.duration ?? 30000
+    const retries = options.retries ?? 0
+    const retryDelay = options.retryDelay ?? 100
+
+    if (!Number.isFinite(duration) || duration < 1) {
+      throw new Error('Lock duration must be at least 1ms')
     }
-    catch (err) {
-      await this.release(resource, token).catch(() => {})
-      throw err
+    if (!Number.isFinite(retries) || retries < 0) {
+      throw new Error('Lock retries must be a non-negative number')
     }
+
+    // Keep fence key alive well past lock duration so monotonicity holds across handoffs, without leaking forever
+    const fenceTtlMs = Math.max(Math.floor(duration) * 10, 86_400_000)
+
+    for (let attempt = 0; attempt <= retries; attempt++) {
+      const fencingToken = Number(await scriptLoader.execCommand(
+        this.redisClient,
+        'lockAcquireWithFence',
+        [lockKey, fenceKey],
+        [token, Math.floor(duration).toString(), fenceTtlMs.toString()],
+      ))
+
+      if (fencingToken > 0) {
+        this.logger.debug(`Acquired fenced lock ${resource} with token ${token} (fence=${fencingToken})`)
+        if (options.autoExtend !== false) {
+          const requested = Math.floor(options.extendInterval ?? (duration * 2 / 3))
+          const maxSafe = Math.max(10, Math.floor(duration * 0.8))
+          const extendInterval = Math.max(10, Math.min(maxSafe, requested))
+          this.setupAutoExtend(resource, token, duration, extendInterval, options.onLockLost)
+        }
+        return { token, fencingToken }
+      }
+
+      if (attempt < retries) {
+        const jitter = Math.floor(Math.random() * Math.max(10, Math.floor(retryDelay * 0.5)))
+        await new Promise(resolve => setTimeout(resolve, Math.max(1, retryDelay + jitter)))
+      }
+    }
+
+    return null
   }
 
   /**

@@ -353,6 +353,7 @@ export class QueueWorker {
           queue.getKey('meta:paused'),
           queue.getKey('active-leases'),
           queue.getKey('prioritized'),
+          queue.getKey('delayed-priorities'),
         ],
         [available.toString(), claimedAt.toString(), leaseToken, '100'],
       ) as string[]

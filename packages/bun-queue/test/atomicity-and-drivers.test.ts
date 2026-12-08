@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, it } from 'bun:test'
 import { scriptLoader } from '../src/commands'
+import { DistributedLock } from '../src/distributed-lock'
 import { DatabaseRedisClient, MemoryRedisClient, MemoryStore } from '../src/drivers'
+import { PriorityQueue } from '../src/priority-queue'
 import { Queue } from '../src/queue'
 
 const openQueues: Queue<any>[] = []
@@ -99,7 +101,15 @@ describe('Core Queue Atomicity & Storage Driver Correctness', () => {
     await scriptLoader.execCommand(
       q.redisClient,
       'promoteAndClaim',
-      [q.getKey('delayed'), q.getKey('waiting'), q.getKey('active'), q.getKey('meta:paused'), q.getKey('active-leases'), q.getKey('prioritized')],
+      [
+        q.getKey('delayed'),
+        q.getKey('waiting'),
+        q.getKey('active'),
+        q.getKey('meta:paused'),
+        q.getKey('active-leases'),
+        q.getKey('prioritized'),
+        q.getKey('delayed-priorities'),
+      ],
       ['1', String(Date.now()), 'lease-1', '100'],
     )
     // Wait: prioritized job jPrio is claimed first! Let's check which one is active
@@ -211,5 +221,129 @@ describe('Core Queue Atomicity & Storage Driver Correctness', () => {
     for (let i = 0; i < 5; i++) {
       expect(store.ops.exists(`short:${i}`)).toBe(0)
     }
+  })
+
+  it('preserves job priority across bulkPause/bulkResume, delayed promotion, retries, and atomic updateJobPriority', async () => {
+    const store = new MemoryStore()
+    const pq = new PriorityQueue<{ tag: string }>('prio-preserve', { levels: 10, defaultLevel: 1 }, {
+      driver: 'memory',
+      memory: { store },
+      logLevel: 'silent',
+      stalledJobCheckInterval: 0,
+      metrics: { enabled: false },
+    })
+
+    try {
+      const low = await pq.add({ tag: 'low' }, { priority: 1 })
+      const highDelayed = await pq.add({ tag: 'high-delayed' }, { priority: 9, delay: 25 })
+      const mid = await pq.add({ tag: 'mid' }, { priority: 5 })
+
+      // ZCOUNT-backed getPriorityCounts
+      const counts = await pq.getPriorityCounts()
+      expect(counts[1]).toBe(1)
+      expect(counts[5]).toBe(1)
+
+      // Update mid priority atomically to 8
+      expect(await pq.updateJobPriority(mid.id, 8)).toBe(true)
+
+      // Wait for highDelayed to become due
+      await Bun.sleep(40)
+
+      // Process and verify highDelayed (9) runs before mid (8) before low (1)
+      const order: string[] = []
+      pq.process(1, async (job) => {
+        order.push(job.data.tag)
+        return job.data.tag
+      })
+
+      const deadline = Date.now() + 2000
+      while (order.length < 3 && Date.now() < deadline) {
+        await Bun.sleep(10)
+      }
+      expect(order).toEqual(['high-delayed', 'mid', 'low'])
+
+      // updateJobPriority on an already-completed job MUST return false and NOT resurrect it
+      expect(await pq.updateJobPriority(low.id, 9)).toBe(false)
+      expect((await pq.getJobCounts()).waiting).toBe(0)
+      void highDelayed
+    }
+    finally {
+      await pq.close()
+    }
+  })
+
+  it('bulkPause() pauses prioritized jobs and bulkResume() restores them into prioritized', async () => {
+    const store = new MemoryStore()
+    const q = new Queue<{ n: number }>('bulk-prio-pause', {
+      driver: 'memory',
+      memory: { store },
+      logLevel: 'silent',
+      stalledJobCheckInterval: 0,
+      metrics: { enabled: false },
+    })
+    openQueues.push(q)
+
+    const pJob = await q.add({ n: 1 }, { priority: 7 })
+    expect(await q.bulkPause([pJob.id])).toBe(1)
+    expect((await q.getJobCounts()).paused).toBe(1)
+    expect((await q.getJobCounts()).waiting).toBe(0)
+
+    expect(await q.bulkResume([pJob.id])).toBe(1)
+    expect((await q.getJobCounts()).paused).toBe(0)
+    expect(await q.redisClient.send('ZSCORE', [q.getKey('prioritized'), pJob.id])).not.toBeNull()
+  })
+
+  it('acquireWithFence atomically acquires lock + monotonic fence token with TTL', async () => {
+    const store = new MemoryStore()
+    const client = new MemoryRedisClient(store) as any
+    openClients.push(client)
+    const lock = new DistributedLock(client, 'test-lock')
+
+    const r1 = await lock.acquireWithFence('res-1', { duration: 100, autoExtend: false })
+    expect(r1).not.toBeNull()
+    expect(r1!.fencingToken).toBe(1)
+
+    // Contended acquire must fail and NOT increment fence
+    const contended = await lock.acquireWithFence('res-1', { duration: 100, autoExtend: false })
+    expect(contended).toBeNull()
+
+    await lock.release('res-1', r1!.token)
+    const r2 = await lock.acquireWithFence('res-1', { duration: 100, autoExtend: false })
+    expect(r2).not.toBeNull()
+    expect(r2!.fencingToken).toBe(2)
+    await lock.release('res-1', r2!.token)
+  })
+
+  it('waitUntilFinished rejects cleanly on queue.close(), and failed removeOnFail:true prerequisite never falsely unblocks dependents', async () => {
+    const store = new MemoryStore()
+    const q = new Queue<{ step: string }>('deps-rm-fail', {
+      driver: 'memory',
+      memory: { store },
+      logLevel: 'silent',
+      stalledJobCheckInterval: 0,
+      metrics: { enabled: false },
+    })
+    openQueues.push(q)
+
+    const p1 = await q.add({ step: 'p1' }, { attempts: 1, removeOnFail: true })
+    const p2 = await q.add({ step: 'p2' }, { attempts: 1 })
+    const child = await q.add({ step: 'child' }, { dependsOn: [p1.id, p2.id], onDependencyFail: 'wait' })
+
+    const ran: string[] = []
+    q.process(2, async (job) => {
+      ran.push(job.data.step)
+      if (job.data.step === 'p1') throw new Error('p1 boom')
+      return 'ok'
+    })
+
+    await Bun.sleep(100)
+    // p1 failed & deleted by removeOnFail:true, p2 succeeded — child MUST NOT have unblocked!
+    expect(ran.sort()).toEqual(['p1', 'p2'])
+    expect(await child.getState()).toBe('dependency-wait')
+
+    // waitUntilFinished rejects cleanly when queue closes
+    const waitPromise = child.waitUntilFinished(5000, 50)
+    await q.close()
+    await expect(waitPromise).rejects.toThrow(/closed/i)
   })
 })

@@ -212,6 +212,7 @@ export class Queue<T = any> {
 
   private async init(): Promise<void> {
     try {
+      this.initializationError = null
       await scriptLoader.load(this.redisClient)
       if (this.closed) return
       if (this.stalledChecker) {
@@ -229,8 +230,14 @@ export class Queue<T = any> {
   }
 
   async ensureReady(): Promise<void> {
+    if (this.closed) throw new Error(`Queue ${this.name} is closed`)
     await this.initialization
-    if (this.initializationError) throw this.initializationError
+    if (this.initializationError) {
+      // Retry transient startup failures instead of permanently bricking the queue
+      this.initialization = this.init()
+      await this.initialization
+      if (this.initializationError) throw this.initializationError
+    }
     if (this.closed) throw new Error(`Queue ${this.name} is closed`)
   }
 
@@ -281,7 +288,7 @@ export class Queue<T = any> {
 
       const opts = mergeOptions(options, this.defaultJobOptions)
 
-      // Validate delay
+      // Validate delay & serialize payload BEFORE consuming rate-limit tokens
       let delayMs = 0
       if (opts.delay !== undefined) {
         if (!Number.isFinite(opts.delay) || opts.delay < 0) {
@@ -290,28 +297,39 @@ export class Queue<T = any> {
         delayMs = opts.delay
       }
 
-      // Check rate limit if configured; delay instead of recursing infinitely
+      const serializedData = safeSerializeJobData(data)
+      const jobId = opts.jobId || generateId()
+      const jobKey = this.getJobKey(jobId)
+
+      // Avoid burning rate-limit tokens when an explicit duplicate jobId already exists
+      if (opts.jobId) {
+        const existing = await this.getJob(jobId)
+        if (existing) {
+          return existing
+        }
+      }
+
+      // Check rate limit if configured; stagger overflow delay with jitter to prevent thundering herds
       if (this.limiter && enqueue) {
         const limiterResult = await this.limiter.check(data)
         if (limiterResult.limited) {
-          this.logger.warn(`Rate limit exceeded, delaying job by ${limiterResult.resetIn}ms`)
-          const rateDelay = Math.max(limiterResult.resetIn, 1)
+          const baseDelay = Math.max(limiterResult.resetIn, 1)
+          const jitter = Math.floor(Math.random() * Math.min(250, Math.max(10, Math.floor(baseDelay * 0.2))))
+          const rateDelay = baseDelay + jitter
+          this.logger.warn(`Rate limit exceeded, delaying job by ${rateDelay}ms`)
           delayMs = Math.max(delayMs, rateDelay)
           opts.delay = delayMs
         }
       }
 
-      const jobId = opts.jobId || generateId()
       const timestamp = Date.now()
-      const jobKey = this.getJobKey(jobId)
-
       const dependencies = opts.dependsOn
         ? (Array.isArray(opts.dependsOn) ? opts.dependsOn : [opts.dependsOn])
         : undefined
 
-      const serializedData = safeSerializeJobData(data)
       const serializedOpts = JSON.stringify(opts)
       const hasPriority = typeof opts.priority === 'number' && Number.isFinite(opts.priority)
+      const priorityScore = hasPriority ? encodePriorityScore(opts.priority!) : undefined
 
       const fields: string[] = [
         'id',
@@ -349,9 +367,9 @@ export class Queue<T = any> {
           mode = 'delay'
           score = timestamp + delayMs
         }
-        else if (hasPriority) {
+        else if (hasPriority && priorityScore !== undefined) {
           mode = 'priority'
-          score = encodePriorityScore(opts.priority!)
+          score = priorityScore
         }
         else if (opts.lifo) {
           mode = 'lifo'
@@ -359,6 +377,11 @@ export class Queue<T = any> {
         else {
           mode = 'wait'
         }
+      }
+
+      // Preserve priority for delayed jobs so promotion routes them into `:prioritized`
+      if (mode === 'delay' && priorityScore !== undefined) {
+        await this.redisClient.send('HSET', [this.getKey('delayed-priorities'), jobId, priorityScore.toString()])
       }
 
       // Atomic EXISTS check + HSET + enqueue (eliminates duplicate jobId TOCTOU & partial-write orphans)
@@ -375,6 +398,9 @@ export class Queue<T = any> {
       ))
 
       if (created === 0) {
+        if (mode === 'delay' && priorityScore !== undefined) {
+          await this.redisClient.send('HDEL', [this.getKey('delayed-priorities'), jobId]).catch(() => {})
+        }
         const existing = await this.getJob(jobId)
         if (existing) {
           return existing
@@ -382,51 +408,66 @@ export class Queue<T = any> {
         throw new Error(`Job ${jobId} already exists`)
       }
 
-      // Register as dependent BEFORE checking completion to eliminate lost-wakeup races
+      // Register pending-deps & dependents BEFORE checking completion to eliminate lost-wakeup races
       let hasPendingDependency = false
       let failedDep: { id: string, reason: string } | null = null
       const onDepFail = opts.onDependencyFail ?? 'wait'
 
       if (hasDeps && dependencies) {
+        const uniqueDeps = Array.from(new Set(dependencies))
+        const pendingKey = `${jobKey}:pending-deps`
         await this.redisClient.send('SADD', [this.getKey('dependency-wait'), jobId])
+        await this.redisClient.send('SADD', [pendingKey, ...uniqueDeps])
 
-        for (const depId of dependencies) {
+        for (const depId of uniqueDeps) {
           const dependentKey = `${this.getJobKey(depId)}:dependents`
           await this.redisClient.send('SADD', [dependentKey, jobId])
         }
 
-        for (const depId of dependencies) {
+        const resolvedDeps: string[] = []
+        for (const depId of uniqueDeps) {
           const depJob = await this.getJob(depId)
           if (!depJob) {
+            // Missing/removed prerequisite stays unresolved (never falsely unblocks dependents)
             this.logger.warn(`Dependency job ${depId} does not exist for job ${jobId}`)
           }
           else if (depJob.finishedOn && depJob.failedReason) {
             if (onDepFail === 'ignore') {
-              // Treat failed dependency as resolved when policy is 'ignore'
-              continue
+              resolvedDeps.push(depId)
             }
-            if (onDepFail === 'fail') {
+            else if (onDepFail === 'fail') {
               failedDep = { id: depId, reason: depJob.failedReason }
-              hasPendingDependency = true
               break
             }
-            hasPendingDependency = true
-            break
           }
-          else if (!depJob.finishedOn) {
-            hasPendingDependency = true
-            break
+          else if (depJob.finishedOn) {
+            resolvedDeps.push(depId)
           }
         }
 
-        if (!hasPendingDependency) {
-          // All dependencies already resolved — unblock atomically
+        if (resolvedDeps.length > 0 && !failedDep) {
+          await this.redisClient.send('SREM', [pendingKey, ...resolvedDeps])
+          for (const depId of resolvedDeps) {
+            await this.redisClient.send('SREM', [`${this.getJobKey(depId)}:dependents`, jobId]).catch(() => {})
+          }
+        }
+
+        const remainingPending = failedDep ? 1 : Number(await this.redisClient.send('SCARD', [pendingKey]))
+        hasPendingDependency = remainingPending > 0
+        if (!hasPendingDependency && !failedDep) {
+          // All dependencies already resolved — unblock atomically (preserving priority)
           const processAt = delayMs > 0 ? timestamp + delayMs : 0
           await scriptLoader.execCommand(
             this.redisClient,
             'unblockDependent',
-            [this.getKey('dependency-wait'), this.getKey('waiting'), this.getKey('delayed')],
-            [jobId, processAt.toString(), opts.lifo ? '1' : '0'],
+            [
+              this.getKey('dependency-wait'),
+              this.getKey('waiting'),
+              this.getKey('delayed'),
+              this.getKey('prioritized'),
+              this.getKey('delayed-priorities'),
+            ],
+            [jobId, processAt.toString(), opts.lifo ? '1' : '0', priorityScore !== undefined ? priorityScore.toString() : ''],
           )
         }
       }
@@ -572,19 +613,28 @@ export class Queue<T = any> {
     handler: (job: Job<T>, signal?: AbortSignal) => Promise<any>,
   ): void {
     if (this.closed) return
-    if (this.worker) {
-      void this.worker.stop()
-      this.worker = null
+    const prevWorker = this.worker
+    const nextWorker = new Worker<T>(this, concurrency, handler)
+    this.worker = nextWorker
+
+    const begin = (): void => {
+      if (this.closed || this.worker !== nextWorker) return
+      nextWorker.start()
+      this.logger.info(`Started worker for queue ${this.name} with concurrency ${concurrency}`)
+
+      if (!this.cleanupService && this.cleanupConfig?.enabled !== false && (!this.horizontalScalingEnabled || this.isLeader())) {
+        this.cleanupService = new CleanupService(this, this.cleanupConfig)
+        this.cleanupService.start()
+        this.logger.debug(`Cleanup service started for queue ${this.name}`)
+      }
     }
 
-    this.worker = new Worker<T>(this, concurrency, handler)
-    this.worker.start()
-    this.logger.info(`Started worker for queue ${this.name} with concurrency ${concurrency}`)
-
-    if (!this.cleanupService && this.cleanupConfig?.enabled !== false && (!this.horizontalScalingEnabled || this.isLeader())) {
-      this.cleanupService = new CleanupService(this, this.cleanupConfig)
-      this.cleanupService.start()
-      this.logger.debug(`Cleanup service started for queue ${this.name}`)
+    if (prevWorker) {
+      // Wait for previous worker to stop cleanly before starting replacement (prevents overlapping workers)
+      void prevWorker.stop().finally(begin)
+    }
+    else {
+      begin()
     }
   }
 
@@ -657,6 +707,7 @@ export class Queue<T = any> {
       }
     }
 
+    this.events.emitQueueClosed(this.name)
     this.events.removeAllListeners()
 
     if (this.ownsRedisClient) {
@@ -776,6 +827,25 @@ export class Queue<T = any> {
     const jobKey = this.getJobKey(jobId)
     const dependentKey = `${jobKey}:dependents`
     const logsKey = `${jobKey}:logs`
+    const pendingDepsKey = `${jobKey}:pending-deps`
+
+    // Clean this job out of its prerequisites' :dependents sets so they never leak
+    try {
+      const rawDeps = await this.redisClient.send('HGET', [jobKey, 'dependencies'])
+      if (typeof rawDeps === 'string' && rawDeps.length > 2) {
+        const parsedDeps = JSON.parse(rawDeps)
+        if (Array.isArray(parsedDeps)) {
+          await Promise.all(
+            parsedDeps.map(depId =>
+              this.redisClient.send('SREM', [`${this.getJobKey(String(depId))}:dependents`, jobId]).catch(() => {}),
+            ),
+          )
+        }
+      }
+    }
+    catch {
+      // ignore malformed dependencies JSON during removal
+    }
 
     await scriptLoader.execCommand(
       this.redisClient,
@@ -793,6 +863,8 @@ export class Queue<T = any> {
         this.getKey('active-leases'),
         this.getKey('prioritized'),
         logsKey,
+        pendingDepsKey,
+        this.getKey('delayed-priorities'),
       ],
       [jobId],
     )
@@ -1189,6 +1261,7 @@ export class Queue<T = any> {
             this.getKey('delayed'),
             this.getKey('paused'),
             this.getJobKey(jobId),
+            this.getKey('prioritized'),
           ],
           [jobId],
         ),
@@ -1223,6 +1296,7 @@ export class Queue<T = any> {
             this.getKey('waiting'),
             this.getKey('delayed'),
             this.getJobKey(jobId),
+            this.getKey('prioritized'),
           ],
           [jobId, now],
         ),

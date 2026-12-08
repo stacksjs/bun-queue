@@ -28,6 +28,7 @@ export interface SyncRedisOps {
   sadd: (key: string, ...members: string[]) => number
   srem: (key: string, ...members: string[]) => number
   smembers: (key: string) => string[]
+  sismember: (key: string, member: string) => number
   scard: (key: string) => number
   zadd: (key: string, score: number, member: string) => number
   zrem: (key: string, ...members: string[]) => number
@@ -158,14 +159,22 @@ export function executeBundledScriptSync(
     }
 
     case 'promoteDelayed': {
+      const [delayedKey, waitingKey, prioritizedKey, delayedPrioritiesKey] = keys
       const now = parseScoreBound(args[0])
       const limit = toFiniteNumber(args[1]) ?? 100
       if (limit <= 0) return []
-      const jobs = ops.zrangebyscore(keys[0], Number.NEGATIVE_INFINITY, now, { offset: 0, count: limit })
+      const jobs = ops.zrangebyscore(delayedKey, Number.NEGATIVE_INFINITY, now, { offset: 0, count: limit })
       const promoted: string[] = []
       for (const jobId of jobs) {
-        if (ops.zrem(keys[0], jobId) === 1) {
-          ops.rpush(keys[1], jobId)
+        if (ops.zrem(delayedKey, jobId) === 1) {
+          const pScore = delayedPrioritiesKey ? ops.hget(delayedPrioritiesKey, jobId) : null
+          if (pScore !== null && prioritizedKey) {
+            ops.hdel(delayedPrioritiesKey, jobId)
+            ops.zadd(prioritizedKey, Number(pScore), jobId)
+          }
+          else {
+            ops.rpush(waitingKey, jobId)
+          }
           promoted.push(jobId)
         }
       }
@@ -173,7 +182,7 @@ export function executeBundledScriptSync(
     }
 
     case 'promoteAndClaim': {
-      const [delayedKey, waitingKey, activeKey, pausedKey, leasesKey, prioritizedKey] = keys
+      const [delayedKey, waitingKey, activeKey, pausedKey, leasesKey, prioritizedKey, delayedPrioritiesKey] = keys
       const maxCount = toFiniteNumber(args[0]) ?? 1
       const nowStr = args[1]
       const now = parseScoreBound(nowStr)
@@ -184,7 +193,14 @@ export function executeBundledScriptSync(
         const due = ops.zrangebyscore(delayedKey, Number.NEGATIVE_INFINITY, now, { offset: 0, count: promoteLimit })
         for (const jid of due) {
           if (ops.zrem(delayedKey, jid) === 1) {
-            ops.rpush(waitingKey, jid)
+            const pScore = delayedPrioritiesKey ? ops.hget(delayedPrioritiesKey, jid) : null
+            if (pScore !== null && prioritizedKey) {
+              ops.hdel(delayedPrioritiesKey, jid)
+              ops.zadd(prioritizedKey, Number(pScore), jid)
+            }
+            else {
+              ops.rpush(waitingKey, jid)
+            }
           }
         }
       }
@@ -257,6 +273,7 @@ export function executeBundledScriptSync(
           return wantEvicted ? [0] : 0
         }
         if (ops.lrem(activeKey, 0, jobId) === 0) {
+          ops.hdel(leasesKey, jobId)
           return wantEvicted ? [0] : 0
         }
       }
@@ -318,6 +335,7 @@ export function executeBundledScriptSync(
           return wantEvicted ? [0] : 0
         }
         if (ops.lrem(activeKey, 0, jobId) === 0) {
+          ops.hdel(leasesKey, jobId)
           return wantEvicted ? [0] : 0
         }
       }
@@ -366,8 +384,8 @@ export function executeBundledScriptSync(
     }
 
     case 'moveToDelayedRetry': {
-      const [activeKey, delayedKey, jobKey, leasesKey] = keys
-      const [jobId, processAtStr, failedReason, stacktrace, expectedToken, preserveStr] = args
+      const [activeKey, delayedKey, jobKey, leasesKey, delayedPrioritiesKey] = keys
+      const [jobId, processAtStr, failedReason, stacktrace, expectedToken, preserveStr, priorityScore] = args
       const preserveAttempt = preserveStr === '1'
       const currentLease = parseLease(ops.hget(leasesKey, jobId))
 
@@ -381,6 +399,7 @@ export function executeBundledScriptSync(
           return 0
         }
         if (ops.lrem(activeKey, 0, jobId) === 0) {
+          ops.hdel(leasesKey, jobId)
           return 0
         }
       }
@@ -400,13 +419,16 @@ export function executeBundledScriptSync(
         attemptsMade = ops.hincrby(jobKey, 'attemptsMade', 1)
         ops.hset(jobKey, 'failedReason', failedReason, 'stacktrace', stacktrace)
       }
+      if (priorityScore && priorityScore !== '' && delayedPrioritiesKey) {
+        ops.hset(delayedPrioritiesKey, jobId, priorityScore)
+      }
       ops.zadd(delayedKey, Number(processAtStr), jobId)
       return preserveAttempt ? Math.max(1, attemptsMade) : attemptsMade
     }
 
     case 'retryImmediate': {
-      const [activeKey, waitingKey, jobKey, leasesKey] = keys
-      const [jobId, failedReason, stacktrace, expectedToken, preserveStr] = args
+      const [activeKey, waitingKey, jobKey, leasesKey, prioritizedKey] = keys
+      const [jobId, failedReason, stacktrace, expectedToken, preserveStr, priorityScore] = args
       const preserveAttempt = preserveStr === '1'
       const currentLease = parseLease(ops.hget(leasesKey, jobId))
 
@@ -420,6 +442,7 @@ export function executeBundledScriptSync(
           return 0
         }
         if (ops.lrem(activeKey, 0, jobId) === 0) {
+          ops.hdel(leasesKey, jobId)
           return 0
         }
       }
@@ -440,13 +463,18 @@ export function executeBundledScriptSync(
         ops.hset(jobKey, 'failedReason', failedReason, 'stacktrace', stacktrace)
       }
       ops.lrem(waitingKey, 0, jobId)
-      ops.rpush(waitingKey, jobId)
+      if (priorityScore && priorityScore !== '' && prioritizedKey) {
+        ops.zadd(prioritizedKey, Number(priorityScore), jobId)
+      }
+      else {
+        ops.rpush(waitingKey, jobId)
+      }
       return preserveAttempt ? Math.max(1, attemptsMade) : attemptsMade
     }
 
     case 'retryFailedJob': {
-      const [failedKey, waitingKey, jobKey] = keys
-      const [jobId] = args
+      const [failedKey, waitingKey, jobKey, prioritizedKey] = keys
+      const [jobId, priorityScore] = args
       if (ops.lrem(failedKey, 0, jobId) === 0) {
         return 0
       }
@@ -455,7 +483,12 @@ export function executeBundledScriptSync(
       }
       ops.hdel(jobKey, 'finishedOn', 'failedReason', 'processedOn', 'heartbeatAt', 'leaseToken')
       ops.lrem(waitingKey, 0, jobId)
-      ops.rpush(waitingKey, jobId)
+      if (priorityScore && priorityScore !== '' && prioritizedKey) {
+        ops.zadd(prioritizedKey, Number(priorityScore), jobId)
+      }
+      else {
+        ops.rpush(waitingKey, jobId)
+      }
       return 1
     }
 
@@ -473,6 +506,8 @@ export function executeBundledScriptSync(
         leasesKey,
         prioritizedKey,
         logsKey,
+        pendingDepsKey,
+        delayedPrioritiesKey,
       ] = keys
       const [jobId] = args
       ops.lrem(activeKey, 0, jobId)
@@ -484,14 +519,17 @@ export function executeBundledScriptSync(
       ops.srem(depWaitKey, jobId)
       ops.hdel(leasesKey, jobId)
       if (prioritizedKey) ops.zrem(prioritizedKey, jobId)
+      if (delayedPrioritiesKey) ops.hdel(delayedPrioritiesKey, jobId)
       const dependents = ops.smembers(dependentsKey)
-      if (logsKey) ops.del(jobKey, dependentsKey, logsKey)
-      else ops.del(jobKey, dependentsKey)
+      const delKeys = [jobKey, dependentsKey]
+      if (logsKey) delKeys.push(logsKey)
+      if (pendingDepsKey) delKeys.push(pendingDepsKey)
+      ops.del(...delKeys)
       return dependents
     }
 
     case 'bulkPauseJob': {
-      const [waitingKey, delayedKey, pausedKey, jobKey] = keys
+      const [waitingKey, delayedKey, pausedKey, jobKey, prioritizedKey] = keys
       const [jobId] = args
       if (ops.exists(jobKey) === 0) {
         return 0
@@ -499,9 +537,14 @@ export function executeBundledScriptSync(
       const fromWaiting = ops.lrem(waitingKey, 0, jobId)
       const delayScore = ops.zscore(delayedKey, jobId)
       const fromDelayed = ops.zrem(delayedKey, jobId)
-      if (fromWaiting > 0 || fromDelayed > 0) {
+      const prioScore = prioritizedKey ? ops.zscore(prioritizedKey, jobId) : null
+      const fromPrioritized = prioritizedKey ? ops.zrem(prioritizedKey, jobId) : 0
+      if (fromWaiting > 0 || fromDelayed > 0 || fromPrioritized > 0) {
         if (delayScore !== null) {
           ops.hset(jobKey, 'pausedDelayScore', delayScore)
+        }
+        if (prioScore !== null) {
+          ops.hset(jobKey, 'pausedPriorityScore', prioScore)
         }
         ops.hset(jobKey, 'status', 'paused')
         ops.rpush(pausedKey, jobId)
@@ -511,7 +554,7 @@ export function executeBundledScriptSync(
     }
 
     case 'bulkResumeJob': {
-      const [pausedKey, waitingKey, delayedKey, jobKey] = keys
+      const [pausedKey, waitingKey, delayedKey, jobKey, prioritizedKey] = keys
       const [jobId, nowStr] = args
       if (ops.lrem(pausedKey, 0, jobId) === 0) {
         return 0
@@ -520,9 +563,13 @@ export function executeBundledScriptSync(
         return 0
       }
       const delayScore = toFiniteNumber(ops.hget(jobKey, 'pausedDelayScore'))
-      ops.hdel(jobKey, 'pausedDelayScore', 'status')
+      const prioScore = toFiniteNumber(ops.hget(jobKey, 'pausedPriorityScore'))
+      ops.hdel(jobKey, 'pausedDelayScore', 'pausedPriorityScore', 'status')
       if (delayScore !== null && delayScore > Number(nowStr)) {
         ops.zadd(delayedKey, delayScore, jobId)
+      }
+      else if (prioScore !== null && prioritizedKey) {
+        ops.zadd(prioritizedKey, prioScore, jobId)
       }
       else {
         ops.rpush(waitingKey, jobId)
@@ -531,14 +578,20 @@ export function executeBundledScriptSync(
     }
 
     case 'unblockDependent': {
-      const [depWaitKey, waitingKey, delayedKey] = keys
-      const [depJobId, processAtStr, lifo] = args
+      const [depWaitKey, waitingKey, delayedKey, prioritizedKey, delayedPrioritiesKey] = keys
+      const [depJobId, processAtStr, lifo, priorityScore] = args
       if (ops.srem(depWaitKey, depJobId) === 0) {
         return 0
       }
       const processAt = toFiniteNumber(processAtStr) ?? 0
       if (processAt > 0) {
+        if (priorityScore && priorityScore !== '' && delayedPrioritiesKey) {
+          ops.hset(delayedPrioritiesKey, depJobId, priorityScore)
+        }
         ops.zadd(delayedKey, processAt, depJobId)
+      }
+      else if (priorityScore && priorityScore !== '' && prioritizedKey) {
+        ops.zadd(prioritizedKey, Number(priorityScore), depJobId)
       }
       else if (lifo === '1') {
         ops.lpush(waitingKey, depJobId)
@@ -550,15 +603,16 @@ export function executeBundledScriptSync(
     }
 
     case 'stalledRecover': {
-      const [activeKey, waitingKey, failedKey, jobKey, leasesKey] = keys
-      const [jobId, cutoffStr, maxStalledStr, nowStr, failReason, removeMode = '0'] = args
+      const [activeKey, waitingKey, failedKey, jobKey, leasesKey, prioritizedKey, logsKey] = keys
+      const [jobId, cutoffStr, maxStalledStr, nowStr, failReason, removeMode = '0', priorityScore, wantEvictedStr] = args
+      const wantEvicted = wantEvictedStr === '1'
       const cutoff = Number(cutoffStr)
       const maxStalled = toFiniteNumber(maxStalledStr) ?? 3
 
       if (ops.exists(jobKey) === 0) {
         ops.lrem(activeKey, 0, jobId)
         ops.hdel(leasesKey, jobId)
-        return 0
+        return wantEvicted ? [0] : 0
       }
 
       const leaseParsed = parseLease(ops.hget(leasesKey, jobId))
@@ -573,11 +627,11 @@ export function executeBundledScriptSync(
       }
 
       if (seen !== null && seen > cutoff) {
-        return 0
+        return wantEvicted ? [0] : 0
       }
 
       if (ops.lrem(activeKey, 0, jobId) === 0) {
-        return 0
+        return wantEvicted ? [0] : 0
       }
 
       ops.hdel(leasesKey, jobId)
@@ -587,20 +641,47 @@ export function executeBundledScriptSync(
       if (stalledCount < maxStalled) {
         ops.hincrby(jobKey, 'stalledCount', 1)
         ops.hincrby(jobKey, 'attemptsMade', 1)
-        ops.rpush(waitingKey, jobId)
-        return 1
+        if (priorityScore && priorityScore !== '' && prioritizedKey) {
+          ops.zadd(prioritizedKey, Number(priorityScore), jobId)
+        }
+        else {
+          ops.rpush(waitingKey, jobId)
+        }
+        return wantEvicted ? [1] : 1
       }
 
       ops.hincrby(jobKey, 'stalledCount', 1)
       ops.hincrby(jobKey, 'attemptsMade', 1)
-      if (removeMode === '1' || removeMode === 'cap:0') {
-        ops.del(jobKey)
-        return 2
+
+      let cap: number | null = null
+      if (removeMode.startsWith('cap:')) {
+        cap = toFiniteNumber(removeMode.slice(4))
       }
+      const isCapZero = cap !== null && cap === 0
+
+      if (removeMode === '1' || isCapZero) {
+        if (logsKey) ops.del(jobKey, logsKey)
+        else ops.del(jobKey)
+        if (isCapZero) {
+          const existing = ops.lrange(failedKey, 0, -1)
+          ops.del(failedKey)
+          if (wantEvicted) return [2, ...existing]
+        }
+        return wantEvicted ? [2] : 2
+      }
+
       ops.hset(jobKey, 'finishedOn', nowStr, 'failedReason', failReason)
       ops.lrem(failedKey, 0, jobId)
       ops.lpush(failedKey, jobId)
-      return 2
+
+      let evicted: string[] = []
+      if (cap !== null && cap > 0) {
+        evicted = ops.lrange(failedKey, cap, -1)
+        if (evicted.length > 0) {
+          ops.ltrim(failedKey, 0, cap - 1)
+        }
+      }
+      return wantEvicted ? [2, ...evicted] : 2
     }
 
     case 'lockRelease': {
@@ -733,6 +814,63 @@ export function executeBundledScriptSync(
       }
 
       return popped
+    }
+
+    case 'updatePriority': {
+      const [prioritizedKey, jobKey] = keys
+      const [jobId, nextScore, newPriority, updatedOptsJson] = args
+      if (ops.exists(jobKey) === 0) return 0
+      if (ops.zscore(prioritizedKey, jobId) === null) return 0
+      ops.zadd(prioritizedKey, Number(nextScore), jobId)
+      ops.hset(jobKey, 'opts', updatedOptsJson, 'priority', newPriority)
+      return 1
+    }
+
+    case 'lockAcquireWithFence': {
+      const [lockKey, fenceKey] = keys
+      const [token, durationStr, fenceTtlStr] = args
+      const ttl = Math.max(1, Math.floor(Number(durationStr) || 1000))
+      const acquired = ops.set(lockKey, token, { nx: true, px: ttl })
+      if (!acquired) return 0
+      const fence = ops.incr(fenceKey)
+      const fenceTtl = Math.floor(Number(fenceTtlStr) || 0)
+      if (fenceTtl > 0) {
+        ops.pexpire(fenceKey, fenceTtl)
+      }
+      return fence
+    }
+
+    case 'jobUpdateField': {
+      const [jobKey] = keys
+      const [field, value] = args
+      if (ops.exists(jobKey) === 0) return 0
+      ops.hset(jobKey, field, value)
+      return 1
+    }
+
+    case 'jobLog': {
+      const [jobKey, logsKey] = keys
+      const [entry, maxLogsStr] = args
+      if (ops.exists(jobKey) === 0) return 0
+      ops.rpush(logsKey, entry)
+      const maxLogs = Math.floor(Number(maxLogsStr) || 0)
+      if (maxLogs > 0) {
+        ops.ltrim(logsKey, -maxLogs, -1)
+      }
+      return 1
+    }
+
+    case 'jobGetState': {
+      const [activeKey, waitingKey, prioritizedKey, delayedKey, pausedKey, depWaitKey, completedKey, failedKey] = keys
+      const [id] = args
+      if (ops.lpos(activeKey, id) !== null) return 'active'
+      if (ops.lpos(waitingKey, id) !== null || ops.zscore(prioritizedKey, id) !== null) return 'waiting'
+      if (ops.zscore(delayedKey, id) !== null) return 'delayed'
+      if (ops.lpos(pausedKey, id) !== null) return 'paused'
+      if (ops.sismember(depWaitKey, id) === 1) return 'dependency-wait'
+      if (ops.lpos(completedKey, id) !== null) return 'completed'
+      if (ops.lpos(failedKey, id) !== null) return 'failed'
+      return 'unknown'
     }
   }
 }

@@ -205,6 +205,7 @@ export interface QueueEvents {
   queuePaused: (queueName: string) => void
   queueResumed: (queueName: string) => void
   queueDrained: (queueName: string) => void
+  queueClosed: (queueName: string) => void
   cronScheduled: (jobId: string, nextRunAt: number) => void
   leaderElected: (instanceId: string, term: number) => void
   leadershipLost: (instanceId: string) => void

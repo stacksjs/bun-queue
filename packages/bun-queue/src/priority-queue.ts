@@ -2,10 +2,11 @@ import type { RedisClient } from 'bun'
 import type { JobEvents } from './events'
 import type { Job } from './job'
 import type { JobOptions, JobStatus, PriorityLevel, PriorityQueueOptions, QueueConfig } from './types'
+import { scriptLoader } from './commands'
 import { createLogger } from './logger'
 import { Queue } from './queue'
 import { DEFAULT_PRIORITY_LEVEL, MAX_PRIORITY_LEVELS } from './types'
-import { decodePriorityFromScore, encodePriorityScore, mergeOptions } from './utils'
+import { encodePriorityScore, mergeOptions, priorityScoreRange } from './utils'
 
 /**
  * PriorityQueue provides bounded-level priority scheduling directly on top of
@@ -72,7 +73,8 @@ export class PriorityQueue<T = any> {
   }
 
   /**
-   * Atomically update a pending prioritized job's priority level.
+   * Atomically update a pending prioritized job's priority level (will never resurrect
+   * jobs already claimed, completed, failed, or removed).
    */
   async updateJobPriority(jobId: string, newPriority: PriorityLevel): Promise<boolean> {
     await this.baseQueue.ensureReady()
@@ -87,23 +89,15 @@ export class PriorityQueue<T = any> {
     const oldPriority = job.opts.priority ?? this.defaultPriorityLevel
     if (oldPriority === newPriority) return true
 
-    const prioritizedKey = this.getKey('prioritized')
-    const existingScore = await this.redisClient.send('ZSCORE', [prioritizedKey, jobId])
-    if (existingScore === null || existingScore === undefined) {
-      return false
-    }
-
     const updatedOpts = { ...job.opts, priority: newPriority }
     const nextScore = encodePriorityScore(newPriority)
-    await this.redisClient.send('ZADD', [prioritizedKey, nextScore.toString(), jobId])
-    await this.redisClient.send('HSET', [
-      this.getJobKey(jobId),
-      'opts',
-      JSON.stringify(updatedOpts),
-      'priority',
-      newPriority.toString(),
-    ])
-    return true
+    const updated = Number(await scriptLoader.execCommand(
+      this.redisClient,
+      'updatePriority',
+      [this.getKey('prioritized'), this.getJobKey(jobId)],
+      [jobId, nextScore.toString(), newPriority.toString(), JSON.stringify(updatedOpts)],
+    ))
+    return updated === 1
   }
 
   /**
@@ -176,26 +170,15 @@ export class PriorityQueue<T = any> {
 
   async getPriorityCounts(): Promise<Record<PriorityLevel, number>> {
     const counts: Record<PriorityLevel, number> = {}
+    const prioritizedKey = this.getKey('prioritized')
+    const queries = Array.from({ length: this.priorityLevels }, (_, level) => {
+      const [min, max] = priorityScoreRange(level)
+      return this.redisClient.send('ZCOUNT', [prioritizedKey, min.toString(), max.toString()])
+    })
+    const results = await Promise.all(queries)
     for (let i = 0; i < this.priorityLevels; i++) {
-      counts[i] = 0
+      counts[i] = Number(results[i]) || 0
     }
-
-    const entries = await this.redisClient.send('ZRANGE', [
-      this.getKey('prioritized'),
-      '0',
-      '-1',
-      'WITHSCORES',
-    ]) as string[]
-
-    if (Array.isArray(entries)) {
-      for (let i = 0; i + 1 < entries.length; i += 2) {
-        const level = decodePriorityFromScore(Number(entries[i + 1]))
-        if (level >= 0 && level < this.priorityLevels) {
-          counts[level] = (counts[level] || 0) + 1
-        }
-      }
-    }
-
     return counts
   }
 }

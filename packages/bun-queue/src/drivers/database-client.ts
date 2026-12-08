@@ -503,6 +503,11 @@ export class DatabaseRedisClient implements LocalScriptExecutor {
       return parsed ? [...parsed.value] : []
     },
 
+    sismember: (key: string, member: string): number => {
+      const parsed = this.readParsed<string[]>(key, 'set', true)
+      return parsed?.value.includes(String(member)) ? 1 : 0
+    },
+
     scard: (key: string): number => {
       const parsed = this.readParsed<string[]>(key, 'set', true)
       return parsed ? parsed.value.length : 0

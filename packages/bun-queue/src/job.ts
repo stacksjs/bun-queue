@@ -1,7 +1,7 @@
 import type { Queue } from './queue'
-import type { JobOptions, JobState } from './types'
+import type { DeadLetterQueueOptions, JobOptions, JobState } from './types'
 import { scriptLoader } from './commands'
-import { normalizeHash, parseJob, safeSerializeJobData, toError } from './utils'
+import { encodePriorityScore, normalizeHash, parseJob, safeSerializeJobData, toError } from './utils'
 
 export function encodeRemoveMode(option: boolean | number | undefined): string {
   if (option === true) return '1'
@@ -122,7 +122,7 @@ export class Job<T = any> {
   }
 
   /**
-   * Update job progress (0–100). No-ops safely if the job hash was already removed.
+   * Atomically update job progress (0–100). No-ops safely if the job hash was already removed.
    */
   async updateProgress(progress: number): Promise<void> {
     if (!Number.isFinite(progress) || progress < 0 || progress > 100) {
@@ -130,10 +130,14 @@ export class Job<T = any> {
     }
 
     const jobKey = this.queue.getJobKey(this.id)
-    const exists = await this.queue.redisClient.exists(jobKey)
-    if (!exists) return
+    const updated = Number(await scriptLoader.execCommand(
+      this.queue.redisClient,
+      'jobUpdateField',
+      [jobKey],
+      ['progress', progress.toString()],
+    ))
+    if (updated !== 1) return
 
-    await this.queue.redisClient.send('HSET', [jobKey, 'progress', progress.toString()])
     this.progress = progress
 
     if (this.queue.events) {
@@ -142,29 +146,38 @@ export class Job<T = any> {
   }
 
   /**
-   * Update the job's payload data if the job still exists.
+   * Atomically update the job's payload data only if the job hash still exists.
    */
   async updateData(data: T): Promise<boolean> {
     const jobKey = this.queue.getJobKey(this.id)
-    const exists = await this.queue.redisClient.exists(jobKey)
-    if (!exists) return false
-
     const serialized = safeSerializeJobData(data)
-    await this.queue.redisClient.send('HSET', [jobKey, 'data', serialized])
+    const updated = Number(await scriptLoader.execCommand(
+      this.queue.redisClient,
+      'jobUpdateField',
+      [jobKey],
+      ['data', serialized],
+    ))
+    if (updated !== 1) return false
+
     this.data = data
     return true
   }
 
   /**
-   * Append a log line to this job's capped log list (`${jobKey}:logs`).
+   * Atomically append a log line to this job's capped log list (`${jobKey}:logs`)
+   * only if the job hash still exists.
    */
   async log(entry: string, maxLogs = 100): Promise<void> {
-    const logsKey = `${this.queue.getJobKey(this.id)}:logs`
+    const jobKey = this.queue.getJobKey(this.id)
+    const logsKey = `${jobKey}:logs`
     const stamped = `[${new Date().toISOString()}] ${entry}`
-    await this.queue.redisClient.send('RPUSH', [logsKey, stamped])
-    if (Number.isFinite(maxLogs) && maxLogs > 0) {
-      await this.queue.redisClient.send('LTRIM', [logsKey, (-Math.floor(maxLogs)).toString(), '-1'])
-    }
+    const cap = Number.isFinite(maxLogs) && maxLogs > 0 ? Math.floor(maxLogs) : 0
+    await scriptLoader.execCommand(
+      this.queue.redisClient,
+      'jobLog',
+      [jobKey, logsKey],
+      [stamped, cap.toString()],
+    )
   }
 
   /**
@@ -177,37 +190,25 @@ export class Job<T = any> {
   }
 
   /**
-   * Inspect the current state of this job in Redis.
+   * Atomically inspect the current state of this job in a single RTT.
    */
   async getState(): Promise<JobState> {
-    const [
-      activePos,
-      waitingPos,
-      prioritizedScore,
-      delayedScore,
-      pausedPos,
-      depMember,
-      completedPos,
-      failedPos,
-    ] = await Promise.all([
-      this.queue.redisClient.send('LPOS', [this.queue.getKey('active'), this.id]),
-      this.queue.redisClient.send('LPOS', [this.queue.getKey('waiting'), this.id]),
-      this.queue.redisClient.send('ZSCORE', [this.queue.getKey('prioritized'), this.id]),
-      this.queue.redisClient.send('ZSCORE', [this.queue.getKey('delayed'), this.id]),
-      this.queue.redisClient.send('LPOS', [this.queue.getKey('paused'), this.id]),
-      this.queue.redisClient.send('SISMEMBER', [this.queue.getKey('dependency-wait'), this.id]),
-      this.queue.redisClient.send('LPOS', [this.queue.getKey('completed'), this.id]),
-      this.queue.redisClient.send('LPOS', [this.queue.getKey('failed'), this.id]),
-    ])
-
-    if (activePos !== null && activePos !== undefined) return 'active'
-    if ((waitingPos !== null && waitingPos !== undefined) || (prioritizedScore !== null && prioritizedScore !== undefined)) return 'waiting'
-    if (delayedScore !== null && delayedScore !== undefined) return 'delayed'
-    if (pausedPos !== null && pausedPos !== undefined) return 'paused'
-    if (Number(depMember) === 1) return 'dependency-wait'
-    if (completedPos !== null && completedPos !== undefined) return 'completed'
-    if (failedPos !== null && failedPos !== undefined) return 'failed'
-    return 'unknown'
+    const state = await scriptLoader.execCommand(
+      this.queue.redisClient,
+      'jobGetState',
+      [
+        this.queue.getKey('active'),
+        this.queue.getKey('waiting'),
+        this.queue.getKey('prioritized'),
+        this.queue.getKey('delayed'),
+        this.queue.getKey('paused'),
+        this.queue.getKey('dependency-wait'),
+        this.queue.getKey('completed'),
+        this.queue.getKey('failed'),
+      ],
+      [this.id],
+    )
+    return (typeof state === 'string' ? state : 'unknown') as JobState
   }
 
   /**
@@ -228,50 +229,129 @@ export class Job<T = any> {
 
   /**
    * Wait until this job completes or permanently fails, resolving with its return value
-   * or rejecting with its failure error / timeout error.
+   * or rejecting with its failure error, removal/queue-close error, or timeout error.
+   * Subscribes BEFORE checking Redis state (eliminating lost-event races) and optionally
+   * polls Redis so cross-process completions are observed reliably.
    */
-  async waitUntilFinished(timeoutMs = 30000): Promise<any> {
-    const current = await this.queue.getJob(this.id)
-    if (current?.finishedOn) {
-      if (current.failedReason) throw new Error(current.failedReason)
-      return current.returnvalue
-    }
-
+  async waitUntilFinished(timeoutMs = 30000, pollIntervalMs = 250): Promise<any> {
     return new Promise((resolve, reject) => {
+      let settled = false
       let timer: ReturnType<typeof setTimeout> | null = null
+      let pollTimer: ReturnType<typeof setInterval> | null = null
+      let pollInFlight = false
 
       const cleanup = () => {
         this.queue.events.off('jobCompleted', onCompleted)
         this.queue.events.off('jobFailed', onFailed)
+        this.queue.events.off('jobRemoved', onRemoved)
+        this.queue.events.off('queueClosed', onClosed)
         if (timer) {
           clearTimeout(timer)
           timer = null
         }
+        if (pollTimer) {
+          clearInterval(pollTimer)
+          pollTimer = null
+        }
+      }
+
+      const finishResolve = (val: any) => {
+        if (settled) return
+        settled = true
+        cleanup()
+        resolve(val)
+      }
+
+      const finishReject = (err: Error) => {
+        if (settled) return
+        settled = true
+        cleanup()
+        reject(err)
       }
 
       const onCompleted = (jobId: string, result: any) => {
         if (jobId !== this.id) return
-        cleanup()
-        resolve(result)
+        finishResolve(result)
       }
 
       const onFailed = (jobId: string, error: Error) => {
         if (jobId !== this.id) return
-        cleanup()
-        reject(error)
+        finishReject(toError(error))
       }
 
+      const onRemoved = (jobId: string) => {
+        if (jobId !== this.id) return
+        finishReject(new Error(`Job ${this.id} was removed before finishing`))
+      }
+
+      const onClosed = () => {
+        finishReject(new Error(`Queue ${this.queue.name} closed while waiting for job ${this.id}`))
+      }
+
+      // Subscribe FIRST to prevent lost-event race window
       this.queue.events.on('jobCompleted', onCompleted)
       this.queue.events.on('jobFailed', onFailed)
+      this.queue.events.on('jobRemoved', onRemoved)
+      this.queue.events.on('queueClosed', onClosed)
+
+      const inspectOnce = async (isInitial: boolean) => {
+        if (settled || pollInFlight) return
+        pollInFlight = true
+        try {
+          const current = await this.queue.getJob(this.id)
+          if (settled) return
+          if (!current) {
+            // Job hash missing (either removeOnComplete/removeOnFail deleted it, or removed).
+            // Give in-process event delivery a microtask before concluding it disappeared.
+            if (!isInitial) {
+              if (this.opts.removeOnComplete === true) {
+                finishResolve(undefined)
+              }
+              else {
+                finishReject(new Error(`Job ${this.id} no longer exists (removed or evicted)`))
+              }
+            }
+            return
+          }
+          if (current.finishedOn) {
+            if (current.failedReason) {
+              finishReject(new Error(current.failedReason))
+            }
+            else {
+              finishResolve(current.returnvalue)
+            }
+          }
+        }
+        catch {
+          // Ignore transient poll errors; timeout or next poll will handle it
+        }
+        finally {
+          pollInFlight = false
+        }
+      }
+
+      void inspectOnce(true)
+
+      if (pollIntervalMs > 0 && Number.isFinite(pollIntervalMs)) {
+        pollTimer = setInterval(() => {
+          void inspectOnce(false)
+        }, Math.max(25, Math.floor(pollIntervalMs)))
+        if (typeof pollTimer.unref === 'function') pollTimer.unref()
+      }
 
       if (timeoutMs > 0 && Number.isFinite(timeoutMs)) {
         timer = setTimeout(() => {
-          cleanup()
-          reject(new Error(`Timed out waiting for job ${this.id} after ${timeoutMs}ms`))
+          finishReject(new Error(`Timed out waiting for job ${this.id} after ${timeoutMs}ms`))
         }, timeoutMs)
         if (typeof timer.unref === 'function') timer.unref()
       }
     })
+  }
+
+  private getPriorityScoreArg(): string {
+    return typeof this.opts.priority === 'number' && Number.isFinite(this.opts.priority)
+      ? encodePriorityScore(this.opts.priority).toString()
+      : ''
   }
 
   private async unlinkEvictedJobs(evictedIds: string[]): Promise<void> {
@@ -279,7 +359,7 @@ export class Job<T = any> {
     const keysToDelete: string[] = []
     for (const id of evictedIds) {
       const k = this.queue.getJobKey(id)
-      keysToDelete.push(k, `${k}:dependents`, `${k}:logs`)
+      keysToDelete.push(k, `${k}:dependents`, `${k}:logs`, `${k}:pending-deps`)
     }
     const chunkSize = 200
     for (let i = 0; i < keysToDelete.length; i += chunkSize) {
@@ -326,7 +406,7 @@ export class Job<T = any> {
       await this.unlinkEvictedJobs(evictedIds)
     }
     if (removeMode === '1' || removeMode === 'cap:0') {
-      await this.queue.redisClient.send('DEL', [`${jobKey}:logs`]).catch(() => {})
+      await this.queue.redisClient.send('DEL', [`${jobKey}:logs`, `${jobKey}:pending-deps`]).catch(() => {})
     }
 
     this.finishedOn = now
@@ -388,7 +468,7 @@ export class Job<T = any> {
       await this.unlinkEvictedJobs(evictedIds)
     }
     if (removeMode === '1' || removeMode === 'cap:0') {
-      await this.queue.redisClient.send('DEL', [`${jobKey}:logs`]).catch(() => {})
+      await this.queue.redisClient.send('DEL', [`${jobKey}:logs`, `${jobKey}:pending-deps`]).catch(() => {})
     }
 
     this.finishedOn = now
@@ -441,6 +521,7 @@ export class Job<T = any> {
         this.queue.getKey('delayed'),
         jobKey,
         this.queue.getKey('active-leases'),
+        this.queue.getKey('delayed-priorities'),
       ],
       [
         this.id,
@@ -449,6 +530,7 @@ export class Job<T = any> {
         safeJsonStringify(nextStacktrace, '[]'),
         token,
         preserveAttempt ? '1' : '0',
+        this.getPriorityScoreArg(),
       ],
     )
 
@@ -492,6 +574,7 @@ export class Job<T = any> {
         this.queue.getKey('waiting'),
         jobKey,
         this.queue.getKey('active-leases'),
+        this.queue.getKey('prioritized'),
       ],
       [
         this.id,
@@ -499,6 +582,7 @@ export class Job<T = any> {
         safeJsonStringify(nextStacktrace, '[]'),
         token,
         preserveAttempt ? '1' : '0',
+        this.getPriorityScoreArg(),
       ],
     )
 
@@ -530,8 +614,9 @@ export class Job<T = any> {
         this.queue.getKey('failed'),
         this.queue.getKey('waiting'),
         jobKey,
+        this.queue.getKey('prioritized'),
       ],
-      [this.id],
+      [this.id, this.getPriorityScoreArg()],
     )
 
     if (Number(retried) !== 1) {
@@ -554,7 +639,16 @@ export class Job<T = any> {
   }
 
   /**
+   * Cascade failure to dependent jobs (also invoked by StalledJobChecker on terminal stall failure).
+   */
+  async cascadeDependentsOnFailure(failReason?: string): Promise<void> {
+    await this.processDependents(true, failReason)
+  }
+
+  /**
    * Process dependent jobs after this job finishes (either completed or permanently failed).
+   * Uses `${depJobKey}:pending-deps` for O(D) resolution without false unblocking when
+   * prerequisites are deleted via `removeOnFail: true`.
    */
   private async processDependents(failed: boolean, failReason?: string): Promise<void> {
     const dependentKey = `${this.queue.getJobKey(this.id)}:dependents`
@@ -572,6 +666,8 @@ export class Job<T = any> {
         continue
       }
 
+      const pendingKey = `${this.queue.getJobKey(depJobId)}:pending-deps`
+
       if (failed) {
         const policy = dependentJob.opts.onDependencyFail ?? 'wait'
         if (policy === 'wait') {
@@ -580,21 +676,46 @@ export class Job<T = any> {
         if (policy === 'fail') {
           const removed = Number(await this.queue.redisClient.send('SREM', [this.queue.getKey('dependency-wait'), depJobId]))
           if (removed > 0) {
-            await dependentJob.moveToFailed(new Error(`Prerequisite job ${this.id} failed: ${failReason || 'unknown error'}`))
+            await this.queue.redisClient.send('DEL', [pendingKey]).catch(() => {})
+            const cascadeErr = new Error(`Prerequisite job ${this.id} failed: ${failReason || 'unknown error'}`)
+            const moved = await dependentJob.moveToFailed(cascadeErr)
+            if (moved) {
+              await this.queue.onJobFailed(dependentJob).catch(() => {})
+              const perJobDlq = typeof dependentJob.opts.deadLetter === 'object' && dependentJob.opts.deadLetter !== null
+                ? dependentJob.opts.deadLetter as DeadLetterQueueOptions
+                : undefined
+              const useDeadLetter = dependentJob.opts.deadLetter !== undefined
+                ? (perJobDlq ? perJobDlq.enabled !== false : Boolean(dependentJob.opts.deadLetter))
+                : Boolean(this.queue.getDefaultDeadLetterOptions()?.enabled)
+              if (useDeadLetter) {
+                await this.queue.moveJobToDeadLetter(dependentJob, cascadeErr.message, perJobDlq).catch(() => {})
+              }
+            }
           }
           continue
         }
-        // policy === 'ignore': fall through to check remaining deps
+        // policy === 'ignore': fall through to resolve this prerequisite
       }
 
-      let allDependenciesSatisfied = true
-      for (const dependencyId of dependentJob.dependencies) {
-        if (dependencyId === this.id) continue
-        const prereq = await this.queue.getJob(dependencyId)
-        const allowFailed = dependentJob.opts.onDependencyFail === 'ignore'
-        if (prereq && (!prereq.finishedOn || (!allowFailed && prereq.failedReason))) {
-          allDependenciesSatisfied = false
-          break
+      // Fast O(1) resolution via pending-deps set; fall back to legacy scan if pending-deps absent
+      const hasPendingSet = await this.queue.redisClient.exists(pendingKey)
+      let allDependenciesSatisfied = false
+
+      if (hasPendingSet) {
+        await this.queue.redisClient.send('SREM', [pendingKey, this.id])
+        const remaining = Number(await this.queue.redisClient.send('SCARD', [pendingKey]))
+        allDependenciesSatisfied = remaining === 0
+      }
+      else {
+        allDependenciesSatisfied = true
+        for (const dependencyId of dependentJob.dependencies) {
+          if (dependencyId === this.id) continue
+          const prereq = await this.queue.getJob(dependencyId)
+          const allowFailed = dependentJob.opts.onDependencyFail === 'ignore'
+          if (!prereq || !prereq.finishedOn || (!allowFailed && prereq.failedReason)) {
+            allDependenciesSatisfied = false
+            break
+          }
         }
       }
 
@@ -602,6 +723,9 @@ export class Job<T = any> {
         const processAt = dependentJob.opts.delay && dependentJob.opts.delay > 0
           ? Date.now() + dependentJob.opts.delay
           : 0
+        const prioScore = typeof dependentJob.opts.priority === 'number' && Number.isFinite(dependentJob.opts.priority)
+          ? encodePriorityScore(dependentJob.opts.priority).toString()
+          : ''
         const unblocked = await scriptLoader.execCommand(
           this.queue.redisClient,
           'unblockDependent',
@@ -609,8 +733,10 @@ export class Job<T = any> {
             this.queue.getKey('dependency-wait'),
             this.queue.getKey('waiting'),
             this.queue.getKey('delayed'),
+            this.queue.getKey('prioritized'),
+            this.queue.getKey('delayed-priorities'),
           ],
-          [depJobId, processAt.toString(), dependentJob.opts.lifo ? '1' : '0'],
+          [depJobId, processAt.toString(), dependentJob.opts.lifo ? '1' : '0', prioScore],
         )
         if (Number(unblocked) === 1 && processAt === 0) {
           unblockedAny = true
@@ -618,8 +744,8 @@ export class Job<T = any> {
       }
     }
 
-    if (!failed) {
-      await this.queue.redisClient.send('DEL', [dependentKey])
+    if (!failed || this.opts.removeOnFail === true) {
+      await this.queue.redisClient.send('DEL', [dependentKey]).catch(() => {})
     }
 
     if (unblockedAny) {

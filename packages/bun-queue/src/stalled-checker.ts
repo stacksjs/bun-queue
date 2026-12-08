@@ -3,7 +3,7 @@ import type { DeadLetterQueueOptions, LogLevel } from './types'
 import { scriptLoader } from './commands'
 import { encodeRemoveMode } from './job'
 import { createLogger } from './logger'
-import { normalizeHash } from './utils'
+import { encodePriorityScore, normalizeHash } from './utils'
 
 class StalledJobChecker {
   private readonly queue: Queue
@@ -100,95 +100,125 @@ class StalledJobChecker {
       const now = Date.now()
       const failReason = 'Job stalled and exceeded maximum stalled job retries'
 
-      for (const jobId of activeIds) {
+      const chunkSize = 50
+      for (let i = 0; i < activeIds.length; i += chunkSize) {
         if (fromTimer && this.stopped) break
+        const batchIds = activeIds.slice(i, i + chunkSize)
+        const hydrated = await Promise.all(batchIds.map(id => this.queue.getJob(id)))
 
-        // Fast pre-check using lease timestamp when job has no custom shorter lease;
-        // we still hydrate jobs to respect per-job `opts.lease` if lease might be smaller.
-        const job = await this.queue.getJob(jobId)
-        if (!job) {
-          // Clean orphan ID from active/active-leases via stalledRecover's EXISTS guard
-          await scriptLoader.execCommand(
+        for (let idx = 0; idx < batchIds.length; idx++) {
+          if (fromTimer && this.stopped) break
+          const jobId = batchIds[idx]
+          const job = hydrated[idx]
+
+          if (!job) {
+            // Clean orphan ID from active/active-leases via stalledRecover's EXISTS guard
+            await scriptLoader.execCommand(
+              this.queue.redisClient,
+              'stalledRecover',
+              [
+                this.queue.getKey('active'),
+                this.queue.getKey('waiting'),
+                this.queue.getKey('failed'),
+                this.queue.getJobKey(jobId),
+                this.queue.getKey('active-leases'),
+                this.queue.getKey('prioritized'),
+                `${this.queue.getJobKey(jobId)}:logs`,
+              ],
+              [jobId, now.toString(), this.maxRetries.toString(), now.toString(), failReason, '0', '', '1'],
+            )
+            continue
+          }
+
+          const lease = Number(job.opts?.lease) > 0 ? Number(job.opts.lease) : this.queue.stalledThreshold
+          let leaseTs: number | undefined
+          const rawLease = leases[jobId]
+          if (rawLease) {
+            const sep = rawLease.indexOf(':')
+            const parsedTs = Number(sep === -1 ? rawLease : rawLease.slice(0, sep))
+            if (Number.isFinite(parsedTs)) leaseTs = parsedTs
+          }
+
+          let lastSeen = job.heartbeatAt
+          if (leaseTs !== undefined && (lastSeen === undefined || leaseTs > lastSeen)) {
+            lastSeen = leaseTs
+          }
+          if (lastSeen === undefined) {
+            lastSeen = job.processedOn
+          }
+
+          if (lastSeen !== undefined && now - lastSeen < lease) {
+            continue
+          }
+
+          const cutoff = now - lease
+          const removeMode = encodeRemoveMode(job.opts.removeOnFail)
+          const priorityScore = typeof job.opts.priority === 'number' && Number.isFinite(job.opts.priority)
+            ? encodePriorityScore(job.opts.priority).toString()
+            : ''
+          const rawOutcome = await scriptLoader.execCommand(
             this.queue.redisClient,
             'stalledRecover',
             [
               this.queue.getKey('active'),
               this.queue.getKey('waiting'),
               this.queue.getKey('failed'),
-              this.queue.getJobKey(jobId),
+              this.queue.getJobKey(job.id),
               this.queue.getKey('active-leases'),
+              this.queue.getKey('prioritized'),
+              `${this.queue.getJobKey(job.id)}:logs`,
             ],
-            [jobId, now.toString(), this.maxRetries.toString(), now.toString(), failReason, '0'],
+            [
+              job.id,
+              cutoff.toString(),
+              this.maxRetries.toString(),
+              now.toString(),
+              failReason,
+              removeMode,
+              priorityScore,
+              '1',
+            ],
           )
-          continue
-        }
 
-        const lease = Number(job.opts?.lease) > 0 ? Number(job.opts.lease) : this.queue.stalledThreshold
-        let leaseTs: number | undefined
-        const rawLease = leases[jobId]
-        if (rawLease) {
-          const sep = rawLease.indexOf(':')
-          const parsedTs = Number(sep === -1 ? rawLease : rawLease.slice(0, sep))
-          if (Number.isFinite(parsedTs)) leaseTs = parsedTs
-        }
+          const outcome = Array.isArray(rawOutcome) ? Number(rawOutcome[0]) : Number(rawOutcome)
+          const evictedIds = Array.isArray(rawOutcome) ? rawOutcome.slice(1).map(String) : []
 
-        let lastSeen = job.heartbeatAt
-        if (leaseTs !== undefined && (lastSeen === undefined || leaseTs > lastSeen)) {
-          lastSeen = leaseTs
-        }
-        if (lastSeen === undefined) {
-          lastSeen = job.processedOn
-        }
+          if (evictedIds.length > 0) {
+            const delKeys: string[] = []
+            for (const eid of evictedIds) {
+              const k = this.queue.getJobKey(eid)
+              delKeys.push(k, `${k}:dependents`, `${k}:logs`, `${k}:pending-deps`)
+            }
+            await this.queue.redisClient.send('UNLINK', delKeys).catch(() =>
+              this.queue.redisClient.send('DEL', delKeys).catch(() => {}),
+            )
+          }
 
-        if (lastSeen !== undefined && now - lastSeen < lease) {
-          continue
-        }
+          if (outcome === 1) {
+            this.logger.info(`Moved stalled job ${job.id} back to waiting queue for retry`)
+            this.queue.events?.emitJobStalled(job.id)
+            this.queue.wakeWorker()
+          }
+          else if (outcome === 2) {
+            this.logger.warn(`Stalled job ${job.id} exceeded max stalled retries, moved to failed`)
+            job.finishedOn = now
+            job.failedReason = failReason
+            job.attemptsMade += 1
+            job.stalledCount += 1
+            this.queue.events?.emitJobFailed(job.id, new Error(failReason))
+            await this.queue.onJobFailed(job).catch(() => {})
+            await job.cascadeDependentsOnFailure(failReason).catch(() => {})
 
-        const cutoff = now - lease
-        const removeMode = encodeRemoveMode(job.opts.removeOnFail)
-        const outcome = Number(await scriptLoader.execCommand(
-          this.queue.redisClient,
-          'stalledRecover',
-          [
-            this.queue.getKey('active'),
-            this.queue.getKey('waiting'),
-            this.queue.getKey('failed'),
-            this.queue.getJobKey(job.id),
-            this.queue.getKey('active-leases'),
-          ],
-          [
-            job.id,
-            cutoff.toString(),
-            this.maxRetries.toString(),
-            now.toString(),
-            failReason,
-            removeMode,
-          ],
-        ))
+            const perJobDlq = typeof job.opts.deadLetter === 'object' && job.opts.deadLetter !== null
+              ? job.opts.deadLetter as DeadLetterQueueOptions
+              : undefined
+            const useDeadLetter = job.opts.deadLetter !== undefined
+              ? (perJobDlq ? perJobDlq.enabled !== false : Boolean(job.opts.deadLetter))
+              : Boolean(this.queue.getDefaultDeadLetterOptions()?.enabled)
 
-        if (outcome === 1) {
-          this.logger.info(`Moved stalled job ${job.id} back to waiting queue for retry`)
-          this.queue.events?.emitJobStalled(job.id)
-          this.queue.wakeWorker()
-        }
-        else if (outcome === 2) {
-          this.logger.warn(`Stalled job ${job.id} exceeded max stalled retries, moved to failed`)
-          job.finishedOn = now
-          job.failedReason = failReason
-          job.attemptsMade += 1
-          job.stalledCount += 1
-          this.queue.events?.emitJobFailed(job.id, new Error(failReason))
-          await this.queue.onJobFailed(job).catch(() => {})
-
-          const perJobDlq = typeof job.opts.deadLetter === 'object' && job.opts.deadLetter !== null
-            ? job.opts.deadLetter as DeadLetterQueueOptions
-            : undefined
-          const useDeadLetter = job.opts.deadLetter !== undefined
-            ? (perJobDlq ? perJobDlq.enabled !== false : Boolean(job.opts.deadLetter))
-            : Boolean(this.queue.getDefaultDeadLetterOptions()?.enabled)
-
-          if (useDeadLetter) {
-            await this.queue.moveJobToDeadLetter(job, failReason, perJobDlq).catch(() => {})
+            if (useDeadLetter) {
+              await this.queue.moveJobToDeadLetter(job, failReason, perJobDlq).catch(() => {})
+            }
           }
         }
       }

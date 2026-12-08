@@ -93,6 +93,7 @@ describe('Lua script static validation & executor parity', () => {
           `${prefix}:paused-flag`,
           `${prefix}:active-leases`,
           `${prefix}:prioritized`,
+          `${prefix}:delayed-priorities`,
         ],
         ['1', String(Date.now()), 'lease-tok-1', '50'],
       )
