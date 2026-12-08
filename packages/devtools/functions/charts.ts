@@ -30,7 +30,7 @@ export function chartOptions(overrides?: Record<string, unknown>): Record<string
 }
 
 /** Create a Chart.js line dataset with sensible defaults */
-export function createLineDataset(label: string, data: number[], color: string) {
+export function createLineDataset(label: string, data: number[], color: string): Record<string, unknown> {
   return {
     label,
     data,

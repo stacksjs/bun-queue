@@ -1,4 +1,12 @@
-export default {
+export interface CrosswindConfig {
+  content: string[]
+  output: string
+  minify: boolean
+  preflight: boolean
+  cssVariables: boolean
+}
+
+const crosswindConfig: CrosswindConfig = {
   content: [
     './pages/**/*.stx',
     './partials/**/*.stx',
@@ -9,3 +17,5 @@ export default {
   preflight: true,
   cssVariables: true,
 }
+
+export default crosswindConfig
