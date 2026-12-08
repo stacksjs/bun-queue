@@ -1,8 +1,8 @@
 import type { Server, ServerWebSocket } from 'bun'
 import type { AuthConfig, DashboardConfig } from './types'
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
-import { existsSync, readdirSync, statSync } from 'node:fs'
-import { dirname, join, relative, resolve } from 'node:path'
+import { existsSync, readdirSync, realpathSync, statSync } from 'node:fs'
+import { dirname, join, relative, resolve, sep } from 'node:path'
 import stxConfig from '../config/stx'
 import {
   addJobToQueue,
@@ -53,6 +53,9 @@ export interface DashboardServerHandle {
 export interface WsSocketData {
   ip: string
   channels: Set<string>
+  authenticated: boolean
+  authTimer?: ReturnType<typeof setTimeout>
+  msgTimestamps: number[]
 }
 
 const packageRoot = resolve(import.meta.dir, '..')
@@ -61,13 +64,45 @@ const componentsDir = resolve(packageRoot, 'components')
 const partialsDir = resolve(packageRoot, 'partials')
 const layoutsDir = resolve(pagesDir, 'layouts')
 const storesDir = resolve(packageRoot, 'stores')
+const functionsDir = resolve(packageRoot, 'functions')
 
+function safeRealpath(p: string): string | null {
+  try {
+    return existsSync(p) ? realpathSync(p) : null
+  }
+  catch {
+    return null
+  }
+}
+
+const ALLOWED_BROWSER_ASSET_REAL_DIRS = [functionsDir, storesDir]
+  .map(safeRealpath)
+  .filter((dir): dir is string => dir !== null)
+
+interface CachedBrowserBundle {
+  mtimeMs: number
+  body: string
+  contentType: string
+  etag: string
+}
+
+const browserBundleCache = new Map<string, CachedBrowserBundle>()
+const MAX_BROWSER_BUNDLE_CACHE = 64
+
+const DEFAULT_MAX_REQUEST_BODY_SIZE = 1024 * 1024 // 1 MiB
 const MAX_WS_CHANNELS_PER_SOCKET = 50
 const MAX_WS_CHANNEL_LENGTH = 128
 const MAX_WS_CONNECTIONS_PER_IP = 20
-const WS_TOKEN_TTL_MS = 5 * 60 * 1000
+const MAX_WS_MESSAGES_PER_WINDOW = 60
+const WS_MESSAGE_WINDOW_MS = 10_000
+const WS_FIRST_FRAME_AUTH_TIMEOUT_MS = 5_000
+const WS_TOKEN_TTL_MS = 30_000
 const MAX_WS_TOKENS = 1000
+const MAX_WS_TOKENS_PER_IP = 20
 const VALID_CHANNEL_RE = /^[a-zA-Z0-9._:-]{1,128}$/
+const SAFE_FORWARDED_HOST_RE = /^[a-zA-Z0-9._:-]{1,255}$/
+const WS_TOKEN_SUBPROTOCOL_PREFIX = 'bun-queue-token.'
+const WS_AUTH_SUBPROTOCOL = 'bun-queue-auth'
 
 const CSP_HEADER = [
   'default-src \'self\'',
@@ -75,6 +110,9 @@ const CSP_HEADER = [
   'style-src \'self\' \'unsafe-inline\'',
   'img-src \'self\' data:',
   'connect-src \'self\' ws: wss:',
+  'object-src \'none\'',
+  'base-uri \'self\'',
+  'form-action \'self\'',
   'frame-ancestors \'none\'',
 ].join('; ')
 
@@ -143,11 +181,42 @@ export function checkRequestAuth(req: Request, auth?: AuthConfig): Response | nu
   }
 }
 
+function normalizeIp(ip: string): string {
+  const trimmed = ip.trim()
+  if (trimmed.startsWith('::ffff:')) {
+    return trimmed.slice(7)
+  }
+  if (trimmed === '::1') return '127.0.0.1'
+  return trimmed
+}
+
+function isTrustedProxyPeer(peerIp: string, trustProxy?: boolean | string[]): boolean {
+  if (!trustProxy) return false
+  if (trustProxy === true) return true
+  const normalizedPeer = normalizeIp(peerIp)
+  return trustProxy.some(allowed => normalizeIp(allowed) === normalizedPeer)
+}
+
+function getEffectiveOrigin(req: Request, trustedProxy: boolean): string {
+  const reqUrl = new URL(req.url)
+  if (!trustedProxy) return reqUrl.origin
+
+  const forwardedProto = (req.headers.get('x-forwarded-proto') || '').split(',')[0].trim().toLowerCase()
+  const forwardedHost = (req.headers.get('x-forwarded-host') || '').split(',')[0].trim()
+  const proto = forwardedProto === 'https' || forwardedProto === 'http'
+    ? `${forwardedProto}:`
+    : reqUrl.protocol
+  const host = forwardedHost && SAFE_FORWARDED_HOST_RE.test(forwardedHost)
+    ? forwardedHost
+    : reqUrl.host
+  return `${proto}//${host}`
+}
+
 /**
  * Guard mutating HTTP requests against cross-origin CSRF.
  */
-export function checkSameOrigin(req: Request): Response | null {
-  const reqUrl = new URL(req.url)
+export function checkSameOrigin(req: Request, opts: { trustedProxy?: boolean } = {}): Response | null {
+  const expectedOrigin = getEffectiveOrigin(req, opts.trustedProxy ?? false)
   const secFetchSite = req.headers.get('sec-fetch-site')
   if (secFetchSite && secFetchSite !== 'same-origin' && secFetchSite !== 'none') {
     return Response.json({ error: 'Cross-site mutation rejected' }, { status: 403 })
@@ -157,7 +226,7 @@ export function checkSameOrigin(req: Request): Response | null {
   if (origin) {
     try {
       const originUrl = new URL(origin)
-      if (originUrl.origin !== reqUrl.origin) {
+      if (originUrl.origin !== expectedOrigin) {
         return Response.json({ error: 'Cross-origin mutation rejected' }, { status: 403 })
       }
       return null
@@ -171,7 +240,7 @@ export function checkSameOrigin(req: Request): Response | null {
   if (referer) {
     try {
       const refererUrl = new URL(referer)
-      if (refererUrl.origin !== reqUrl.origin) {
+      if (refererUrl.origin !== expectedOrigin) {
         return Response.json({ error: 'Cross-origin referer rejected' }, { status: 403 })
       }
       return null
@@ -181,10 +250,11 @@ export function checkSameOrigin(req: Request): Response | null {
     }
   }
 
-  // Allow explicit non-browser API clients sending Authorization or X-Requested-With,
+  // Allow explicit non-browser API clients sending X-Requested-With,
   // or browsers with explicit same-origin/none Sec-Fetch-Site.
+  // Do NOT allow bare Authorization alone because browsers attach cached Basic Auth on cross-site requests.
   if (secFetchSite === 'same-origin' || secFetchSite === 'none') return null
-  if (req.headers.get('x-requested-with') || req.headers.get('authorization')) return null
+  if (req.headers.get('x-requested-with')) return null
 
   return Response.json({ error: 'Missing origin verification header' }, { status: 403 })
 }
@@ -215,63 +285,149 @@ class SlidingWindowRateLimiter {
   private readonly buckets = new Map<string, number[]>()
   private readonly windowMs: number
   private readonly maxHits: number
+  private readonly maxBuckets = 2000
+  private lastPruneAt = 0
 
   constructor(windowMs: number, maxHits: number) {
     this.windowMs = windowMs
     this.maxHits = maxHits
   }
 
-  check(key: string): boolean {
+  isBlocked(key: string): { blocked: boolean, retryAfterSeconds: number } {
+    const now = Date.now()
+    const cutoff = now - this.windowMs
+    const existing = this.buckets.get(key)
+    if (!existing || existing.length === 0) {
+      return { blocked: false, retryAfterSeconds: 0 }
+    }
+    const active = existing.filter(ts => ts > cutoff)
+    if (active.length === 0) {
+      this.buckets.delete(key)
+      return { blocked: false, retryAfterSeconds: 0 }
+    }
+    if (active.length !== existing.length) {
+      this.buckets.set(key, active)
+    }
+    if (active.length >= this.maxHits) {
+      const oldest = active[0]
+      const retryAfterSeconds = Math.max(1, Math.ceil((oldest + this.windowMs - now) / 1000))
+      return { blocked: true, retryAfterSeconds }
+    }
+    return { blocked: false, retryAfterSeconds: 0 }
+  }
+
+  record(key: string): { allowed: boolean, retryAfterSeconds: number } {
     const now = Date.now()
     const cutoff = now - this.windowMs
     const list = (this.buckets.get(key) || []).filter(ts => ts > cutoff)
     if (list.length >= this.maxHits) {
       this.buckets.set(key, list)
-      return false
+      const oldest = list[0]
+      const retryAfterSeconds = Math.max(1, Math.ceil((oldest + this.windowMs - now) / 1000))
+      return { allowed: false, retryAfterSeconds }
     }
     list.push(now)
+    this.buckets.delete(key)
     this.buckets.set(key, list)
+    this.maybePrune(now, cutoff)
+    return { allowed: true, retryAfterSeconds: 0 }
+  }
 
-    if (this.buckets.size > 1000) {
-      for (const [k, timestamps] of this.buckets) {
-        const active = timestamps.filter(ts => ts > cutoff)
-        if (active.length === 0) this.buckets.delete(k)
-        else this.buckets.set(k, active)
-      }
+  check(key: string): boolean {
+    return this.record(key).allowed
+  }
+
+  private maybePrune(now: number, cutoff: number): void {
+    const intervalElapsed = now - this.lastPruneAt >= Math.max(1000, Math.floor(this.windowMs / 2))
+    if (!intervalElapsed && this.buckets.size <= this.maxBuckets) return
+    this.lastPruneAt = now
+
+    for (const [k, timestamps] of this.buckets) {
+      const active = timestamps.filter(ts => ts > cutoff)
+      if (active.length === 0) this.buckets.delete(k)
+      else this.buckets.set(k, active)
     }
-    return true
+
+    // Hard cap via insertion order (oldest touched keys first)
+    while (this.buckets.size > this.maxBuckets) {
+      const oldestKey = this.buckets.keys().next().value
+      if (!oldestKey) break
+      this.buckets.delete(oldestKey)
+    }
   }
 }
 
-class WsTokenStore {
-  private readonly tokens = new Map<string, number>()
+interface WsTokenEntry {
+  expiresAt: number
+  ip: string
+}
 
-  mint(): string {
+class WsTokenStore {
+  private readonly tokens = new Map<string, WsTokenEntry>()
+  private readonly tokensByIp = new Map<string, Set<string>>()
+
+  mint(ip: string): string {
     this.prune()
-    const token = randomBytes(32).toString('hex')
-    this.tokens.set(token, Date.now() + WS_TOKEN_TTL_MS)
-    if (this.tokens.size > MAX_WS_TOKENS) {
-      const firstKey = this.tokens.keys().next().value
-      if (firstKey) this.tokens.delete(firstKey)
+    const normIp = normalizeIp(ip)
+
+    let ipSet = this.tokensByIp.get(normIp)
+    if (!ipSet) {
+      ipSet = new Set<string>()
+      this.tokensByIp.set(normIp, ipSet)
     }
+
+    // Per-IP quota prevents one client from evicting other IPs' tokens
+    while (ipSet.size >= MAX_WS_TOKENS_PER_IP) {
+      const oldestForIp = ipSet.values().next().value
+      if (!oldestForIp) break
+      this.deleteToken(oldestForIp)
+    }
+
+    if (this.tokens.size >= MAX_WS_TOKENS) {
+      const oldestGlobal = this.tokens.keys().next().value
+      if (oldestGlobal) this.deleteToken(oldestGlobal)
+    }
+
+    const token = randomBytes(32).toString('hex')
+    this.tokens.set(token, { expiresAt: Date.now() + WS_TOKEN_TTL_MS, ip: normIp })
+    ipSet.add(token)
     return token
   }
 
-  verify(candidate: string): boolean {
+  /**
+   * Single-use, IP-bound token verification (consumed on first valid use).
+   */
+  consume(candidate: string, ip: string): boolean {
     if (!candidate) return false
     this.prune()
-    const expiresAt = this.tokens.get(candidate)
-    if (!expiresAt || expiresAt < Date.now()) {
-      this.tokens.delete(candidate)
+    const entry = this.tokens.get(candidate)
+    if (!entry) return false
+    if (entry.expiresAt < Date.now()) {
+      this.deleteToken(candidate)
       return false
     }
+    if (entry.ip !== normalizeIp(ip)) {
+      return false
+    }
+    this.deleteToken(candidate)
     return true
+  }
+
+  private deleteToken(token: string): void {
+    const entry = this.tokens.get(token)
+    if (!entry) return
+    this.tokens.delete(token)
+    const ipSet = this.tokensByIp.get(entry.ip)
+    if (ipSet) {
+      ipSet.delete(token)
+      if (ipSet.size === 0) this.tokensByIp.delete(entry.ip)
+    }
   }
 
   private prune(): void {
     const now = Date.now()
-    for (const [token, expiresAt] of this.tokens) {
-      if (expiresAt < now) this.tokens.delete(token)
+    for (const [token, entry] of this.tokens) {
+      if (entry.expiresAt < now) this.deleteToken(token)
     }
   }
 }
@@ -283,6 +439,11 @@ class WsTokenStore {
 export class DashboardWsHub implements BroadcastTarget {
   private readonly sockets = new Set<ServerWebSocket<WsSocketData>>()
   private readonly connectionsByIp = new Map<string, number>()
+  private readonly verifyAuthToken?: (token: string, ip: string) => boolean
+
+  constructor(opts: { verifyAuthToken?: (token: string, ip: string) => boolean } = {}) {
+    this.verifyAuthToken = opts.verifyAuthToken
+  }
 
   canAccept(ip: string): boolean {
     return (this.connectionsByIp.get(ip) || 0) < MAX_WS_CONNECTIONS_PER_IP
@@ -292,6 +453,28 @@ export class DashboardWsHub implements BroadcastTarget {
     this.sockets.add(ws)
     const ip = ws.data.ip
     this.connectionsByIp.set(ip, (this.connectionsByIp.get(ip) || 0) + 1)
+    if (!ws.data.authenticated) {
+      ws.data.authTimer = setTimeout(() => {
+        if (!ws.data.authenticated) {
+          try {
+            ws.close(1008, 'Authentication timeout')
+          }
+          catch {
+            // ignore
+          }
+        }
+      }, WS_FIRST_FRAME_AUTH_TIMEOUT_MS)
+      if (typeof (ws.data.authTimer as any)?.unref === 'function') {
+        ;(ws.data.authTimer as any).unref()
+      }
+      try {
+        ws.send(JSON.stringify({ type: 'auth_required', event: 'auth_required', timestamp: Date.now() }))
+      }
+      catch {
+        // ignore
+      }
+      return
+    }
     try {
       ws.send(JSON.stringify({ type: 'connected', event: 'connected', timestamp: Date.now() }))
     }
@@ -301,7 +484,11 @@ export class DashboardWsHub implements BroadcastTarget {
   }
 
   onClose(ws: ServerWebSocket<WsSocketData>): void {
-    this.sockets.delete(ws)
+    if (ws.data.authTimer) {
+      clearTimeout(ws.data.authTimer)
+      ws.data.authTimer = undefined
+    }
+    if (!this.sockets.delete(ws)) return
     const ip = ws.data.ip
     const current = this.connectionsByIp.get(ip) || 0
     if (current <= 1) this.connectionsByIp.delete(ip)
@@ -309,6 +496,22 @@ export class DashboardWsHub implements BroadcastTarget {
   }
 
   onMessage(ws: ServerWebSocket<WsSocketData>, raw: string | Buffer): void {
+    // Per-socket inbound message rate limiting
+    const now = Date.now()
+    const cutoff = now - WS_MESSAGE_WINDOW_MS
+    const recent = ws.data.msgTimestamps.filter(ts => ts > cutoff)
+    if (recent.length >= MAX_WS_MESSAGES_PER_WINDOW) {
+      try {
+        ws.close(1008, 'Message rate limit exceeded')
+      }
+      catch {
+        // ignore
+      }
+      return
+    }
+    recent.push(now)
+    ws.data.msgTimestamps = recent
+
     try {
       const text = typeof raw === 'string' ? raw : raw.toString('utf8')
       const msg = JSON.parse(text) as Record<string, any>
@@ -317,6 +520,25 @@ export class DashboardWsHub implements BroadcastTarget {
         : typeof msg.event === 'string'
           ? msg.event
           : ''
+
+      if (!ws.data.authenticated) {
+        if (action === 'auth' && typeof msg.token === 'string' && this.verifyAuthToken?.(msg.token, ws.data.ip)) {
+          ws.data.authenticated = true
+          if (ws.data.authTimer) {
+            clearTimeout(ws.data.authTimer)
+            ws.data.authTimer = undefined
+          }
+          ws.send(JSON.stringify({ type: 'connected', event: 'connected', timestamp: Date.now() }))
+          return
+        }
+        try {
+          ws.close(1008, 'Authentication required')
+        }
+        catch {
+          // ignore
+        }
+        return
+      }
 
       if (action === 'ping') {
         ws.send(JSON.stringify({ type: 'pong', event: 'pong', timestamp: Date.now() }))
@@ -359,7 +581,7 @@ export class DashboardWsHub implements BroadcastTarget {
       timestamp: Date.now(),
     })
     for (const ws of this.sockets) {
-      if (!ws.data.channels.has(channel)) continue
+      if (!ws.data.authenticated || !ws.data.channels.has(channel)) continue
       try {
         ws.send(payload)
       }
@@ -371,6 +593,10 @@ export class DashboardWsHub implements BroadcastTarget {
 
   closeAll(): void {
     for (const ws of Array.from(this.sockets)) {
+      if (ws.data.authTimer) {
+        clearTimeout(ws.data.authTimer)
+        ws.data.authTimer = undefined
+      }
       try {
         ws.close(1001, 'Server shutting down')
       }
@@ -396,8 +622,55 @@ function safeDecodeParam(raw: string): string | null {
   }
 }
 
-async function parseJsonBody(req: Request): Promise<Record<string, any>> {
-  const text = await req.text()
+async function parseJsonBody(
+  req: Request,
+  maxBytes: number = DEFAULT_MAX_REQUEST_BODY_SIZE,
+): Promise<Record<string, any>> {
+  const contentLengthHeader = req.headers.get('content-length')
+  if (contentLengthHeader) {
+    const declared = Number.parseInt(contentLengthHeader, 10)
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      throw new InvalidRequestError('Request body too large', 413)
+    }
+  }
+
+  let text = ''
+  if (req.body) {
+    const reader = req.body.getReader()
+    const chunks: Uint8Array[] = []
+    let totalBytes = 0
+    try {
+      while (true) {
+        const { done, value } = await reader.read()
+        if (done) break
+        if (value) {
+          totalBytes += value.byteLength
+          if (totalBytes > maxBytes) {
+            await reader.cancel().catch(() => {})
+            throw new InvalidRequestError('Request body too large', 413)
+          }
+          chunks.push(value)
+        }
+      }
+    }
+    finally {
+      reader.releaseLock()
+    }
+    const merged = new Uint8Array(totalBytes)
+    let offset = 0
+    for (const chunk of chunks) {
+      merged.set(chunk, offset)
+      offset += chunk.byteLength
+    }
+    text = new TextDecoder().decode(merged)
+  }
+  else {
+    text = await req.text()
+    if (Buffer.byteLength(text, 'utf8') > maxBytes) {
+      throw new InvalidRequestError('Request body too large', 413)
+    }
+  }
+
   if (!text.trim()) return {}
   try {
     const parsed = JSON.parse(text)
@@ -437,21 +710,34 @@ function parsePaginationQuery(url: URL): { limit?: number, offset?: number, incl
  */
 export function dashboardRequestHandlers(
   config: DashboardConfig,
-  internalOpts: { mintWsToken?: () => string | null } = {},
+  internalOpts: {
+    mintWsToken?: (req: Request) => string | null
+    skipAuth?: boolean
+    isTrustedProxy?: (req: Request) => boolean
+    maxRequestBodySize?: number
+  } = {},
 ): {
   routes: Record<string, RequestHandler>
   onRequest: (req: Request) => Response | Promise<Response> | null
 } {
   const resolved = resolveConfig(config)
   validateAuthConfig(resolved.auth)
-  const api = createApiRoutes(resolved, { mintWsToken: internalOpts.mintWsToken })
+  const maxBodyBytes = internalOpts.maxRequestBodySize ?? resolved.maxRequestBodySize ?? DEFAULT_MAX_REQUEST_BODY_SIZE
+  const checkTrustedProxy = (req: Request): boolean =>
+    internalOpts.isTrustedProxy ? internalOpts.isTrustedProxy(req) : resolved.trustProxy === true
+  const api = createApiRoutes(resolved, {
+    mintWsToken: internalOpts.mintWsToken,
+    isTrustedProxy: checkTrustedProxy,
+  })
 
   const routes: Record<string, RequestHandler> = Object.fromEntries(
     Object.entries(api).map(([path, handler]) => [
       path,
       async (req: Request): Promise<Response> => {
-        const authErr = checkRequestAuth(req, resolved.auth)
-        if (authErr) return withSecurityHeaders(authErr, true)
+        if (!internalOpts.skipAuth) {
+          const authErr = checkRequestAuth(req, resolved.auth)
+          if (authErr) return withSecurityHeaders(authErr, true)
+        }
         if (req.method !== 'GET' && req.method !== 'HEAD') {
           return withSecurityHeaders(Response.json({ error: 'Method not allowed' }, { status: 405 }), true)
         }
@@ -462,6 +748,9 @@ export function dashboardRequestHandlers(
 
   const handleDynamicApi = async (req: Request, url: URL): Promise<Response | null> => {
     const { pathname } = url
+    const trustedProxy = checkTrustedProxy(req)
+    const checkCsrf = (): Response | null => checkSameOrigin(req, { trustedProxy })
+    const readBody = (): Promise<Record<string, any>> => parseJsonBody(req, maxBodyBytes)
     const notFound = (what: string): Response => Response.json({ error: `${what} not found` }, { status: 404 })
     const badRequest = (msg: string): Response => Response.json({ error: msg }, { status: 400 })
     const methodNotAllowed = (): Response => Response.json({ error: 'Method not allowed' }, { status: 405 })
@@ -469,30 +758,36 @@ export function dashboardRequestHandlers(
     // POST /api/jobs/bulk-retry
     if (pathname === '/api/jobs/bulk-retry') {
       if (req.method !== 'POST') return methodNotAllowed()
-      const csrfErr = checkSameOrigin(req)
+      const csrfErr = checkCsrf()
       if (csrfErr) return csrfErr
-      const body = await parseJsonBody(req)
+      const body = await readBody()
       const items = Array.isArray(body.jobs)
         ? body.jobs
         : Array.isArray(body.ids)
           ? body.ids.map((id: string) => ({ id, queue: body.queue }))
           : null
       if (!items || items.length === 0) return badRequest('Provide a non-empty "ids" or "jobs" array')
+      if (!items.every((item: any) => item && typeof item === 'object' && typeof item.id === 'string' && item.id.length > 0)) {
+        return badRequest('Each job entry must be an object with a non-empty string "id"')
+      }
       return Response.json(await bulkRetryJobs(resolved, items))
     }
 
     // POST /api/jobs/bulk-delete
     if (pathname === '/api/jobs/bulk-delete') {
       if (req.method !== 'POST') return methodNotAllowed()
-      const csrfErr = checkSameOrigin(req)
+      const csrfErr = checkCsrf()
       if (csrfErr) return csrfErr
-      const body = await parseJsonBody(req)
+      const body = await readBody()
       const items = Array.isArray(body.jobs)
         ? body.jobs
         : Array.isArray(body.ids)
           ? body.ids.map((id: string) => ({ id, queue: body.queue }))
           : null
       if (!items || items.length === 0) return badRequest('Provide a non-empty "ids" or "jobs" array')
+      if (!items.every((item: any) => item && typeof item === 'object' && typeof item.id === 'string' && item.id.length > 0)) {
+        return badRequest('Each job entry must be an object with a non-empty string "id"')
+      }
       return Response.json(await bulkDeleteJobs(resolved, items))
     }
 
@@ -500,7 +795,7 @@ export function dashboardRequestHandlers(
     const jobRetry = pathname.match(/^\/api\/jobs\/([^/]+)\/retry$/)
     if (jobRetry) {
       if (req.method !== 'POST') return methodNotAllowed()
-      const csrfErr = checkSameOrigin(req)
+      const csrfErr = checkCsrf()
       if (csrfErr) return csrfErr
       const id = safeDecodeParam(jobRetry[1])
       if (!id) return badRequest('Invalid job ID encoding')
@@ -520,7 +815,7 @@ export function dashboardRequestHandlers(
         return found ? Response.json(found) : notFound('Job')
       }
       if (req.method === 'DELETE') {
-        const csrfErr = checkSameOrigin(req)
+        const csrfErr = checkCsrf()
         if (csrfErr) return csrfErr
         const deleted = await deleteJobById(resolved, id, queueName)
         return deleted ? Response.json({ deleted: true, id }) : notFound('Job')
@@ -532,7 +827,7 @@ export function dashboardRequestHandlers(
     const dlqRepublish = pathname.match(/^\/api\/queues\/([^/]+)\/dlq\/([^/]+)\/republish$/)
     if (dlqRepublish) {
       if (req.method !== 'POST') return methodNotAllowed()
-      const csrfErr = checkSameOrigin(req)
+      const csrfErr = checkCsrf()
       if (csrfErr) return csrfErr
       const queueId = safeDecodeParam(dlqRepublish[1])
       const jobId = safeDecodeParam(dlqRepublish[2])
@@ -545,7 +840,7 @@ export function dashboardRequestHandlers(
     const dlqItem = pathname.match(/^\/api\/queues\/([^/]+)\/dlq\/([^/]+)$/)
     if (dlqItem) {
       if (req.method !== 'DELETE') return methodNotAllowed()
-      const csrfErr = checkSameOrigin(req)
+      const csrfErr = checkCsrf()
       if (csrfErr) return csrfErr
       const queueId = safeDecodeParam(dlqItem[1])
       const jobId = safeDecodeParam(dlqItem[2])
@@ -564,7 +859,7 @@ export function dashboardRequestHandlers(
         return Response.json(await fetchDlqJobs(resolved, queueId, limit, offset))
       }
       if (req.method === 'DELETE') {
-        const csrfErr = checkSameOrigin(req)
+        const csrfErr = checkCsrf()
         if (csrfErr) return csrfErr
         const ok = await clearDlq(resolved, queueId)
         return ok ? Response.json({ cleared: true, queue: queueId }) : notFound('Queue')
@@ -576,7 +871,7 @@ export function dashboardRequestHandlers(
     const queueAction = pathname.match(/^\/api\/queues\/([^/]+)\/(pause|resume|empty|clean|jobs)$/)
     if (queueAction) {
       if (req.method !== 'POST') return methodNotAllowed()
-      const csrfErr = checkSameOrigin(req)
+      const csrfErr = checkCsrf()
       if (csrfErr) return csrfErr
       const queueId = safeDecodeParam(queueAction[1])
       const action = queueAction[2]
@@ -595,7 +890,7 @@ export function dashboardRequestHandlers(
         return ok ? Response.json({ emptied: true, queue: queueId }) : notFound('Queue')
       }
       if (action === 'clean') {
-        const body = await parseJsonBody(req)
+        const body = await readBody()
         const graceMs = typeof body.graceMs === 'number' ? body.graceMs : 0
         const status = ['completed', 'failed', 'delayed', 'waiting'].includes(body.status)
           ? body.status
@@ -604,7 +899,7 @@ export function dashboardRequestHandlers(
         return res ? Response.json({ queue: queueId, ...res }) : notFound('Queue')
       }
       if (action === 'jobs') {
-        const body = await parseJsonBody(req)
+        const body = await readBody()
         const created = await addJobToQueue(resolved, queueId, {
           name: typeof body.name === 'string' ? body.name : undefined,
           data: body.data ?? {},
@@ -628,7 +923,7 @@ export function dashboardRequestHandlers(
     const scheduleAction = pathname.match(/^\/api\/schedules\/([^/]+)\/([^/]+)\/(pause|resume)$/)
     if (scheduleAction) {
       if (req.method !== 'POST') return methodNotAllowed()
-      const csrfErr = checkSameOrigin(req)
+      const csrfErr = checkCsrf()
       if (csrfErr) return csrfErr
       const queueId = safeDecodeParam(scheduleAction[1])
       const scheduleId = safeDecodeParam(scheduleAction[2])
@@ -643,7 +938,7 @@ export function dashboardRequestHandlers(
     const scheduleDelete = pathname.match(/^\/api\/schedules\/([^/]+)\/([^/]+)$/)
     if (scheduleDelete) {
       if (req.method !== 'DELETE') return methodNotAllowed()
-      const csrfErr = checkSameOrigin(req)
+      const csrfErr = checkCsrf()
       if (csrfErr) return csrfErr
       const queueId = safeDecodeParam(scheduleDelete[1])
       const scheduleId = safeDecodeParam(scheduleDelete[2])
@@ -698,9 +993,11 @@ export function dashboardRequestHandlers(
   const onRequest = (req: Request): Response | Promise<Response> | null => {
     const url = new URL(req.url)
 
-    // Enforce auth on ALL routes when enabled
-    const authErr = checkRequestAuth(req, resolved.auth)
-    if (authErr) return withSecurityHeaders(authErr, url.pathname.startsWith('/api/'))
+    // Enforce auth on ALL routes when enabled (skip when already authenticated by outer gate)
+    if (!internalOpts.skipAuth) {
+      const authErr = checkRequestAuth(req, resolved.auth)
+      if (authErr) return withSecurityHeaders(authErr, url.pathname.startsWith('/api/'))
+    }
 
     if (!url.pathname.startsWith('/api/')) {
       return null
@@ -911,15 +1208,41 @@ function matchPageRoute(
   return null
 }
 
+function extractServerScripts(rawTemplate: string): { serverScripts: string[], templateContent: string } {
+  const serverScripts: string[] = []
+  const templateContent = rawTemplate.replace(
+    /<script\b[^>]*\bserver\b[^>]*>([\s\S]*?)<\/script>/gi,
+    (_match, body: string) => {
+      if (body && body.trim()) serverScripts.push(body)
+      return ''
+    },
+  )
+  return { serverScripts, templateContent }
+}
+
+async function bundleSafeBrowserModule(realPath: string): Promise<{ body: string, contentType: string }> {
+  const result = await Bun.build({
+    entrypoints: [realPath],
+    target: 'browser',
+    format: 'esm',
+    sourcemap: 'none',
+    minify: false,
+  })
+  if (!result.success || result.outputs.length === 0) {
+    throw new Error('Browser module build failed')
+  }
+  const body = await result.outputs[0].text()
+  return { body, contentType: 'application/javascript; charset=utf-8' }
+}
+
 async function renderStxPage(
   filePath: string,
   params: Record<string, string>,
   req: Request,
 ): Promise<string> {
   const stx: any = await import('@stacksjs/stx')
-  const { extractServerScriptsFromTemplate } = await import('bun-plugin-stx/serve')
   const rawTemplate = await Bun.file(filePath).text()
-  const { serverScripts, templateContent } = extractServerScriptsFromTemplate(rawTemplate)
+  const { serverScripts, templateContent } = extractServerScripts(rawTemplate)
 
   const url = new URL(req.url)
   const context: Record<string, any> = {
@@ -962,7 +1285,7 @@ async function renderStxPage(
   return output
 }
 
-function getClientIp(req: Request, server?: Server<any>): string {
+function getPeerIp(req: Request, server?: Server<any>): string {
   try {
     const addr = server?.requestIP?.(req)
     if (addr?.address) return addr.address
@@ -971,6 +1294,57 @@ function getClientIp(req: Request, server?: Server<any>): string {
     // ignore
   }
   return '127.0.0.1'
+}
+
+function getClientIp(req: Request, server?: Server<any>, trustProxy?: boolean | string[]): { ip: string, trustedProxy: boolean } {
+  const peerIp = getPeerIp(req, server)
+  const trustedProxy = isTrustedProxyPeer(peerIp, trustProxy)
+  if (trustedProxy) {
+    const xff = req.headers.get('x-forwarded-for')
+    if (xff) {
+      const first = xff.split(',')[0].trim()
+      if (first) return { ip: normalizeIp(first), trustedProxy: true }
+    }
+  }
+  return { ip: normalizeIp(peerIp), trustedProxy }
+}
+
+function resolveAllowedBrowserAsset(pathname: string): string | null {
+  if (pathname.includes('\0')) return null
+  const candidate = resolve(packageRoot, pathname.replace(/^\/+/, ''))
+  if (!existsSync(candidate)) return null
+  let realPath: string
+  try {
+    if (!statSync(candidate).isFile()) return null
+    realPath = realpathSync(candidate)
+  }
+  catch {
+    return null
+  }
+  for (const allowedDir of ALLOWED_BROWSER_ASSET_REAL_DIRS) {
+    if (realPath.startsWith(`${allowedDir}${sep}`)) {
+      return realPath
+    }
+  }
+  return null
+}
+
+function rateLimitResponse(message: string, retryAfterSeconds: number): Response {
+  return Response.json(
+    { error: message },
+    {
+      status: 429,
+      headers: { 'Retry-After': String(Math.max(1, retryAfterSeconds)) },
+    },
+  )
+}
+
+function parseWsSubprotocols(req: Request): string[] {
+  const raw = req.headers.get('sec-websocket-protocol') || ''
+  return raw
+    .split(',')
+    .map(p => p.trim())
+    .filter(Boolean)
 }
 
 // ---------------------------------------------------------------------------
@@ -985,6 +1359,14 @@ export async function serveDashboard(options: DashboardConfig = {}): Promise<Das
   const config = resolveConfig(options)
   validateAuthConfig(config.auth)
 
+  if ((config.host === '0.0.0.0' || config.host === '::') && !config.auth?.enabled) {
+    console.warn(
+      `[bun-queue/devtools] WARNING: Dashboard is listening on ${config.host}:${config.port} with authentication disabled. Enable auth or bind to 127.0.0.1 in production.`,
+    )
+  }
+
+  const maxRequestBodySize = config.maxRequestBodySize ?? DEFAULT_MAX_REQUEST_BODY_SIZE
+
   const authRateLimiter = new SlidingWindowRateLimiter(
     config.rateLimit?.windowMs ?? 60_000,
     config.rateLimit?.maxAuthFailures ?? 30,
@@ -996,7 +1378,11 @@ export async function serveDashboard(options: DashboardConfig = {}): Promise<Das
   const wsTokens = new WsTokenStore()
 
   const wsEnabled = options.broadcastPort !== false
-  const wsHub = wsEnabled ? new DashboardWsHub() : null
+  const wsHub = wsEnabled
+    ? new DashboardWsHub({
+        verifyAuthToken: (token, ip) => wsTokens.consume(token, ip),
+      })
+    : null
 
   const attachedQueues = new WeakSet<object>()
   const detachFns: Array<() => void> = []
@@ -1023,43 +1409,102 @@ export async function serveDashboard(options: DashboardConfig = {}): Promise<Das
     ;(queueWatcher as any).unref()
   }
 
+  const reqContextMap = new WeakMap<Request, { ip: string, trustedProxy: boolean }>()
+
   const { routes, onRequest } = dashboardRequestHandlers(config, {
-    mintWsToken: () => (wsEnabled && config.auth?.enabled ? wsTokens.mint() : null),
+    skipAuth: true,
+    maxRequestBodySize,
+    isTrustedProxy: req => reqContextMap.get(req)?.trustedProxy ?? (config.trustProxy === true),
+    mintWsToken: (req) => {
+      if (!wsEnabled || !config.auth?.enabled) return null
+      const ip = reqContextMap.get(req)?.ip ?? '127.0.0.1'
+      return wsTokens.mint(ip)
+    },
   })
   const pageRoutes = discoverPageRoutes()
 
-  const authorizeWsUpgrade = (req: Request, ip: string): Response | null => {
+  const authorizeWsUpgrade = (
+    req: Request,
+    ip: string,
+    trustedProxy: boolean,
+  ): { error?: Response, authenticated: boolean, subprotocol?: string } => {
+    // 1. Check auth rate limiter BEFORE hashing/token work
+    if (config.auth?.enabled) {
+      const blocked = authRateLimiter.isBlocked(ip)
+      if (blocked.blocked) {
+        return {
+          error: rateLimitResponse('Too many authentication attempts', blocked.retryAfterSeconds),
+          authenticated: false,
+        }
+      }
+    }
+
     const reqUrl = new URL(req.url)
+    const expectedOrigin = getEffectiveOrigin(req, trustedProxy)
     const origin = req.headers.get('origin')
     if (origin) {
       try {
         const originUrl = new URL(origin)
-        // Allow same hostname (for both same-port and explicit broadcastPort)
-        const sameOrigin = originUrl.origin === reqUrl.origin
+        const expectedUrl = new URL(expectedOrigin)
+        // Allow same origin (for both same-port and explicit broadcastPort)
+        const sameOrigin = originUrl.origin === expectedUrl.origin
         const sameHostForSplitPort = typeof options.broadcastPort === 'number'
-          && originUrl.hostname === reqUrl.hostname
+          && originUrl.hostname === expectedUrl.hostname
         if (!sameOrigin && !sameHostForSplitPort) {
-          return new Response('Forbidden WebSocket origin', { status: 403 })
+          return { error: new Response('Forbidden WebSocket origin', { status: 403 }), authenticated: false }
         }
       }
       catch {
-        return new Response('Invalid WebSocket origin', { status: 403 })
+        return { error: new Response('Invalid WebSocket origin', { status: 403 }), authenticated: false }
       }
     }
 
+    let authenticated = !config.auth?.enabled
+    let subprotocol: string | undefined
+
     if (config.auth?.enabled) {
-      const token = reqUrl.searchParams.get('token') || ''
-      if (!wsTokens.verify(token)) {
-        const authErr = checkRequestAuth(req, config.auth)
-        if (authErr) return authErr
+      const subprotocols = parseWsSubprotocols(req)
+      const tokenProto = subprotocols.find(p => p.startsWith(WS_TOKEN_SUBPROTOCOL_PREFIX))
+      if (tokenProto) {
+        const token = tokenProto.slice(WS_TOKEN_SUBPROTOCOL_PREFIX.length)
+        if (wsTokens.consume(token, ip)) {
+          authenticated = true
+          subprotocol = tokenProto
+        }
+      }
+      else if (subprotocols.includes(WS_AUTH_SUBPROTOCOL)) {
+        // First-frame auth mode: upgrade now, require `{ type: 'auth', token }` within 5s
+        authenticated = false
+        subprotocol = WS_AUTH_SUBPROTOCOL
+      }
+
+      if (!authenticated && subprotocol !== WS_AUTH_SUBPROTOCOL) {
+        const queryToken = reqUrl.searchParams.get('token') || ''
+        if (queryToken && wsTokens.consume(queryToken, ip)) {
+          authenticated = true
+        }
+        else {
+          const authErr = checkRequestAuth(req, config.auth)
+          if (authErr) {
+            const rec = authRateLimiter.record(ip)
+            if (!rec.allowed) {
+              return {
+                error: rateLimitResponse('Too many authentication attempts', rec.retryAfterSeconds),
+                authenticated: false,
+              }
+            }
+            return { error: authErr, authenticated: false }
+          }
+          authenticated = true
+        }
       }
     }
 
     if (wsHub && !wsHub.canAccept(ip)) {
-      return new Response('Too many WebSocket connections', { status: 429 })
+      return { error: new Response('Too many WebSocket connections', { status: 429 }), authenticated: false }
     }
 
-    return null
+    return { authenticated, subprotocol }
   }
 
   const websocketHandler: Bun.WebSocketHandler<WsSocketData> = {
@@ -1075,35 +1520,52 @@ export async function serveDashboard(options: DashboardConfig = {}): Promise<Das
     },
   }
 
+  const assetCacheScope = config.auth?.enabled ? 'private' : 'public'
+
   const server = Bun.serve<WsSocketData>({
     hostname: config.host,
     port: config.port,
+    maxRequestBodySize,
     websocket: websocketHandler,
     async fetch(req, srv): Promise<Response | undefined> {
       const url = new URL(req.url)
       const pathname = url.pathname
-      const ip = getClientIp(req, srv)
+      const { ip, trustedProxy } = getClientIp(req, srv, config.trustProxy)
+      reqContextMap.set(req, { ip, trustedProxy })
       const isApi = pathname.startsWith('/api/')
       const isMutating = req.method === 'POST' || req.method === 'PUT' || req.method === 'PATCH' || req.method === 'DELETE'
 
-      // 1. WebSocket upgrade at /ws (enforces origin + auth/token + per-IP limit)
+      // 1. WebSocket upgrade at /ws (enforces rate-limit + origin + auth/token + per-IP limit)
       if (pathname === '/ws' && wsHub) {
-        const wsErr = authorizeWsUpgrade(req, ip)
-        if (wsErr) return withSecurityHeaders(wsErr, true)
-        const upgraded = srv.upgrade(req, {
-          data: { ip, channels: new Set<string>() },
-        })
+        const wsAuth = authorizeWsUpgrade(req, ip, trustedProxy)
+        if (wsAuth.error) return withSecurityHeaders(wsAuth.error, true)
+        const upgradeOpts: { data: WsSocketData, headers?: Record<string, string> } = {
+          data: { ip, channels: new Set<string>(), authenticated: wsAuth.authenticated, msgTimestamps: [] },
+        }
+        if (wsAuth.subprotocol) {
+          upgradeOpts.headers = { 'Sec-WebSocket-Protocol': wsAuth.subprotocol }
+        }
+        const upgraded = srv.upgrade(req, upgradeOpts)
         if (upgraded) return undefined
         return withSecurityHeaders(new Response('WebSocket upgrade failed', { status: 400 }), true)
       }
 
       // 2. Outermost auth gate BEFORE every route (pages, /_stx/*, /api/*)
+      // Check rate limiter BEFORE hashing credentials!
       if (config.auth?.enabled) {
+        const blocked = authRateLimiter.isBlocked(ip)
+        if (blocked.blocked) {
+          return withSecurityHeaders(
+            rateLimitResponse('Too many authentication attempts', blocked.retryAfterSeconds),
+            isApi,
+          )
+        }
         const authErr = checkRequestAuth(req, config.auth)
         if (authErr) {
-          if (!authRateLimiter.check(ip)) {
+          const rec = authRateLimiter.record(ip)
+          if (!rec.allowed) {
             return withSecurityHeaders(
-              Response.json({ error: 'Too many authentication attempts' }, { status: 429 }),
+              rateLimitResponse('Too many authentication attempts', rec.retryAfterSeconds),
               isApi,
             )
           }
@@ -1112,11 +1574,14 @@ export async function serveDashboard(options: DashboardConfig = {}): Promise<Das
       }
 
       // 3. Mutation rate limiting
-      if (isMutating && !mutationRateLimiter.check(ip)) {
-        return withSecurityHeaders(
-          Response.json({ error: 'Too many requests' }, { status: 429 }),
-          isApi,
-        )
+      if (isMutating) {
+        const rec = mutationRateLimiter.record(ip)
+        if (!rec.allowed) {
+          return withSecurityHeaders(
+            rateLimitResponse('Too many requests', rec.retryAfterSeconds),
+            isApi,
+          )
+        }
       }
 
       // 4. Static JSON API routes
@@ -1140,7 +1605,7 @@ export async function serveDashboard(options: DashboardConfig = {}): Promise<Das
         return withSecurityHeaders(new Response(content, {
           headers: {
             'Content-Type': 'application/javascript; charset=utf-8',
-            'Cache-Control': 'public, max-age=3600',
+            'Cache-Control': `${assetCacheScope}, max-age=3600`,
           },
         }), false)
       }
@@ -1169,17 +1634,49 @@ export async function serveDashboard(options: DashboardConfig = {}): Promise<Das
         return withSecurityHeaders(new Response(css, {
           headers: {
             'Content-Type': 'text/css; charset=utf-8',
-            'Cache-Control': 'public, max-age=31536000, immutable',
+            'Cache-Control': `${assetCacheScope}, max-age=31536000, immutable`,
           },
         }), false)
       }
 
-      // 7. Browser TypeScript/JS modules referenced from STX templates (e.g. /functions/*, /stores/*)
+      // 7. Allowlisted browser TypeScript/JS modules ONLY (/functions/*, /stores/*), with realpath + mtime cache
       if (pathname.endsWith('.ts') || pathname.endsWith('.js')) {
-        const candidate = resolve(packageRoot, pathname.slice(1))
-        if (candidate.startsWith(`${packageRoot}/`) && existsSync(candidate) && statSync(candidate).isFile()) {
-          const { bundleBrowserAsset } = await import('bun-plugin-stx/serve')
-          return withSecurityHeaders(await bundleBrowserAsset(candidate), false)
+        const realPath = resolveAllowedBrowserAsset(pathname)
+        if (!realPath) {
+          return withSecurityHeaders(new Response('Not found', { status: 404 }), false)
+        }
+        try {
+          const mtimeMs = statSync(realPath).mtimeMs
+          let cached = browserBundleCache.get(realPath)
+          if (!cached || cached.mtimeMs !== mtimeMs) {
+            const { body, contentType } = await bundleSafeBrowserModule(realPath)
+            const etag = `"${createHash('sha256').update(body).digest('hex').slice(0, 16)}"`
+            cached = { mtimeMs, body, contentType, etag }
+            if (browserBundleCache.size >= MAX_BROWSER_BUNDLE_CACHE) {
+              const oldest = browserBundleCache.keys().next().value
+              if (oldest) browserBundleCache.delete(oldest)
+            }
+            browserBundleCache.set(realPath, cached)
+          }
+          if (req.headers.get('if-none-match') === cached.etag) {
+            return withSecurityHeaders(new Response(null, {
+              status: 304,
+              headers: {
+                'ETag': cached.etag,
+                'Cache-Control': `${assetCacheScope}, no-cache`,
+              },
+            }), false)
+          }
+          return withSecurityHeaders(new Response(cached.body, {
+            headers: {
+              'Content-Type': cached.contentType,
+              'ETag': cached.etag,
+              'Cache-Control': `${assetCacheScope}, no-cache`,
+            },
+          }), false)
+        }
+        catch {
+          return withSecurityHeaders(new Response('Internal Server Error', { status: 500 }), false)
         }
       }
 
@@ -1229,12 +1726,16 @@ export async function serveDashboard(options: DashboardConfig = {}): Promise<Das
         if (url.pathname !== '/ws') {
           return withSecurityHeaders(new Response('Not found', { status: 404 }), true)
         }
-        const ip = getClientIp(req, srv)
-        const wsErr = authorizeWsUpgrade(req, ip)
-        if (wsErr) return withSecurityHeaders(wsErr, true)
-        const upgraded = srv.upgrade(req, {
-          data: { ip, channels: new Set<string>() },
-        })
+        const { ip, trustedProxy } = getClientIp(req, srv, config.trustProxy)
+        const wsAuth = authorizeWsUpgrade(req, ip, trustedProxy)
+        if (wsAuth.error) return withSecurityHeaders(wsAuth.error, true)
+        const upgradeOpts: { data: WsSocketData, headers?: Record<string, string> } = {
+          data: { ip, channels: new Set<string>(), authenticated: wsAuth.authenticated, msgTimestamps: [] },
+        }
+        if (wsAuth.subprotocol) {
+          upgradeOpts.headers = { 'Sec-WebSocket-Protocol': wsAuth.subprotocol }
+        }
+        const upgraded = srv.upgrade(req, upgradeOpts)
         if (upgraded) return undefined
         return withSecurityHeaders(new Response('WebSocket upgrade failed', { status: 400 }), true)
       },

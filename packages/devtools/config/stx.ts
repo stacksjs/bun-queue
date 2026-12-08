@@ -28,12 +28,14 @@ const stxConfig: StxDashboardConfig = {
       script: [
         {
           src: 'https://cdn.jsdelivr.net/npm/chart.js@4.4.8/dist/chart.umd.min.js',
+          integrity: 'sha384-T/4KgSWuZEPozpPz7rnnp/5lDSnpY1VPJCojf1S81uTHS1E38qgLfMgVsAeRCWc4',
           defer: true,
           crossorigin: 'anonymous',
           referrerpolicy: 'no-referrer',
         },
         {
           src: 'https://cdn.jsdelivr.net/npm/d3@7.9.0/dist/d3.min.js',
+          integrity: 'sha384-CjloA8y00+1SDAUkjs099PVfnY2KmDC2BZnws9kh8D/lX1s46w6EPhpXdqMfjK6i',
           defer: true,
           crossorigin: 'anonymous',
           referrerpolicy: 'no-referrer',

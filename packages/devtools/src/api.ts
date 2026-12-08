@@ -1367,20 +1367,39 @@ export function errorResponse(err: unknown): Response {
   return Response.json({ error: 'Internal server error' }, { status: 500 })
 }
 
-export function resolveWsUrl(req: Request | undefined, config: DashboardConfig & typeof defaultConfig): string | null {
+const SAFE_FORWARDED_HOST_RE = /^[a-zA-Z0-9._:-]{1,255}$/
+
+export function resolveWsUrl(
+  req: Request | undefined,
+  config: DashboardConfig & typeof defaultConfig,
+  opts: { trustedProxy?: boolean } = {},
+): string | null {
   if (config.broadcastPort === false) return null
+
+  const trustProxy = opts.trustedProxy ?? (config.trustProxy === true)
+  const forwardedProto = trustProxy && req
+    ? (req.headers.get('x-forwarded-proto') || '').split(',')[0].trim().toLowerCase()
+    : ''
+  const forwardedHost = trustProxy && req
+    ? (req.headers.get('x-forwarded-host') || '').split(',')[0].trim()
+    : ''
+  const effectiveProto = forwardedProto === 'https' || forwardedProto === 'http'
+    ? `${forwardedProto}:`
+    : (req ? new URL(req.url).protocol : 'http:')
+  const scheme = effectiveProto === 'https:' ? 'wss' : 'ws'
 
   if (typeof config.broadcastPort === 'number') {
     const wsHost = config.host === '0.0.0.0' ? 'localhost' : config.host
-    const scheme = req && new URL(req.url).protocol === 'https:' ? 'wss' : 'ws'
     return `${scheme}://${wsHost}:${config.broadcastPort}/ws`
   }
 
   if (req) {
     try {
       const reqUrl = new URL(req.url)
-      const scheme = reqUrl.protocol === 'https:' ? 'wss' : 'ws'
-      return `${scheme}://${reqUrl.host}/ws`
+      const host = forwardedHost && SAFE_FORWARDED_HOST_RE.test(forwardedHost)
+        ? forwardedHost
+        : reqUrl.host
+      return `${scheme}://${host}/ws`
     }
     catch {
       // fall through
@@ -1392,7 +1411,8 @@ export function resolveWsUrl(req: Request | undefined, config: DashboardConfig &
 }
 
 export interface ApiRoutesOptions {
-  mintWsToken?: () => string | null
+  mintWsToken?: (req: Request) => string | null
+  isTrustedProxy?: (req: Request) => boolean
 }
 
 export function createApiRoutes(
@@ -1403,8 +1423,9 @@ export function createApiRoutes(
 
   return {
     '/api/config': (req: Request): Response => {
-      const wsUrl = resolveWsUrl(req, resolvedConfig)
-      const wsToken = wsUrl && opts.mintWsToken ? opts.mintWsToken() : null
+      const trustedProxy = opts.isTrustedProxy ? opts.isTrustedProxy(req) : resolvedConfig.trustProxy === true
+      const wsUrl = resolveWsUrl(req, resolvedConfig, { trustedProxy })
+      const wsToken = wsUrl && opts.mintWsToken ? opts.mintWsToken(req) : null
       return Response.json({
         wsUrl,
         wsToken,

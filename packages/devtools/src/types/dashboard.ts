@@ -21,6 +21,13 @@ export interface DashboardConfig {
   queues?: any[]
   /** Optional sliding-window rate limiting for auth failures and mutating endpoints */
   rateLimit?: DashboardRateLimitConfig
+  /**
+   * Trust reverse proxy headers (`X-Forwarded-For`, `X-Forwarded-Proto`, `X-Forwarded-Host`).
+   * Pass `true` to trust any proxy, or an allowlist of proxy IP addresses. Default: `false`.
+   */
+  trustProxy?: boolean | string[]
+  /** Maximum HTTP request body size in bytes (default: 1 MiB) */
+  maxRequestBodySize?: number
 }
 
 export interface RedisConfig {
