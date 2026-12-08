@@ -376,11 +376,11 @@ await scheduler.schedule({
 let scheduledRuns = 0
 let scheduledFailures = 0
 
-queue.on('jobCompleted', (jobId, result) => {
+queue.events.on('jobCompleted', (jobId, result) => {
   scheduledRuns++
 })
 
-queue.on('jobFailed', (jobId, error) => {
+queue.events.on('jobFailed', (jobId, error) => {
   scheduledFailures++
   alerting.warn(`Scheduled job failed: ${jobId}`)
 })

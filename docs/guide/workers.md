@@ -31,13 +31,12 @@ import { Queue, Worker } from '@stacksjs/bun-queue'
 
 const queue = new Queue('tasks')
 
-const worker = new Worker(queue, async (job) => {
+const worker = new Worker(queue, 5, async (job, signal) => {
   console.log(`Worker processing job ${job.id}`)
+  if (signal?.aborted) throw new Error('Job aborted')
   return await processTask(job.data)
-}, {
-  concurrency: 5,
-  autostart: true,
 })
+worker.start()
 ```
 
 ## Worker Configuration
@@ -72,14 +71,14 @@ interface WorkerOptions {
 ### Example Configuration
 
 ```typescript
-const worker = new Worker(queue, processor, {
-  concurrency: 10,
-  autostart: true,
-  lockDuration: 30000,        // 30 seconds
-  lockRenewTime: 15000,       // Renew lock every 15 seconds
-  stalledInterval: 30000,     // Check for stalled jobs every 30s
-  maxStalledCount: 3,         // Fail job after 3 stalls
+// Configure stalled detection & retries on Queue, and concurrency on Worker
+const queue = new Queue('tasks', {
+  stalledJobCheckInterval: 30000,
+  maxStalledJobRetries: 3,
 })
+
+const worker = new Worker(queue, 10, processor)
+worker.start()
 ```
 
 ## Concurrency
@@ -205,24 +204,22 @@ queue.process(5, async (job) => {
 ### Starting and Stopping
 
 ```typescript
-const worker = new Worker(queue, processor, {
-  autostart: false, // Don't start automatically
-})
+const worker = new Worker(queue, 5, processor)
 
 // Start processing
-await worker.start()
+worker.start()
 
-// Pause processing (finish current jobs)
-await worker.pause()
+// Pause queue processing (finish current jobs)
+await queue.pause({ waitForActive: true })
 
-// Resume processing
-await worker.resume()
+// Resume queue processing
+await queue.resume()
 
-// Stop gracefully (wait for current jobs)
-await worker.close()
+// Stop gracefully (wait up to 10s for active jobs)
+await worker.stop(10000)
 
-// Force stop (abandon current jobs)
-await worker.close(true)
+// Force stop immediately (abort active jobs)
+await worker.stop(0)
 ```
 
 ### Graceful Shutdown
@@ -231,31 +228,22 @@ await worker.close(true)
 import { Queue, Worker } from '@stacksjs/bun-queue'
 
 const queue = new Queue('tasks')
-const worker = new Worker(queue, processor, { concurrency: 10 })
+const worker = new Worker(queue, 10, processor)
+worker.start()
 
 // Handle shutdown signals
-process.on('SIGTERM', async () => {
+process.once('SIGTERM', async () => {
   console.log('Received SIGTERM, shutting down gracefully...')
-
-  // Stop accepting new jobs
-  await worker.pause()
-
-  // Wait for current jobs to complete (with timeout)
-  const timeout = setTimeout(() => {
-    console.log('Shutdown timeout, forcing close')
-    process.exit(1)
-  }, 30000)
-
-  await worker.close()
-  clearTimeout(timeout)
-
+  await worker.stop(30000)
+  await queue.close()
   console.log('Worker shut down gracefully')
   process.exit(0)
 })
 
-process.on('SIGINT', async () => {
+process.once('SIGINT', async () => {
   console.log('Received SIGINT, shutting down...')
-  await worker.close()
+  await worker.stop(30000)
+  await queue.close()
   process.exit(0)
 })
 ```
@@ -265,31 +253,31 @@ process.on('SIGINT', async () => {
 ### Worker Events
 
 ```typescript
-queue.on('jobActive', (jobId) => {
+queue.events.on('jobActive', (jobId) => {
   console.log(`Job ${jobId} is now active`)
 })
 
-queue.on('jobCompleted', (jobId, result) => {
+queue.events.on('jobCompleted', (jobId, result) => {
   console.log(`Job ${jobId} completed:`, result)
 })
 
-queue.on('jobFailed', (jobId, error) => {
+queue.events.on('jobFailed', (jobId, error) => {
   console.error(`Job ${jobId} failed:`, error)
 })
 
-queue.on('jobProgress', (jobId, progress) => {
+queue.events.on('jobProgress', (jobId, progress) => {
   console.log(`Job ${jobId} progress: ${progress}%`)
 })
 
-queue.on('jobStalled', (jobId) => {
+queue.events.on('jobStalled', (jobId) => {
   console.warn(`Job ${jobId} stalled`)
 })
 
-queue.on('ready', () => {
+queue.events.on('ready', () => {
   console.log('Queue ready to process jobs')
 })
 
-queue.on('error', (error) => {
+queue.events.on('error', (error) => {
   console.error('Queue error:', error)
 })
 ```
@@ -306,18 +294,19 @@ import { Queue, Worker } from '@stacksjs/bun-queue'
 const queue = new Queue('tasks')
 
 // Create multiple workers
-const workers = Array.from({ length: 4 }, (_, i) =>
-  new Worker(queue, async (job) => {
+const workers = Array.from({ length: 4 }, (_, i) => {
+  const w = new Worker(queue, 5, async (job) => {
     console.log(`Worker ${i} processing job ${job.id}`)
     return await processJob(job)
-  }, {
-    concurrency: 5,
   })
-)
+  w.start()
+  return w
+})
 
 // Shutdown all workers
 async function shutdownAll() {
-  await Promise.all(workers.map(w => w.close()))
+  await Promise.all(workers.map(w => w.stop()))
+  await queue.close()
 }
 ```
 
@@ -333,9 +322,7 @@ const queue = new Queue('tasks', {
   redis: { url: 'redis://shared-redis:6379' },
 })
 
-new Worker(queue, processJob, {
-  concurrency: 10,
-})
+queue.process(10, processJob)
 ```
 
 ```typescript
@@ -346,9 +333,7 @@ const queue = new Queue('tasks', {
   redis: { url: 'redis://shared-redis:6379' },
 })
 
-new Worker(queue, processJob, {
-  concurrency: 10,
-})
+queue.process(10, processJob)
 ```
 
 ## Job Processor Factory

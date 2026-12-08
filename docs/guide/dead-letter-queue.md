@@ -134,7 +134,7 @@ await dlq.clear()
 Listen to DLQ-related events:
 
 ```typescript
-queue.on('jobMovedToDeadLetter', (jobId, dlqName, reason) => {
+queue.events.on('jobMovedToDeadLetter', (jobId, dlqName, reason) => {
   console.log(`Job ${jobId} moved to ${dlqName}`)
   console.log(`Reason: ${reason}`)
 
@@ -142,7 +142,7 @@ queue.on('jobMovedToDeadLetter', (jobId, dlqName, reason) => {
   notifyTeam(`Job ${jobId} permanently failed: ${reason}`)
 })
 
-queue.on('jobRepublishedFromDeadLetter', (jobId, originalQueue) => {
+queue.events.on('jobRepublishedFromDeadLetter', (jobId, originalQueue) => {
   console.log(`Job ${jobId} republished to ${originalQueue}`)
 })
 ```

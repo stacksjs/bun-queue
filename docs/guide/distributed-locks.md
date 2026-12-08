@@ -99,12 +99,12 @@ const queue = new Queue('scheduled-tasks', {
 })
 
 // Only the leader instance will run scheduled tasks
-queue.on('leader', () => {
+queue.events.on('leader', () => {
   console.log('This instance is now the leader')
   // Start scheduled tasks
 })
 
-queue.on('follower', () => {
+queue.events.on('follower', () => {
   console.log('This instance is now a follower')
   // Stop scheduled tasks
 })
@@ -121,7 +121,7 @@ const queue = new Queue('critical-ops', {
   maxStalledJobRetries: 3           // Max retries for stalled jobs
 })
 
-queue.on('jobStalled', (jobId) => {
+queue.events.on('jobStalled', (jobId) => {
   console.log(`Job ${jobId} has stalled and will be retried`)
 })
 ```

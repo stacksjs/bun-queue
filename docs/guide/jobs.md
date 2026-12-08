@@ -145,7 +145,7 @@ class dispatched through a plain `queue.add()` keeps its full retry timing.
 const job = await queue.getJob('job-id')
 if (job) {
   console.log('Job data:', job.data)
-  console.log('Job status:', job.status)
+  console.log('Job status:', await job.getState())
 }
 ```
 

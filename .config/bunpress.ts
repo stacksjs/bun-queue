@@ -2,7 +2,7 @@ import type { BunPressConfig } from '@stacksjs/bunpress'
 
 const config: BunPressConfig = {
   title: 'bun-queue',
-  description: 'A Redis-backed job queue built for Bun, inspired by Laravel and BullMQ.',
+  description: 'A high-performance Redis, Valkey, Dragonfly, SQLite, and in-memory job queue built for Bun.',
   url: 'https://bun-queue.stacksjs.org',
 
   themeConfig: {
@@ -18,7 +18,8 @@ const config: BunPressConfig = {
 
   nav: [
     { text: 'Guide', link: '/guide/getting-started' },
-    { text: 'API', link: '/api' },
+    { text: 'Dashboard', link: '/guide/dashboard' },
+    { text: 'API Reference', link: '/api-reference' },
     { text: 'GitHub', link: 'https://github.com/stacksjs/bun-queue' },
   ],
 
@@ -33,48 +34,37 @@ const config: BunPressConfig = {
       ],
     },
     {
-      text: 'Guide',
+      text: 'Core Guide',
       items: [
         { text: 'Creating Jobs', link: '/guide/jobs' },
-        { text: 'Workers', link: '/guide/workers' },
-        { text: 'Failed Jobs', link: '/guide/failed' },
-        { text: 'Cron Jobs', link: '/guide/cron' },
+        { text: 'Workers & Concurrency', link: '/guide/workers' },
+        { text: 'Failed Jobs & Retries', link: '/guide/failed' },
+        { text: 'Cron Scheduling', link: '/guide/cron' },
       ],
     },
     {
       text: 'Features',
       items: [
-        { text: 'Priority Queues', link: '/priority-queues' },
-        { text: 'Rate Limiting', link: '/rate-limiting' },
-        { text: 'Dead Letter Queues', link: '/dead-letter-queues' },
-        { text: 'Distributed Locks', link: '/distributed-locks' },
+        { text: 'Priority Queues', link: '/guide/priority' },
+        { text: 'Rate Limiting', link: '/guide/rate-limiting' },
+        { text: 'Dead Letter Queues', link: '/guide/dead-letter-queue' },
+        { text: 'Distributed Locks', link: '/guide/distributed-locks' },
+        { text: 'Monitoring Dashboard', link: '/guide/dashboard' },
       ],
     },
     {
-      text: 'Advanced',
+      text: 'Reference',
       items: [
-        { text: 'Middleware', link: '/advanced/middleware' },
-        { text: 'Batching', link: '/advanced/batching' },
-        { text: 'Horizontal Scaling', link: '/advanced/scaling' },
-        { text: 'Monitoring', link: '/advanced/monitoring' },
-      ],
-    },
-    {
-      text: 'API Reference',
-      items: [
-        { text: 'Queue', link: '/api/queue' },
-        { text: 'Job', link: '/api/job' },
-        { text: 'Worker', link: '/api/worker' },
-        { text: 'Types', link: '/api/types' },
+        { text: 'API Reference', link: '/api-reference' },
+        { text: 'Cron Expressions', link: '/cron-expressions' },
       ],
     },
   ],
 
   head: [
     ['meta', { name: 'author', content: 'Stacks.js' }],
-    ['meta', { name: 'keywords', content: 'bun, queue, job queue, redis, worker, cron, typescript' }],
+    ['meta', { name: 'keywords', content: 'bun, queue, job queue, redis, valkey, dragonfly, sqlite, worker, cron, typescript' }],
   ],
-
 }
 
 export default config

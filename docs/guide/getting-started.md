@@ -12,7 +12,7 @@ Learn how to install and set up bun-queue in your Bun project.
 Install bun-queue using Bun:
 
 ```bash
-bun add bun-queue
+bun add @stacksjs/bun-queue
 ```
 
 ## Configuration

@@ -113,7 +113,7 @@ console.log('Active jobs:', counts.active)
 ### Listen to Failure Events
 
 ```typescript
-queue.on('jobFailed', (jobId, error) => {
+queue.events.on('jobFailed', (jobId, error) => {
   console.error(`Job ${jobId} failed:`, error.message)
 
   // Alert, log, or take action
@@ -232,7 +232,7 @@ for (const job of deadJobs) {
 ### Dead Letter Queue Events
 
 ```typescript
-queue.on('jobMovedToDeadLetter', (jobId, dlqName, reason) => {
+queue.events.on('jobMovedToDeadLetter', (jobId, dlqName, reason) => {
   console.log(`Job ${jobId} moved to ${dlqName}: ${reason}`)
 
   // Alert operations team
@@ -244,7 +244,7 @@ queue.on('jobMovedToDeadLetter', (jobId, dlqName, reason) => {
   })
 })
 
-queue.on('jobRepublishedFromDeadLetter', (jobId, originalQueue) => {
+queue.events.on('jobRepublishedFromDeadLetter', (jobId, originalQueue) => {
   console.log(`Job ${jobId} republished to ${originalQueue}`)
 })
 ```
@@ -344,9 +344,9 @@ queue.process(5, async (job) => {
 ### Custom Failure Handler
 
 ```typescript
-import { FailedJobsManager } from '@stacksjs/bun-queue'
+import { FailedJobManager } from '@stacksjs/bun-queue'
 
-const failedManager = new FailedJobsManager()
+const failedManager = new FailedJobManager()
 
 // Register handler for failed jobs
 failedManager.onFailed(async (job, error) => {
@@ -368,7 +368,7 @@ failedManager.onFailed(async (job, error) => {
 ### Retry with Modified Data
 
 ```typescript
-queue.on('jobFailed', async (jobId, error) => {
+queue.events.on('jobFailed', async (jobId, error) => {
   const job = await queue.getJob(jobId)
 
   if (job && error.message.includes('rate limit')) {
@@ -426,8 +426,8 @@ queue.process(5, async (job) => {
 let successCount = 0
 let failureCount = 0
 
-queue.on('jobCompleted', () => successCount++)
-queue.on('jobFailed', () => failureCount++)
+queue.events.on('jobCompleted', () => successCount++)
+queue.events.on('jobFailed', () => failureCount++)
 
 setInterval(() => {
   const total = successCount + failureCount

@@ -1,32 +1,45 @@
 # @stacksjs/bun-queue-dashboard
 
-A real-time monitoring dashboard for [bun-queue](https://github.com/stacksjs/bun-queue), built with stx: queues, jobs, batches, job groups, dependency graphs and metrics, live over a WebSocket.
+A real-time monitoring and operations dashboard for [`@stacksjs/bun-queue`](https://github.com/stacksjs/bun-queue), built with `stx` over a single non-blocking HTTP + WebSocket port.
 
-## Usage
+## CLI Usage
 
 ```bash
 bunx @stacksjs/bun-queue-dashboard
 ```
 
-| Option | Default | |
+| Option | Default | Description |
 |---|---|---|
-| `--port <number>` | `4400` | Dashboard port |
-| `--broadcast-port <number>` | `6001` | WebSocket port |
-| `--redis <host:port>` | `127.0.0.1:6379` | Redis connection |
-| `--redis-password <pass>` | | Redis password |
-| `--redis-db <number>` | `0` | Redis database |
+| `--port <number>` | `4400` | Dashboard HTTP + WebSocket port |
+| `--host <host>` | `127.0.0.1` | Bind host |
+| `--broadcast-port <number>` | same port (`/ws`) | Optional separate WebSocket port |
+| `--no-ws` | `false` | Disable WebSocket live updates |
+| `--redis <host:port\|url>` | `127.0.0.1:6379` | Redis / Valkey / Dragonfly URL or host:port |
+| `--redis-password <pass>` | `REDIS_PASSWORD` | Redis password (prefer env var) |
+| `--redis-db <number>` | `0` | Redis database index |
 | `--prefix <string>` | `queue` | Queue key prefix |
-| `--queues <names>` | all | Comma-separated queue names; discovered when omitted |
+| `--queues <names>` | auto-discover | Comma-separated queue names |
+| `--auth-user <user>` | `DASHBOARD_AUTH_USER` | Enable HTTP Basic Auth username |
+| `--auth-pass <pass>` | `DASHBOARD_AUTH_PASS` | Enable HTTP Basic Auth password (prefer env var) |
 
-## In your own server
+## Programmatic Usage
 
-```ts
+```typescript
 import { dashboardRequestHandlers, serveDashboard } from '@stacksjs/bun-queue-dashboard'
 
-await serveDashboard({ port: 4400, queues: [emails, payments] })
+const handle = await serveDashboard({
+  port: 4400,
+  host: '127.0.0.1',
+  queues: [emails, payments],
+  auth: { enabled: true, username: 'admin', password: process.env.DASHBOARD_AUTH_PASS! },
+})
+
+// Later, shut down cleanly:
+await handle.close()
 ```
 
-`serveDashboard` runs the whole dashboard over the queues you pass (or a `queueManager`); `dashboardRequestHandlers(config)` returns only its JSON API (`routes` and an `onRequest` hook for the id routes) to mount in a server of your own.
+- `serveDashboard(config)` starts a non-blocking `Bun.serve` serving all pages (`/`, `/monitoring`, `/metrics`, `/queues`, `/jobs`, `/dlq`, `/schedules`, `/groups`, `/batches`, `/dependencies`), JSON APIs, and the `/ws` WebSocket hub, returning `{ server, port, host, wsUrl, broadcast, close }`.
+- `dashboardRequestHandlers(config)` returns `{ routes, onRequest }` for mounting the dashboard JSON API in an existing server.
 
 ## License
 

@@ -1,0 +1,53 @@
+# Monitoring Dashboard
+
+`@stacksjs/bun-queue-dashboard` provides a real-time monitoring and operations UI for `bun-queue` over a single HTTP + WebSocket port.
+
+## Quick Start (CLI)
+
+```bash
+bunx @stacksjs/bun-queue-dashboard --redis 127.0.0.1:6379 --port 4400
+```
+
+Enable HTTP Basic Auth (recommended whenever binding beyond localhost):
+
+```bash
+DASHBOARD_AUTH_USER=admin DASHBOARD_AUTH_PASS='strong-secret' \
+  bunx @stacksjs/bun-queue-dashboard --host 0.0.0.0 --port 4400
+```
+
+## Programmatic Usage
+
+Embed the dashboard directly inside your Bun application:
+
+```typescript
+import { Queue } from '@stacksjs/bun-queue'
+import { serveDashboard } from '@stacksjs/bun-queue-dashboard'
+
+const emails = new Queue('emails', { driver: 'memory' })
+
+const handle = await serveDashboard({
+  port: 4400,
+  host: '127.0.0.1',
+  queues: [emails],
+  auth: {
+    enabled: true,
+    username: 'admin',
+    password: process.env.DASHBOARD_AUTH_PASS!,
+  },
+})
+
+console.log(`Dashboard ready at http://${handle.host}:${handle.port} (WS: ${handle.wsUrl})`)
+
+// Graceful shutdown
+process.once('SIGINT', async () => {
+  await handle.close()
+  await emails.close()
+  process.exit(0)
+})
+```
+
+## Features
+
+- **Single-port HTTP + WebSocket (`/ws`)** with automatic `ws:` / `wss:` protocol detection and short-lived WS auth tokens.
+- **Security hardening**: constant-time Basic Auth, same-origin CSRF protection, WebSocket origin validation, sliding-window rate limiting, and defense-in-depth security headers (`X-Frame-Options`, `CSP`, `nosniff`, `Cache-Control: no-store` on `/api/*`).
+- **Operational controls**: Pause/Resume/Empty/Clean queues, enqueue new jobs via JSON modal, bulk retry/delete jobs, Dead Letter Queue republish/clear (`/dlq`), Cron Schedule pause/resume/unschedule (`/schedules`), interactive D3 dependency graph (`/dependencies`), and Prometheus-backed latency/throughput metrics (`/metrics`).
