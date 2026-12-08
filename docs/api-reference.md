@@ -2,6 +2,20 @@
 title: API Reference
 description: Complete API reference for all bun-queue classes and methods.
 ---
+
+# API Reference
+
+## Job
+
+Represents an individual queued job returned by `queue.add()` or `queue.getJob()`.
+
+```typescript
+// Update job progress (0-100)
+await job.updateProgress(progress: number): Promise<void>
+
+// Refresh the job's active lease heartbeat
+await job.heartbeat(leaseMs?: number): Promise<boolean>
+
 // Move to completed
 await job.moveToCompleted(returnvalue?: any): Promise<void>
 

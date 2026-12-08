@@ -46,7 +46,7 @@ If stx is missing a composable, directive, or has a bug:
 2. Take inspiration from Vue 3 Composition API, Svelte 5 runes, React hooks
 3. Rebuild: `cd /Users/glennmichaeltorregosa/Documents/Projects/stx/packages/stx && bun --bun build.ts`
 4. If router changes: `cd /Users/glennmichaeltorregosa/Documents/Projects/stx/packages/router && bun --bun build.ts`
-5. Test in bun-queue devtools: `bun --watch server.ts`
+5. Test in bun-queue devtools: `cd packages/devtools && bun --watch serve.ts`
 
 ---
 
@@ -73,8 +73,8 @@ If stx is missing a composable, directive, or has a bug:
 | `setTimeout(fn, ms)` | `useTimeout(fn, ms)` |
 | `setInterval(fn, ms)` | `useInterval(fn, ms)` |
 | `setInterval` + fetch (polling) | `useFetch()` with reactive deps or SSE |
-| `el.classList.add('x')` | `:class="{ } condition x:"` directive |
-| `el.classList.toggle('x')` | `:class="{ } isActive() x:"` with signal |
+| `el.classList.add('x')` | `:class="{ x: condition }"` directive |
+| `el.classList.toggle('x')` | `:class="{ x: isActive() }"` with signal |
 | `el.style.display = 'none'` | `:if="condition"` directive |
 | `el.style.color = 'red'` | `:style="{ color: val() }"` directive |
 | `el.innerHTML = '...'` | `{{ expression }}` or `{!! rawHtml !!}` |
@@ -148,12 +148,12 @@ Even with exceptions, **never** use `getElementById` or `querySelector` — alwa
 ### 6. Inline style/class manipulation in JS
 
 **Wrong:** `effect(function() { el.classList.add('collapsed') })`
-**Right:** `:class="{ } isCollapsed() collapsed:"` on the element — stx handles the DOM updates
+**Right:** `:class="{ collapsed: isCollapsed() }"` on the element — stx handles the DOM updates
 
 ### 7. Not cleaning up Chart.js/D3 on SPA navigation
 
 **Wrong:** `new Chart(canvas, config)` in a bare `<script>` — leaks on every navigation
-**Right:** Initialize in `onMount()`, return destroy function. The router calls `stx.*cleanupContainer()` which triggers `onDestroy` hooks.
+**Right:** Initialize in `onMount()`, return destroy function. The router calls `stx.__cleanupContainer()` which triggers `onDestroy` hooks.
 
 ### 8. External scripts not loading on SPA navigation
 
@@ -179,7 +179,7 @@ The canonical router manages active classes on elements with `data-stx-link`. Wi
 | `{{ expr }}` | Text interpolation | `<span>{{ job.name }}</span>` |
 | `{!! expr !!}` | Raw HTML output | `{!! htmlContent !!}` |
 | `:attr="expr"` | Attribute binding | `:href="job.url"`, `:disabled="loading()"` |
-| `:class="expr"` | Class binding (object or array) | `:class="!show() { } isActive(), active: hidden:"` |
+| `:class="expr"` | Class binding (object or array) | `:class="{ active: isActive(), hidden: !show() }"` |
 | `:style="expr"` | Style binding (object) | `:style="{ color: textColor(), opacity: fade() }"` |
 | `:if="expr"` | Conditional render | `:if="items().length > 0"` |
 | `:for="x in items"` | List render | `:for="job in jobs()"` |
@@ -296,9 +296,9 @@ The canonical router manages active classes on elements with `data-stx-link`. Wi
 
 The canonical router lives in `stx/packages/router/src/client.ts` and is injected via `injectRouterScript()`. **Do NOT write custom routers.**
 
-It handles: link interception, history pushState, View Transitions API with CSS fallback, `<head>` style swapping, external `<head>` script loading (Chart.js/D3), smart script filtering, prefetch on hover, response caching (5min TTL), active link management (`data-stx-link`), cleanup via `stx.*cleanupContainer()`.
+It handles: link interception, history pushState, View Transitions API with CSS fallback, `<head>` style swapping, external `<head>` script loading (Chart.js/D3), smart script filtering, prefetch on hover, response caching (5min TTL), active link management (`data-stx-link`), cleanup via `stx.__cleanupContainer()`.
 
-Configure: `window.STX*ROUTER*OPTIONS = { container: '#main-wrapper' }`
+Configure: `window.STX_ROUTER_OPTIONS = { container: '#main-wrapper' }`
 
 ---
 
@@ -308,22 +308,18 @@ Configure: `window.STX*ROUTER*OPTIONS = { container: '#main-wrapper' }`
 packages/
   bun-queue/            # Core Redis-backed job queue
   devtools/             # Dashboard UI (stx-based)
-    src/
-      layouts/app.stx   # Layout — sidebar mount + router config (NO vanilla JS)
-      pages/*.stx       # 12 pages
-      partials/         # sidebar.stx, etc.
-      components/       # stx components
-      index.ts          # Server — renders pages, injects router
-      api.ts            # API routes + mock data
-      types.ts          # TypeScript types
-server.ts               # Dev entry → devtools/src/index.ts
+    pages/              # Dashboard pages & layouts
+    partials/           # sidebar.stx, etc.
+    components/         # stx components
+    src/                # Server, API routes, CLI, types
+    serve.ts            # Dev entry -> devtools/src/serve-dashboard.ts
 ```
 
 **stx (bun-linked):** `/Users/glennmichaeltorregosa/Documents/Projects/stx`
 
 ## RUNNING
 
-- Dev server: `bun --watch server.ts` (port 4400)
+- Dev server: `cd packages/devtools && bun --watch serve.ts` (port 4400)
 - Build stx: `cd /Users/glennmichaeltorregosa/Documents/Projects/stx/packages/stx && bun --bun build.ts`
 - Build router: `cd /Users/glennmichaeltorregosa/Documents/Projects/stx/packages/router && bun --bun build.ts`
 

@@ -11,7 +11,7 @@ Rate limiting allows you to control how many jobs are processed within a given t
 Configure rate limiting when creating a queue:
 
 ```typescript
-import { Queue, RateLimiter } from 'bun-queue'
+import { Queue, RateLimiter } from '@stacksjs/bun-queue'
 
 const queue = new Queue('api-calls')
 

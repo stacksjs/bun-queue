@@ -2,6 +2,19 @@
 title: Failed Job Handling
 description: Learn how to handle, retry, and manage failed jobs.
 ---
+
+# Failed Job Handling
+
+Handle errors inside job processors and react on the final attempt before a job moves to the failed state:
+
+```typescript
+import { Queue } from '@stacksjs/bun-queue'
+
+const queue = new Queue('tasks')
+
+queue.process(5, async (job) => {
+  try {
+    return await processTask(job.data)
   } catch (error) {
     // Check if this is the last attempt
     const maxAttempts = job.opts.attempts || 1

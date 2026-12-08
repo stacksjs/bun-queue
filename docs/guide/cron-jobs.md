@@ -11,7 +11,7 @@ bun-queue supports scheduling recurring jobs that run automatically at specified
 Schedule jobs to repeat at fixed intervals:
 
 ```typescript
-import { Queue } from 'bun-queue'
+import { Queue } from '@stacksjs/bun-queue'
 
 const queue = new Queue('scheduled-tasks')
 
@@ -97,7 +97,7 @@ interface RepeatOptions {
   limit?: number             // Maximum number of repetitions
   count?: number             // Current repetition count
   cron?: string              // Cron expression
-  tz?: string                // Timezone (e.g., 'America/New*York')
+  tz?: string                // Timezone (e.g., 'America/New_York')
   startDate?: Date | number  // Start date for the schedule
   endDate?: Date | number    // End date for the schedule
 }
@@ -114,7 +114,7 @@ await queue.add(
   {
     repeat: {
       cron: '0 9 * * 1-5',
-      tz: 'America/New*York'
+      tz: 'America/New_York'
     }
   }
 )

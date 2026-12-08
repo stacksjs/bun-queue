@@ -2,6 +2,21 @@
 title: Creating Jobs
 description: Learn how to create and add jobs to the queue with various options.
 ---
+
+# Creating Jobs
+
+Add jobs to a queue using `queue.add(data, options)` and subscribe to lifecycle events:
+
+```typescript
+import { Queue } from '@stacksjs/bun-queue'
+
+const queue = new Queue('emails')
+
+await queue.add(
+  { to: 'user@example.com', subject: 'Welcome!' },
+  { attempts: 3, backoff: { type: 'exponential', delay: 1000 } },
+)
+
 // Listen to job events
 queue.events.on('jobAdded', (jobId, queueName) => {
   console.log(`Job ${jobId} added to ${queueName}`)

@@ -7,7 +7,7 @@ Learn how to define jobs, configure job options, and dispatch them to queues.
 ### Basic Job Addition
 
 ```typescript
-import { Queue } from 'bun-queue'
+import { Queue } from '@stacksjs/bun-queue'
 
 const queue = new Queue('tasks')
 

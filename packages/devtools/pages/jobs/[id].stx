@@ -169,12 +169,12 @@
       <svg width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><polyline points='3 6 5 6 21 6'/><path d='M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2'/></svg>
       Delete
     </button>
-    <div :if='confirmingDelete()' class='inline-flex gap-2 items-center px-3 py-1.5 text-xs text-red-300 bg-red-500/10 border border-red-500/30 rounded-md'>
+    <div :if='confirmingDelete()' class='inline-flex gap-2 items-center px-3 py-1.5 text-red-300 text-xs bg-red-500/10 border border-red-500/30 rounded-md'>
       <span>Delete this job?</span>
       <button @click='confirmDeleteJob()' class='px-2.5 py-1 font-medium text-white bg-red-600 hover:bg-red-500 border-none rounded cursor-pointer'>Confirm</button>
       <button @click='cancelDelete()' class='px-2.5 py-1 font-medium text-zinc-300 bg-zinc-800 hover:bg-zinc-700 border-none rounded cursor-pointer'>Cancel</button>
     </div>
-    <span :if='actionError()' class='text-xs text-red-400'>{{ actionError() }}</span>
+    <span :if='actionError()' class='text-red-400 text-xs'>{{ actionError() }}</span>
   </div>
 
   <!-- Error panel -->

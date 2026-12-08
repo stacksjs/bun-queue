@@ -2,6 +2,14 @@
 title: Dead Letter Queues
 description: Handle permanently failed jobs with dead letter queues.
 ---
+
+# Dead Letter Queues
+
+Dead letter queues (DLQs) capture jobs that have exhausted all retry attempts so you can inspect, alert on, or republish them later.
+
+## Configuration Options
+
+| Option | Type | Default | Description |
 |--------|------|---------|-------------|
 | `enabled` | boolean | false | Enable dead letter queue |
 | `queueSuffix` | string | '-dead-letter' | Suffix for DLQ name |

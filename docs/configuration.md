@@ -2,6 +2,18 @@
 title: Queue Configuration
 description: Configure bun-queue with various options for Redis, rate limiting, metrics, and more.
 ---
+
+# Queue Configuration
+
+## Horizontal Scaling & Coordination
+
+```typescript
+import { Queue } from '@stacksjs/bun-queue'
+
+const queue = new Queue('distributed-tasks', {
+  horizontalScaling: {
+    enabled: true,
+    instanceId: process.env.INSTANCE_ID || 'worker-1',
     leaderElection: {
       heartbeatInterval: 5000,
       leaderTimeout: 30000
@@ -32,7 +44,7 @@ const clusterInfo = await queue.getClusterInfo()
 ## Full Configuration Example
 
 ```typescript
-import { Queue } from 'bun-queue'
+import { Queue } from '@stacksjs/bun-queue'
 
 const queue = new Queue('production-tasks', {
   // Redis connection

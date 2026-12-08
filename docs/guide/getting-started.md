@@ -30,7 +30,7 @@ bun-queue reads the following environment variables:
 You can configure queues programmatically:
 
 ```typescript
-import { Queue } from 'bun-queue'
+import { Queue } from '@stacksjs/bun-queue'
 
 const queue = new Queue('tasks', {
   redis: {
@@ -95,7 +95,7 @@ interface QueueConfig {
 ### Creating a Queue
 
 ```typescript
-import { Queue } from 'bun-queue'
+import { Queue } from '@stacksjs/bun-queue'
 
 const emailQueue = new Queue('emails')
 ```

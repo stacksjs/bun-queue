@@ -2,7 +2,28 @@
 title: Usage
 description: Learn how to use bun-queue to create, process, and manage jobs.
 ---
-import { dispatch, dispatchAfter, dispatchIf, chain, batch } from '@stacksjs/bun-queue'
+
+# Usage
+
+## Basic Queue
+
+```typescript
+import { Queue } from '@stacksjs/bun-queue'
+
+const emailQueue = new Queue('emails')
+
+await emailQueue.add({ to: 'user@example.com', subject: 'Welcome!' })
+
+emailQueue.process(5, async (job) => {
+  console.log('Sending email to:', job.data.to)
+  return { sent: true }
+})
+```
+
+## Dispatching Class-Based Jobs
+
+```typescript
+import { batch, chain, dispatch, dispatchAfter, dispatchIf } from '@stacksjs/bun-queue'
 
 // Basic dispatch
 await dispatch(new SendEmailJob('user@example.com'))

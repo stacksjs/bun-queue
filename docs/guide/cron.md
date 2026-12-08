@@ -4,7 +4,7 @@ description: Schedule recurring jobs using cron expressions in bun-queue
 ---
 
 ```typescript
-import { Queue, CronScheduler } from 'bun-queue'
+import { Queue, CronScheduler } from '@stacksjs/bun-queue'
 
 const queue = new Queue('scheduled-tasks')
 const scheduler = new CronScheduler(queue)
@@ -92,7 +92,7 @@ x x x x x
 ### Schedule a Job
 
 ```typescript
-import { Queue, CronScheduler } from 'bun-queue'
+import { Queue, CronScheduler } from '@stacksjs/bun-queue'
 
 const queue = new Queue('tasks')
 const scheduler = new CronScheduler(queue)
@@ -452,7 +452,7 @@ await scheduler.schedule({
 ### 3. Handle Overlapping Executions
 
 ```typescript
-import { DistributedLock } from 'bun-queue'
+import { DistributedLock } from '@stacksjs/bun-queue'
 
 queue.process(1, async (job) => {
   const lock = new DistributedLock(queue)

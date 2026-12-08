@@ -3,6 +3,16 @@ title: Failed Job Handling
 description: Handle failed jobs, retries, and dead letter queues in bun-queue
 ---
 
+# Failed Job Handling
+
+When a job processor throws an error, `bun-queue` records the error and either schedules a retry (if attempts remain) or moves the job to the failed state:
+
+```typescript
+import { Queue } from '@stacksjs/bun-queue'
+
+const queue = new Queue('tasks')
+
+queue.process(5, async (job) => {
   // If this throws, job is marked as failed
   return await riskyOperation(job.data)
 })
@@ -198,7 +208,7 @@ await queue.add(
 ### Using DeadLetterQueue Directly
 
 ```typescript
-import { Queue, DeadLetterQueue } from 'bun-queue'
+import { Queue, DeadLetterQueue } from '@stacksjs/bun-queue'
 
 const mainQueue = new Queue('tasks')
 const dlq = new DeadLetterQueue(mainQueue, {
@@ -319,7 +329,7 @@ queue.process(5, async (job) => {
       throw new Error(`Connection failed: ${error.message}`)
     }
 
-    if (error.code === 'INVALID*DATA') {
+    if (error.code === 'INVALID_DATA') {
       // Permanent error - no retry
       job.opts.attempts = 0 // Prevent further retries
       throw new Error(`Invalid data: ${error.message}`)
@@ -334,7 +344,7 @@ queue.process(5, async (job) => {
 ### Custom Failure Handler
 
 ```typescript
-import { FailedJobsManager } from 'bun-queue'
+import { FailedJobsManager } from '@stacksjs/bun-queue'
 
 const failedManager = new FailedJobsManager()
 
@@ -398,7 +408,7 @@ queue.process(5, async (job) => {
     return await processJob(job.data)
   } catch (error) {
     console.error({
-      event: 'job*failed',
+      event: 'job_failed',
       jobId: job.id,
       attempt: job.attemptsMade + 1,
       maxAttempts: job.opts.attempts,

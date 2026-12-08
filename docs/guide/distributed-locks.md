@@ -11,7 +11,7 @@ Distributed locks ensure that only one worker can process a specific job at a ti
 Enable distributed locks when creating a queue:
 
 ```typescript
-import { Queue } from 'bun-queue'
+import { Queue } from '@stacksjs/bun-queue'
 
 const queue = new Queue('payments', {
   distributedLock: true

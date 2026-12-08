@@ -22,13 +22,13 @@ A Redis-backed job queue built for Bun, inspired by Laravel's Queue system and B
 ## Installation
 
 ```bash
-bun add bun-queue
+bun add @stacksjs/bun-queue
 ```
 
 ## Basic Usage
 
 ```typescript
-import { Queue } from 'bun-queue'
+import { Queue } from '@stacksjs/bun-queue'
 
 // Create a queue
 const emailQueue = new Queue('emails')
@@ -126,7 +126,7 @@ await queue.empty()
 ## Rate Limiting
 
 ```typescript
-import { Queue, RateLimiter } from 'bun-queue'
+import { Queue, RateLimiter } from '@stacksjs/bun-queue'
 
 const queue = new Queue('api-calls')
 
@@ -151,10 +151,11 @@ else {
 ## Configuration
 
 ```typescript
-import { Queue } from 'bun-queue'
+import { Queue } from '@stacksjs/bun-queue'
 
 // Configure queue with options
 const queue = new Queue('tasks', {
+  driver: 'redis', // 'redis' | 'dragonfly' | 'valkey' | 'memory' | 'database'
   redis: {
     url: 'redis://username:password@localhost:6379'
     // Or provide your own client
@@ -175,8 +176,11 @@ const queue = new Queue('tasks', {
 
 The library reads these environment variables (in order of precedence):
 
+- `DRAGONFLY_URL`: Dragonfly connection string (when using `driver: 'dragonfly'`)
+- `VALKEY_URL`: Valkey connection string (when using `driver: 'valkey'`)
 - `REDIS_URL`: Redis connection string
 - Default is `redis://localhost:6379` if not set
+- Zero-infrastructure drivers: pass `driver: 'memory'` for in-memory testing or `driver: 'database'` for local SQLite persistence (`bun:sqlite`)
 
 ## Testing
 
@@ -186,7 +190,7 @@ bun test
 
 ## Changelog
 
-Please see our [releases](https://github.com/stackjs/bun-queue/releases) page for more information on what has changed recently.
+Please see our [releases](https://github.com/stacksjs/bun-queue/releases) page for more information on what has changed recently.
 
 ## Contributing
 
@@ -222,8 +226,8 @@ The MIT License (MIT). Please see [LICENSE](LICENSE.md) for more information.
 Made with 💙
 
 <!-- Badges -->
-[npm-version-src]: https://img.shields.io/npm/v/bun-queue?style=flat-square
-[npm-version-href]: https://npmjs.com/package/bun-queue
+[npm-version-src]: https://img.shields.io/npm/v/@stacksjs/bun-queue?style=flat-square
+[npm-version-href]: https://npmjs.com/package/@stacksjs/bun-queue
 [github-actions-src]: https://img.shields.io/github/actions/workflow/status/stacksjs/bun-queue/ci.yml?style=flat-square&branch=main
 [github-actions-href]: https://github.com/stacksjs/bun-queue/actions?query=workflow%3Aci
 

@@ -11,7 +11,7 @@ bun-queue supports job prioritization, allowing you to ensure that high-priority
 Set job priority when adding to the queue:
 
 ```typescript
-import { Queue } from 'bun-queue'
+import { Queue } from '@stacksjs/bun-queue'
 
 const queue = new Queue('tasks')
 
@@ -87,7 +87,7 @@ queue.process(1, async (job) => {
 Combine priority with rate limiting:
 
 ```typescript
-import { Queue, RateLimiter } from 'bun-queue'
+import { Queue, RateLimiter } from '@stacksjs/bun-queue'
 
 const queue = new Queue('api-calls', {
   limiter: {

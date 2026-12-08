@@ -2,6 +2,21 @@
 title: Workers
 description: Learn how to process jobs with workers and handle concurrency.
 ---
+
+# Workers
+
+Workers pull jobs from queues and execute them concurrently with automatic retry, timeout, and stalled-job recovery.
+
+## Processing Class-Based Jobs
+
+```typescript
+import { JobBase, Queue } from '@stacksjs/bun-queue'
+
+const queue = new Queue('emails')
+
+class SendWelcomeEmailJob extends JobBase {
+  queue = 'emails'
+  tries = 3
   timeout = 30000
   backoff = [1000, 2000, 4000]
 

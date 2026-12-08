@@ -2,6 +2,19 @@
 title: Worker Configuration
 description: Configure workers for processing jobs in bun-queue
 ---
+
+# Worker Configuration
+
+## Basic Processing
+
+Process jobs directly on a queue with `queue.process(concurrency, handler)`:
+
+```typescript
+import { Queue } from '@stacksjs/bun-queue'
+
+const queue = new Queue('tasks')
+
+queue.process(5, async (job) => {
   // Your job logic here
   const result = await processTask(job.data)
 
@@ -14,7 +27,7 @@ description: Configure workers for processing jobs in bun-queue
 For more control, use the `Worker` class directly:
 
 ```typescript
-import { Queue, Worker } from 'bun-queue'
+import { Queue, Worker } from '@stacksjs/bun-queue'
 
 const queue = new Queue('tasks')
 
@@ -215,7 +228,7 @@ await worker.close(true)
 ### Graceful Shutdown
 
 ```typescript
-import { Queue, Worker } from 'bun-queue'
+import { Queue, Worker } from '@stacksjs/bun-queue'
 
 const queue = new Queue('tasks')
 const worker = new Worker(queue, processor, { concurrency: 10 })
@@ -288,7 +301,7 @@ queue.on('error', (error) => {
 Run multiple workers on the same machine:
 
 ```typescript
-import { Queue, Worker } from 'bun-queue'
+import { Queue, Worker } from '@stacksjs/bun-queue'
 
 const queue = new Queue('tasks')
 
@@ -314,7 +327,7 @@ For distributed processing across machines:
 
 ```typescript
 // worker-1.ts (Machine 1)
-import { Queue, Worker } from 'bun-queue'
+import { Queue, Worker } from '@stacksjs/bun-queue'
 
 const queue = new Queue('tasks', {
   redis: { url: 'redis://shared-redis:6379' },
@@ -327,7 +340,7 @@ new Worker(queue, processJob, {
 
 ```typescript
 // worker-2.ts (Machine 2)
-import { Queue, Worker } from 'bun-queue'
+import { Queue, Worker } from '@stacksjs/bun-queue'
 
 const queue = new Queue('tasks', {
   redis: { url: 'redis://shared-redis:6379' },
@@ -343,7 +356,7 @@ new Worker(queue, processJob, {
 Create specialized processors:
 
 ```typescript
-import { Queue } from 'bun-queue'
+import { Queue } from '@stacksjs/bun-queue'
 
 interface ProcessorOptions {
   timeout: number

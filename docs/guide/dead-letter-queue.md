@@ -16,7 +16,7 @@ A Dead Letter Queue (DLQ) is a separate queue where jobs that have failed after 
 Enable DLQ when creating a queue:
 
 ```typescript
-import { Queue } from 'bun-queue'
+import { Queue } from '@stacksjs/bun-queue'
 
 const queue = new Queue('emails', {
   defaultDeadLetterOptions: {
@@ -67,7 +67,7 @@ await queue.add(
 ### Creating a DLQ Instance
 
 ```typescript
-import { Queue, DeadLetterQueue } from 'bun-queue'
+import { Queue, DeadLetterQueue } from '@stacksjs/bun-queue'
 
 const mainQueue = new Queue('orders')
 const dlq = new DeadLetterQueue(mainQueue, {
@@ -178,7 +178,7 @@ paymentQueue.on('jobMovedToDeadLetter', async (jobId, dlqName, reason) => {
 ### DLQ Processing Dashboard
 
 ```typescript
-import { Queue, DeadLetterQueue } from 'bun-queue'
+import { Queue, DeadLetterQueue } from '@stacksjs/bun-queue'
 
 async function getDLQStats(queueName: string) {
   const queue = new Queue(queueName)
