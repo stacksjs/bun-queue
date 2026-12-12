@@ -60,8 +60,8 @@
     "typecheck": "bun tsc --noEmit"
   },
   "dependencies": {
-    "@cwcss/crosswind": "^0.2.6",
+    "@cwcss/crosswind": "^0.2.19",
     "@stacksjs/bun-queue": "workspace:*",
-    "@stacksjs/stx": "^0.2.82"
+    "@stacksjs/stx": "^0.2.1030"
   }
 }

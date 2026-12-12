@@ -43,8 +43,8 @@
     "dist"
   ],
   "dependencies": {
-    "@stacksjs/clapp": "^0.2.10",
-    "bunfig": "^0.15.18"
+    "@stacksjs/clapp": "^0.2.17",
+    "bunfig": "^0.15.21"
   },
   "scripts": {
     "build": "bun --bun build.ts && bun run compile",
