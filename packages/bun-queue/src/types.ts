@@ -33,11 +33,11 @@ export interface JobDeduplicationOptions {
   replace?: boolean
 }
 
-export interface QueueHooks<T = any> {
+export interface QueueHooks<T = unknown, R = unknown> {
   onBeforeAdd?: (ctx: { queue: string, data: T, options: JobOptions, trace?: TraceContext }) => void | Promise<void>
-  onBeforeProcess?: (ctx: { job: any, queue: string, trace?: TraceContext }) => void | Promise<void>
-  onAfterProcess?: (ctx: { job: any, queue: string, result: any, durationMs: number, trace?: TraceContext }) => void | Promise<void>
-  onError?: (ctx: { job: any, queue: string, error: Error, durationMs: number, trace?: TraceContext }) => void | Promise<void>
+  onBeforeProcess?: (ctx: { job: Job<T>, queue: string, trace?: TraceContext }) => void | Promise<void>
+  onAfterProcess?: (ctx: { job: Job<T>, queue: string, result: R, durationMs: number, trace?: TraceContext }) => void | Promise<void>
+  onError?: (ctx: { job: Job<T>, queue: string, error: Error, durationMs: number, trace?: TraceContext }) => void | Promise<void>
 }
 
 export interface QueueConfig {
@@ -107,7 +107,7 @@ export interface QueueConfig {
   /** Backpressure strategy when `maxQueueSize` is reached: `'reject'` (default) or `'dropOldest'`. */
   overflowPolicy?: QueueOverflowPolicy
   /** OpenTelemetry-friendly lifecycle hooks for tracing, metrics, and auditing. */
-  hooks?: QueueHooks<any>
+  hooks?: QueueHooks<any, unknown>
   horizontalScaling?: {
     enabled?: boolean
     instanceId?: string
