@@ -1,3 +1,68 @@
+[Compare changes](https://github.com/stacksjs/bun-queue/compare/v0.1.10...v0.1.11)
+
+## ✨ Features
+
+- **core**: add Symbol.asyncDispose, TTL deduplication, job TTL, cancelJob, maxQueueSize, OTel hooks, and FlowProducer ([7651ba2](https://github.com/stacksjs/bun-queue/commit/7651ba2)) _(by Chris)_
+- **devtools**: upgrade realtime WS reconnect, flicker-free stores, live pages, job editor/logs, and WCAG AA ([8fb5856](https://github.com/stacksjs/bun-queue/commit/8fb5856)) _(by Chris)_
+- **devtools**: upgrade realtime UI, add queue/DLQ/cron/bulk controls, and fix mobile/a11y bugs ([bce7966](https://github.com/stacksjs/bun-queue/commit/bce7966)) _(by Chris)_
+- **bun-queue**: upgrade core queue, worker throughput, native priority, AbortSignal, and locks ([65f763c](https://github.com/stacksjs/bun-queue/commit/65f763c)) _(by Chris)_
+- **bun-queue**: bundle EVALSHA Lua scripts and implement real memory/database drivers ([830cc9a](https://github.com/stacksjs/bun-queue/commit/830cc9a)) _(by Chris)_
+- **bun-queue**: add first-class dragonfly and valkey driver support ([47eb372](https://github.com/stacksjs/bun-queue/commit/47eb372)) _(by Chris)_
+
+## 🐛 Bug Fixes
+
+- **types**: narrow QueueHooks job and result generics ([51c4645](https://github.com/stacksjs/bun-queue/commit/51c4645)) _(by Chris Breuer)_
+- **devtools**: fix cron/workers APIs, add logs/data/trigger/healthz/prometheus, and optimize pagination & SSR caching ([8259830](https://github.com/stacksjs/bun-queue/commit/8259830)) _(by Chris)_
+- **cli**: harden failed jobs, DLQ, batch processor, services, and CLI prefix separation ([fc1dac8](https://github.com/stacksjs/bun-queue/commit/fc1dac8)) _(by Chris)_
+- **workers**: harden QueueWorker, JobBase, JobProcessor, Middleware, QueueManager, Logger, and config ([58b9ff2](https://github.com/stacksjs/bun-queue/commit/58b9ff2)) _(by Chris)_
+- **api**: cross-process Bus.batch + withConcurrency, ShouldBeUnique lock, pre-claim QueueGroup, and dispatchChain ([2379bfd](https://github.com/stacksjs/bun-queue/commit/2379bfd)) _(by Chris)_
+- **scheduling**: handle DST fall-back, weekday wrap-around, cron persistence, and leader fencing ([4b9a9d7](https://github.com/stacksjs/bun-queue/commit/4b9a9d7)) _(by Chris)_
+- **core**: preserve priority transitions, atomic fencing, pending-deps, and worker lease safety ([c5dff5f](https://github.com/stacksjs/bun-queue/commit/c5dff5f)) _(by Chris)_
+- **core**: atomic startJob/drainBatch, error propagation, and SQLite/Memory driver fixes ([a7d7df3](https://github.com/stacksjs/bun-queue/commit/a7d7df3)) _(by Chris)_
+- **devtools**: harden server security, request limits, WS tokens, and CSP ([499748a](https://github.com/stacksjs/bun-queue/commit/499748a)) _(by Chris)_
+- **devtools**: unify single-port HTTP+WS server, enforce WS/CSRF/headers security, and upgrade APIs ([b665470](https://github.com/stacksjs/bun-queue/commit/b665470)) _(by Chris)_
+- **bun-queue**: harden events, cron, leader election, coordinator, DLQ, groups, batch, cleanup, and metrics ([e4bd8ec](https://github.com/stacksjs/bun-queue/commit/e4bd8ec)) _(by Chris)_
+- **devtools**: repair broken templates, fix XSS and chart/D3 leaks, remove dead duplicates ([bbf90c2](https://github.com/stacksjs/bun-queue/commit/bbf90c2)) _(by Chris)_
+- **devtools**: enforce auth/CSRF, fix 14 TS errors, wire real Redis APIs, and harden CLI ([fb084de](https://github.com/stacksjs/bun-queue/commit/fb084de)) _(by Chris)_
+- **bun-queue**: fix core queue ordering, atomicity, retries, priority, stalled recovery, and locks ([6eb7507](https://github.com/stacksjs/bun-queue/commit/6eb7507)) _(by Chris)_
+- **bun-queue**: overhaul scheduling, leader election, coordination, DLQ, groups, metrics, and events ([b142aca](https://github.com/stacksjs/bun-queue/commit/b142aca)) _(by Chris)_
+
+## ⚡ Performance Improvements
+
+- add benchmark suite, optimize worker microtask wake, fix failed-dep race, and repair all examples ([2e24eef](https://github.com/stacksjs/bun-queue/commit/2e24eef)) _(by Chris)_
+- **bun-queue**: optimize memory and SQLite drivers and harden Lua script fencing ([d6e1530](https://github.com/stacksjs/bun-queue/commit/d6e1530)) _(by Chris)_
+
+## ♻️ Code Refactoring
+
+- **bun-queue**: harden high-level API, Bus.batch, middleware, QueueWorker, failed jobs, and CLI ([d1918d0](https://github.com/stacksjs/bun-queue/commit/d1918d0)) _(by Chris)_
+- **bun-queue**: streamline high-level API, registry, middleware, workers, failed jobs, and CLI ([a4508e8](https://github.com/stacksjs/bun-queue/commit/a4508e8)) _(by Chris)_
+
+## 📝 Documentation
+
+- overhaul API reference, guide accuracy, drivers, and internal links ([403332a](https://github.com/stacksjs/bun-queue/commit/403332a)) _(by Chris)_
+- fix BunPress navigation, deduplicate guides, and document new drivers, CLI, and dashboard ([49ca628](https://github.com/stacksjs/bun-queue/commit/49ca628)) _(by Chris)_
+- repair truncated docs, update package imports, add DLQ example, and fix lint warnings ([435005e](https://github.com/stacksjs/bun-queue/commit/435005e)) _(by Chris)_
+
+## 💄 Styles
+
+- **devtools**: sort Tailwind classes and clean stray config declaration on build ([888c56f](https://github.com/stacksjs/bun-queue/commit/888c56f)) _(by Chris)_
+
+## ✅ Tests
+
+- add comprehensive suites for CLI, SQLite persistence, Lua parity, middleware, core features, and live dashboard HTTP+WS ([06bdddd](https://github.com/stacksjs/bun-queue/commit/06bdddd)) _(by Chris)_
+- add comprehensive unit and integration suites for bun-queue and devtools ([133ad04](https://github.com/stacksjs/bun-queue/commit/133ad04)) _(by Chris)_
+
+## 🔧 Chores
+
+- **build**: fix packaging, scripts.d.ts emit, benchmarks, live-Redis tests, and CI/CD ([bb394cf](https://github.com/stacksjs/bun-queue/commit/bb394cf)) _(by Chris)_
+- upgrade build splitting, packaging, devtools tsconfig, and CI matrix ([8c45915](https://github.com/stacksjs/bun-queue/commit/8c45915)) _(by Chris)_
+- fix packaging dependencies, CLI build, CI checks, and remove renovate.json ([19ebe7c](https://github.com/stacksjs/bun-queue/commit/19ebe7c)) _(by Chris)_
+
+## Contributors
+
+- _Chris_
+- _Chris Breuer_
+
 [Compare changes](https://github.com/stacksjs/bun-queue/compare/v0.1.9...v0.1.10)
 
 ## 🐛 Bug Fixes

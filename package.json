@@ -1,7 +1,7 @@
 {
   "name": "@stacksjs/bun-queue",
   "type": "module",
-  "version": "0.1.10",
+  "version": "0.1.11",
   "private": true,
   "engines": {
     "bun": ">=1.2.0"

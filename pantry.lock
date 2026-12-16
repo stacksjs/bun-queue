@@ -12,11 +12,11 @@
     },
     "packages/bun-queue": {
       "name": "@stacksjs/bun-queue",
-      "version": "0.1.10"
+      "version": "0.1.11"
     },
     "packages/devtools": {
       "name": "@stacksjs/bun-queue-dashboard",
-      "version": "0.1.10",
+      "version": "0.1.11",
       "dependencies": {
         "@cwcss/crosswind": "^0.1.6",
         "@stacksjs/bun-queue": "workspace:*",
