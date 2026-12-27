@@ -244,6 +244,15 @@ export class Queue<T = any> {
       this.initializationError = null
       await scriptLoader.load(this.redisClient)
       if (this.closed) return
+      const adoptedPause = await scriptLoader.execCommand(
+        this.redisClient,
+        'adoptLegacyPause',
+        [this.getKey('paused'), this.getKey('meta:paused')],
+      )
+      if (Number(adoptedPause) === 1) {
+        this.logger.info(`Queue ${this.name} stays paused: carried over the pause flag of an older bun-queue`)
+      }
+      if (this.closed) return
       if (this.stalledChecker) {
         this.stalledChecker.start()
         this.logger.debug(`Stalled job checker started for queue ${this.name}`)
@@ -1053,6 +1062,7 @@ export class Queue<T = any> {
    * Returns `null` only when the job hash does not exist; propagates Redis/transport errors.
    */
   async getJob(jobId: string): Promise<Job<T> | null> {
+    await this.initialization
     try {
       const jobKey = this.getJobKey(jobId)
       const raw = await this.redisClient.send('HGETALL', [jobKey])
@@ -1108,6 +1118,7 @@ export class Queue<T = any> {
    * Check whether the queue is currently paused.
    */
   async isPaused(): Promise<boolean> {
+    await this.initialization
     const exists = await this.redisClient.exists(this.getKey('meta:paused'))
     return Boolean(exists)
   }
@@ -1183,6 +1194,7 @@ export class Queue<T = any> {
    * For `'waiting'`, merges prioritized jobs (highest priority first) ahead of standard FIFO waiting jobs.
    */
   async getJobs(status: JobStatus, start = 0, end = -1): Promise<Job<T>[]> {
+    await this.initialization
     try {
       let jobIds: string[] = []
 
@@ -1259,6 +1271,7 @@ export class Queue<T = any> {
    * (use `isPaused()` to check the queue-level pause flag).
    */
   async getJobCounts(): Promise<Record<JobStatus, number>> {
+    await this.initialization
     try {
       const [waiting, prioritized, active, completed, failed, delayed, pausedList] = await Promise.all([
         this.redisClient.send('LLEN', [this.getKey('waiting')]),

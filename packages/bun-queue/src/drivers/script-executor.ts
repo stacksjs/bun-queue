@@ -9,6 +9,7 @@ export interface SyncRedisOps {
   set: (key: string, value: string, opts?: { nx?: boolean, px?: number, ex?: number }) => 'OK' | null
   del: (...keys: string[]) => number
   exists: (key: string) => number
+  type: (key: string) => 'string' | 'hash' | 'list' | 'set' | 'zset' | 'none'
   incr: (key: string) => number
   expire: (key: string, seconds: number) => number
   pexpire: (key: string, ms: number) => number
@@ -949,6 +950,14 @@ export function executeBundledScriptSync(
         }
       }
       return []
+    }
+
+    case 'adoptLegacyPause': {
+      const [pausedKey, pauseFlagKey] = keys
+      if (ops.type(pausedKey) !== 'string') return 0
+      ops.del(pausedKey)
+      ops.set(pauseFlagKey, '1')
+      return 1
     }
 
     case 'dedupAcquire': {

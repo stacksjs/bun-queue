@@ -222,12 +222,27 @@ export class Worker<T = any> {
   }
 
   /**
+   * Wait for the queue's startup before claiming from it, as that is what makes
+   * a pause left by an older bun-queue count. False once the queue is closed.
+   */
+  private async queueReady(): Promise<boolean> {
+    try {
+      await this.queue.ensureReady()
+      return true
+    }
+    catch (err) {
+      if (this.queue.isClosed()) return false
+      throw err
+    }
+  }
+
+  /**
    * Atomically promote due delayed jobs AND claim available prioritized/waiting jobs in 1 RTT.
    */
   private async processJobs(): Promise<number> {
     let reserved = 0
     try {
-      if (!this.running) return 0
+      if (!this.running || !(await this.queueReady()) || !this.running) return 0
 
       const availableSlots = this.concurrency - this.processing.size
       if (availableSlots <= 0)

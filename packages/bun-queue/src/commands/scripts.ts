@@ -49,6 +49,7 @@ export type ScriptName =
   | 'busBatchRecordOutcome'
   | 'dedupAcquire'
   | 'checkQueueCapacity'
+  | 'adoptLegacyPause'
 
 const SCRIPTS_MAP: Record<ScriptName, BundledScript> = {
   /**
@@ -1612,6 +1613,27 @@ if ARGV[2] == 'dropOldest' then
   end
 end
 return { 0 }
+`.trim(),
+  },
+
+  /**
+   * Carry over the pause flag of bun-queue 0.1.10 and older. They kept it as a
+   * string under the key that now lists individually paused jobs, where it does
+   * not pause the queue and makes every list command on that key fail.
+   * KEYS[1] = paused
+   * KEYS[2] = meta:paused
+   * Returns: 1 when a flag was carried over, 0 otherwise
+   */
+  adoptLegacyPause: {
+    name: 'adoptLegacyPause',
+    numberOfKeys: 2,
+    lua: `
+if redis.call('TYPE', KEYS[1]).ok ~= 'string' then
+  return 0
+end
+redis.call('DEL', KEYS[1])
+redis.call('SET', KEYS[2], '1')
+return 1
 `.trim(),
   },
 }

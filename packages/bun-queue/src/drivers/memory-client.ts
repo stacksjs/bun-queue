@@ -461,6 +461,8 @@ export class MemoryStore {
 
     exists: (key: string): number => (this.getEntry(key) !== undefined ? 1 : 0),
 
+    type: key => this.getEntry(key)?.type ?? 'none',
+
     incr: (key: string): number => {
       this.maybeReapExpired()
       const current = this.readType<string>(key, 'string')

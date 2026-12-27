@@ -252,6 +252,8 @@ export class DatabaseRedisClient implements LocalScriptExecutor {
 
     exists: (key: string): number => (this.getRow(key, true) !== null ? 1 : 0),
 
+    type: key => this.getRow(key, true)?.t ?? 'none',
+
     incr: (key: string): number => {
       const parsed = this.readParsed<string>(key, 'string')
       let num = 0
