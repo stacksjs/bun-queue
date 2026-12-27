@@ -1,3 +1,13 @@
+[Compare changes](https://github.com/stacksjs/bun-queue/compare/v0.1.11...v0.1.12)
+
+## 🐛 Bug Fixes
+
+- **core**: keep a queue paused across the upgrade from 0.1.10 ([6a2863b](https://github.com/stacksjs/bun-queue/commit/6a2863b)) _(by Chris)_
+
+## Contributors
+
+- _Chris_
+
 [Compare changes](https://github.com/stacksjs/bun-queue/compare/v0.1.10...v0.1.11)
 
 ## ✨ Features
