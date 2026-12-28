@@ -467,15 +467,17 @@ const group = new QueueGroup('myapp', redisClient)
 ### Methods
 
 ```typescript
-await group.addQueue(queue: Queue<T>, options?: GroupOptions): Promise<void>
+await group.addQueue(queue: Queue<T>, options: { name: string, limit?: number, maxConcurrency?: number }): Promise<void>
 await group.removeQueue(queueName: string, groupName?: string): Promise<void>
 await group.getAllGroups(): Promise<Group[]>
 await group.getGroup(groupName: string): Promise<Group | null>
-await group.processGroup(groupName: string, handler: (job: Job<T>) => Promise<R>): Promise<void>
+await group.processGroup(groupName: string, handler: (job: Job<T>, queueName: string) => Promise<R>): Promise<void>
 await group.addJobToGroup(groupName: string, data: T): Promise<Job<T>[]>
 await group.closeGroup(groupName: string): Promise<void>
 await group.closeAll(): Promise<void>
 ```
+
+`addJobToGroup()` adds the job to every queue of the group, and throws once more than `limit` (default: 1000) jobs are pending. `processGroup()` takes jobs from the queues in turns, at most `maxConcurrency` (default: 5) at the same time in each process that calls it.
 
 ---
 

@@ -253,11 +253,14 @@ export class Queue<T = any> {
     return this.hooks
   }
 
+  /** Told whenever there may be a job to run, without which workers would only find it a moment later. */
+  readonly workListeners: Set<() => void> = new Set()
+
   /**
-   * Wake the local worker immediately when new work is ready.
+   * Wake the workers in this process immediately when new work is ready.
    */
   wakeWorker(): void {
-    this.worker?.wake()
+    for (const listener of this.workListeners) listener()
   }
 
   private publishEvent(event: string, args: unknown[]): void {

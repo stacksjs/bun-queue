@@ -4,15 +4,9 @@ import { claimJobs, drainRunningJobs, executeJob, untilAborted } from './job-exe
 import { createLogger } from './logger'
 import { toError } from './utils'
 
-export interface WorkerClaimGate {
-  /** Try to synchronously reserve up to `max` execution permits before claiming from Redis. */
-  tryReserve: (max: number) => number
-  /** Release `count` previously reserved permits (default 1). */
-  release: (count?: number) => void
-}
-
 export class Worker<T = any> {
-  queue: Queue<T>
+  /** The queues that jobs are taken from, which can change at any time. */
+  readonly queues: Set<Queue<T>>
   concurrency: number
   handler: (job: Job<T>, signal?: AbortSignal) => Promise<any>
   /** One entry per running handler; a job taken back and claimed again can briefly have two. */
@@ -22,32 +16,30 @@ export class Worker<T = any> {
   private microtaskQueued = false
   private microtaskBurst = 0
   private readonly controllers = new Set<AbortController>()
-  private readonly claimGate?: WorkerClaimGate
   private inFlightPoll: Promise<void> | null = null
   private idleDelayMs = 10
   private readonly minPollDelayMs = 10
   private readonly maxPollDelayMs = 100
   private wakePending = false
+  private readonly onWork = (): void => this.wake()
   private readonly logger = createLogger('worker')
 
+  /** With several queues, they take turns, and `concurrency` is for all of them together. */
   constructor(
-    queue: Queue<T>,
+    queues: Queue<T> | Iterable<Queue<T>>,
     concurrency: number,
     handler: (job: Job<T>, signal?: AbortSignal) => Promise<any>,
-    options?: { claimGate?: WorkerClaimGate },
   ) {
     if (!Number.isFinite(concurrency) || concurrency <= 0) {
       throw new Error('Concurrency must be greater than 0')
     }
-    this.queue = queue
+    this.queues = new Set(Symbol.iterator in queues ? queues : [queues])
     this.concurrency = Math.floor(concurrency)
     this.handler = handler
-    this.claimGate = options?.claimGate
     this.running = false
     this.timer = null
-    if ('getLogLevel' in queue && typeof queue.getLogLevel === 'function') {
-      this.logger.setLevel(queue.getLogLevel())
-    }
+    const [first] = this.queues
+    if (first) this.logger.setLevel(first.getLogLevel())
   }
 
   /**
@@ -57,8 +49,23 @@ export class Worker<T = any> {
     if (this.running)
       return
     this.running = true
+    for (const queue of this.queues) queue.workListeners.add(this.onWork)
     this.idleDelayMs = this.minPollDelayMs
     this.scheduleNextTick(0)
+  }
+
+  addQueue(queue: Queue<T>): void {
+    this.queues.add(queue)
+    if (this.running) queue.workListeners.add(this.onWork)
+    this.wake()
+  }
+
+  /** Take no more jobs from `queue` once this resolves. Those that are running finish. */
+  async removeQueue(queue: Queue<T>): Promise<void> {
+    this.queues.delete(queue)
+    queue.workListeners.delete(this.onWork)
+    // It may be claiming from the queue right now
+    await this.inFlightPoll?.catch(() => {})
   }
 
   /**
@@ -82,6 +89,7 @@ export class Worker<T = any> {
    */
   async stop(timeout = 10000): Promise<void> {
     this.running = false
+    for (const queue of this.queues) queue.workListeners.delete(this.onWork)
     this.wakePending = false
     this.microtaskQueued = false
     this.microtaskBurst = 0
@@ -166,63 +174,47 @@ export class Worker<T = any> {
    * Wait for the queue's startup before claiming from it, as that is what makes
    * a pause left by an older bun-queue count. False once the queue is closed.
    */
-  private async queueReady(): Promise<boolean> {
+  private async queueReady(queue: Queue<T>): Promise<boolean> {
     try {
-      await this.queue.ensureReady()
+      await queue.ensureReady()
       return true
     }
     catch (err) {
-      if (this.queue.isClosed()) return false
+      if (queue.isClosed()) return false
       throw err
     }
   }
 
-  /**
-   * Atomically promote due delayed jobs AND claim available prioritized/waiting jobs in 1 RTT.
-   */
+  /** Fill the free slots with jobs, asking each queue once. Returns how many jobs were started. */
   private async processJobs(): Promise<number> {
-    let reserved = 0
-    try {
-      if (!this.running || !(await this.queueReady()) || !this.running) return 0
-
-      const availableSlots = this.concurrency - this.processing.size
-      if (availableSlots <= 0)
-        return 0
-
-      const claimLimit = this.claimGate ? this.claimGate.tryReserve(availableSlots) : availableSlots
-      if (claimLimit <= 0)
-        return 0
-      reserved = this.claimGate ? claimLimit : 0
-
-      const { ids, leaseToken, claimedAt } = await claimJobs(this.queue, claimLimit)
-      if (reserved > ids.length) {
-        this.claimGate?.release(reserved - ids.length)
+    let started = 0
+    for (const queue of [...this.queues]) {
+      if (!this.running || this.processing.size >= this.concurrency) break
+      try {
+        if (!await this.queueReady(queue) || !this.running || !this.queues.has(queue)) continue
+        const { ids, leaseToken, claimedAt } = await claimJobs(queue, this.concurrency - this.processing.size)
+        for (const jobId of ids) this.launch(queue, jobId, leaseToken, claimedAt)
+        started += ids.length
+        if (ids.length > 0 && this.queues.size > 1 && this.queues.delete(queue)) {
+          // It had its turn
+          this.queues.add(queue)
+        }
       }
-      reserved = 0
-
-      for (const jobId of ids) {
-        this.launch(jobId, leaseToken, claimedAt)
+      catch (err) {
+        this.logger.error(`Error processing jobs: ${toError(err).message}`)
       }
-      return ids.length
     }
-    catch (err) {
-      if (reserved > 0) {
-        this.claimGate?.release(reserved)
-      }
-      this.logger.error(`Error processing jobs: ${toError(err).message}`)
-      return 0
-    }
+    return started
   }
 
-  private launch(jobId: string, leaseToken: string, claimedAt: number): void {
-    const run = executeJob<T>(this.queue, jobId, {
+  private launch(queue: Queue<T>, jobId: string, leaseToken: string, claimedAt: number): void {
+    const run = executeJob<T>(queue, jobId, {
       leaseToken,
       claimedAt,
       logger: this.logger,
       controllers: this.controllers,
       handler: (job, signal) => untilAborted(signal, (async () => this.handler(job, signal))()),
     }).then(() => {
-      this.claimGate?.release(1)
       this.processing.delete(run)
       if (this.running && this.processing.size < this.concurrency) {
         this.wake()

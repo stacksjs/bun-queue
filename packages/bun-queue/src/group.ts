@@ -2,46 +2,15 @@ import type { RedisClient } from 'bun'
 import type { Job } from './job'
 import type { Queue } from './queue'
 import type { Group, GroupOptions, JobOptions } from './types'
-import type { WorkerClaimGate } from './worker'
 import { scriptLoader } from './commands'
 import { createLogger } from './logger'
 import { normalizeHash } from './utils'
 import { Worker } from './worker'
 
-/**
- * Pre-claim concurrency permit pool for QueueGroup: reserves permits BEFORE a worker
- * pops jobs into `active`, preventing false timeouts, cross-node starvation, and
- * non-cancellable shutdown waits.
- */
-class GroupPermitPool implements WorkerClaimGate {
-  private active = 0
-  private readonly workers: Worker<any>[] = []
-
-  constructor(private readonly max: number) {}
-
-  registerWorker(worker: Worker<any>): void {
-    this.workers.push(worker)
-  }
-
-  tryReserve(requested: number): number {
-    const avail = Math.max(0, this.max - this.active)
-    const granted = Math.min(avail, Math.max(0, requested))
-    this.active += granted
-    return granted
-  }
-
-  release(count = 1): void {
-    this.active = Math.max(0, this.active - Math.max(0, count))
-    for (const w of this.workers) {
-      w.wake()
-    }
-  }
-}
-
 export class QueueGroup<T = any> {
   private readonly queues = new Map<string, Queue<T>>()
   private readonly groupQueues = new Map<string, Set<string>>()
-  private readonly activeWorkers = new Map<string, Worker<T>[]>()
+  private readonly activeWorkers = new Map<string, Worker<T>>()
   private readonly redisClient: RedisClient
   private readonly prefix: string
   private readonly clusterHashTags: boolean
@@ -86,6 +55,7 @@ export class QueueGroup<T = any> {
       this.groupQueues.set(groupName, new Set())
     }
     this.groupQueues.get(groupName)!.add(queueName)
+    this.activeWorkers.get(groupName)?.addQueue(queue)
 
     const groupKey = this.getGroupKey(groupName)
     const groupMetaKey = this.getGroupMetaKey(groupName)
@@ -144,6 +114,7 @@ export class QueueGroup<T = any> {
       ))
 
       this.groupQueues.get(gName)?.delete(queueName)
+      if (queue) await this.activeWorkers.get(gName)?.removeQueue(queue)
       if (remaining === 0) {
         this.groupQueues.delete(gName)
         await this.closeGroup(gName)
@@ -194,50 +165,32 @@ export class QueueGroup<T = any> {
   }
 
   /**
-   * Process jobs across all queues in a group with a shared group-wide concurrency cap,
-   * using dedicated Worker instances so stopping a group never destroys shared Queue clients.
+   * Process the jobs of all queues of a group that were added to this instance. The queues take
+   * turns, and this process runs at most `maxConcurrency` of their jobs at the same time.
+   * Queues added to the group later join in.
    */
   async processGroup<R = any>(
     groupName: string,
     handler: (job: Job<T>, queueName: string) => Promise<R>,
   ): Promise<void> {
-    if (this.activeWorkers.has(groupName)) {
-      await this.closeGroup(groupName)
-    }
+    await this.closeGroup(groupName)
 
     const group = await this.getGroup(groupName)
     if (!group) {
       throw new Error(`Group ${groupName} not found`)
     }
 
-    const maxConcurrency = Math.max(1, group.maxConcurrency)
-    const permitPool = new GroupPermitPool(maxConcurrency)
-    const workers: Worker<T>[] = []
-
-    // Each queue worker can burst up to maxConcurrency, bounded strictly by the shared pre-claim permit pool
-    const perQueueConcurrency = maxConcurrency
-
+    const queues: Queue<T>[] = []
     for (const queueName of group.queues) {
       const queue = this.queues.get(queueName)
-      if (!queue) {
-        this.logger.warn(`Queue ${queueName} in group ${groupName} is not registered locally`)
-        continue
-      }
-
-      await queue.ensureReady()
-      const worker = new Worker<T>(
-        queue,
-        perQueueConcurrency,
-        async job => handler(job, queueName),
-        { claimGate: permitPool },
-      )
-      permitPool.registerWorker(worker)
-      worker.start()
-      workers.push(worker)
+      if (queue) queues.push(queue)
+      else this.logger.warn(`Queue ${queueName} in group ${groupName} is not registered locally`)
     }
 
-    this.activeWorkers.set(groupName, workers)
-    this.logger.info(`Started processing group ${groupName} with shared maxConcurrency ${maxConcurrency}`)
+    const worker = new Worker<T>(queues, Math.max(1, group.maxConcurrency), async job => handler(job, job.queue.name))
+    this.activeWorkers.set(groupName, worker)
+    worker.start()
+    this.logger.info(`Started processing group ${groupName} with maxConcurrency ${worker.concurrency}`)
   }
 
   /**
@@ -267,15 +220,14 @@ export class QueueGroup<T = any> {
   }
 
   /**
-   * Stop only this group's workers without closing shared member Queues or Redis clients.
+   * Stop only this group's worker without closing shared member Queues or Redis clients.
    */
   async closeGroup(groupName: string): Promise<void> {
-    const workers = this.activeWorkers.get(groupName)
-    if (!workers) return
+    const worker = this.activeWorkers.get(groupName)
+    if (!worker) return
     this.activeWorkers.delete(groupName)
-
-    await Promise.allSettled(workers.map(w => w.stop()))
-    this.logger.info(`Closed workers for group ${groupName}`)
+    await worker.stop()
+    this.logger.info(`Closed worker of group ${groupName}`)
   }
 
   /**
@@ -302,5 +254,9 @@ export class QueueGroup<T = any> {
 
   private getGroupMetaKey(groupName: string): string {
     return `${this.getKeyBase()}:group:${groupName}:meta`
+  }
+
+  async [Symbol.asyncDispose](): Promise<void> {
+    await this.closeAll()
   }
 }
