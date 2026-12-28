@@ -168,8 +168,9 @@ export interface QueueConnectionConfig extends QueueConfig {
 
 export type { RedisClient }
 
-export type JobStatus = 'waiting' | 'active' | 'completed' | 'failed' | 'delayed' | 'paused'
-export type JobState = JobStatus | 'dependency-wait' | 'unknown'
+/** `blocked` jobs wait for the jobs in their `dependsOn`. */
+export type JobStatus = 'waiting' | 'active' | 'completed' | 'failed' | 'delayed' | 'paused' | 'blocked'
+export type JobState = JobStatus | 'unknown'
 
 /**
  * Retry backoff, in milliseconds.

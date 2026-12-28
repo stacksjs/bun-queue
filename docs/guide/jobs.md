@@ -157,6 +157,7 @@ const activeJobs = await queue.getJobs('active')
 const completedJobs = await queue.getJobs('completed')
 const failedJobs = await queue.getJobs('failed')
 const delayedJobs = await queue.getJobs('delayed')
+const blockedJobs = await queue.getJobs('blocked') // waiting for the jobs in their `dependsOn`
 ```
 
 ### Get Job Counts
@@ -164,7 +165,7 @@ const delayedJobs = await queue.getJobs('delayed')
 ```typescript
 const counts = await queue.getJobCounts()
 console.log(counts)
-// { waiting: 5, active: 2, completed: 10, failed: 1, delayed: 3, paused: 0 }
+// { waiting: 5, active: 2, completed: 10, failed: 1, delayed: 3, paused: 0, blocked: 0 }
 ```
 
 ### Retry Failed Jobs

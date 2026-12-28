@@ -18,7 +18,7 @@ import {
 } from '../src'
 
 const VALID_DRIVERS = new Set<QueueDriverName>(['redis', 'dragonfly', 'valkey', 'memory', 'database'])
-const VALID_STATUSES = new Set<JobStatus>(['waiting', 'active', 'completed', 'failed', 'delayed', 'paused'])
+const VALID_STATUSES = new Set<JobStatus>(['waiting', 'active', 'completed', 'failed', 'delayed', 'paused', 'blocked'])
 const VALID_STRATEGIES = new Set<QueueSchedulingStrategy>(['weighted', 'round-robin', 'priority'])
 const VALID_LOG_FORMATS = new Set<LogFormat>(['text', 'json'])
 
@@ -400,7 +400,7 @@ cli
 
 cli
   .command('jobs <queue>', 'List jobs in a queue by status')
-  .option('--status <status>', 'Job status (waiting, active, completed, failed, delayed, paused)', { default: 'waiting' })
+  .option('--status <status>', 'Job status (waiting, active, completed, failed, delayed, paused, blocked)', { default: 'waiting' })
   .option('--limit <count>', 'Maximum jobs to display', { default: 25 })
   .option('--driver <driver>', 'Queue driver')
   .option('--url <url>', 'Backend connection URL')

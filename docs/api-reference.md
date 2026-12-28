@@ -687,7 +687,7 @@ queue.events.on('jobRepublishedFromDeadLetter', (jobId, originalQueue) => {})
 ### JobStatus
 
 ```typescript
-type JobStatus = 'waiting' | 'active' | 'completed' | 'failed' | 'delayed' | 'paused'
+type JobStatus = 'waiting' | 'active' | 'completed' | 'failed' | 'delayed' | 'paused' | 'blocked'
 ```
 
 ### JobState

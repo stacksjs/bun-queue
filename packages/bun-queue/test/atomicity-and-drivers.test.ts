@@ -341,7 +341,7 @@ describe('Core Queue Atomicity & Storage Driver Correctness', () => {
     await Bun.sleep(100)
     // p1 failed & deleted by removeOnFail:true, p2 succeeded — child MUST NOT have unblocked!
     expect(ran.sort()).toEqual(['p1', 'p2'])
-    expect(await child.getState()).toBe('dependency-wait')
+    expect(await child.getState()).toBe('blocked')
 
     // waitUntilFinished rejects cleanly when queue closes
     const waitPromise = child.waitUntilFinished(5000, 50)

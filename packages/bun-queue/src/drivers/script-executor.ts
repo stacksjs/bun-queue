@@ -1040,7 +1040,7 @@ export function executeBundledScriptSync(
       if (ops.lpos(waitingKey, id) !== null || ops.zscore(prioritizedKey, id) !== null) return 'waiting'
       if (ops.zscore(delayedKey, id) !== null) return 'delayed'
       if (ops.lpos(pausedKey, id) !== null) return 'paused'
-      if (ops.sismember(depWaitKey, id) === 1) return 'dependency-wait'
+      if (ops.sismember(depWaitKey, id) === 1) return 'blocked'
       if (ops.lpos(completedKey, id) !== null) return 'completed'
       if (ops.lpos(failedKey, id) !== null) return 'failed'
       return 'unknown'

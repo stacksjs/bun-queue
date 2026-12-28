@@ -33,7 +33,7 @@ describeBackends('dependencies', ({ config, queue }) => {
   it('still wait for a job that was never seen, until it is added and done', async () => {
     const q = queue('unknown')
     const child = await q.add('child', { dependsOn: 'later' })
-    expect(await child.getState()).toBe('dependency-wait')
+    expect(await child.getState()).toBe('blocked')
     await q.add('parent', { jobId: 'later' })
     const order: string[] = []
     q.process(1, async job => void order.push(job.data))
@@ -55,9 +55,26 @@ describeBackends('dependencies', ({ config, queue }) => {
     // Another job of the same id is another job
     const twin = await b.add('twin', { jobId: 'twin' })
     const own = await b.add('own', { dependsOn: [twin.id, { id: parent.id, queue: a }] })
-    expect(await own.getState()).toBe('dependency-wait')
+    expect(await own.getState()).toBe('blocked')
     await b.removeJob(own.id)
     expect(await b.redisClient.send('EXISTS', [`${b.getJobKey(twin.id)}:dependents`])).toBe(0)
+  })
+
+  it('keep a job in the "blocked" state', async () => {
+    const q = queue('blocked')
+    const parent = await q.add('parent')
+    const children = await Promise.all([1, 2, 3].map(n => q.add(n, { dependsOn: parent.id })))
+    const ids = children.map(child => child.id).sort()
+    expect(await q.getJobCounts()).toMatchObject({ waiting: 1, blocked: 3 })
+    expect((await q.getJobs('blocked', 0, 1)).map(job => job.id)).toEqual(ids.slice(0, 2))
+    expect((await q.getJobs('blocked', 2)).map(job => job.id)).toEqual(ids.slice(2))
+    expect(await q.clean(60_000, 'blocked')).toEqual([])
+    expect((await q.clean(0, 'blocked')).sort()).toEqual(ids)
+    expect(await q.getJobCounts()).toMatchObject({ waiting: 1, blocked: 0 })
+
+    await q.add('again', { dependsOn: parent.id })
+    await q.drain()
+    expect(await q.getJobCounts()).toMatchObject({ waiting: 0, blocked: 0 })
   })
 
   it('refuse a queue on another server', async () => {
@@ -87,7 +104,7 @@ describeBackends('dependencies', ({ config, queue }) => {
     expect(ran).toEqual(['ignores'])
     expect(failed.sort()).toEqual([fails.id, late.id].sort())
     expect((await b.getJob(ignores.id))!.finishedOn).toBeDefined()
-    expect(await waits.getState()).toBe('dependency-wait')
+    expect(await waits.getState()).toBe('blocked')
 
     // The parent succeeds on another try
     await a.retryJob(parent.id)
@@ -102,7 +119,7 @@ describeBackends('dependencies', ({ config, queue }) => {
     // The process died right after finishing the parent
     await q.redisClient.send('DEL', [`${q.getJobKey(parent.id)}:dependents`])
     await finish(q)
-    expect(await child.getState()).toBe('dependency-wait')
+    expect(await child.getState()).toBe('blocked')
     await reconcileDependencies(q)
     await waitFor(async () => (await child.getState()) === 'completed')
   })

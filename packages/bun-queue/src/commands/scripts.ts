@@ -1676,7 +1676,7 @@ if redis.call('LPOS', KEYS[5], id) then
   return 'paused'
 end
 if redis.call('SISMEMBER', KEYS[6], id) == 1 then
-  return 'dependency-wait'
+  return 'blocked'
 end
 if redis.call('LPOS', KEYS[7], id) then
   return 'completed'

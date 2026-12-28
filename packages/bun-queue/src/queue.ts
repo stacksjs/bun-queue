@@ -98,6 +98,8 @@ const QUEUE_KEYS = new Set([
 /** Keys that describe how a queue runs rather than what it holds; `empty()` keeps them. */
 const OPERATIONAL_KEYS = new Set(['coordinator', 'leader', 'limit', 'limit-starts', 'lock', 'meta'])
 
+const JOB_STATUSES: JobStatus[] = ['waiting', 'active', 'delayed', 'paused', 'blocked', 'completed', 'failed']
+
 /** Outcomes of the `addJob` script. */
 const ADD_ID_TAKEN = 0
 const ADD_DUPLICATE = 2
@@ -1300,6 +1302,11 @@ export class Queue<T = any> {
         }
         jobIds = (await Promise.all(parts)).flat()
       }
+      else if (status === 'blocked') {
+        // A set has no order; sorting keeps pages from overlapping
+        const ids = await this.redisClient.send('SMEMBERS', [this.getKey('dependency-wait')]) as string[] | null
+        jobIds = (ids ?? []).sort().slice(start, end === -1 ? undefined : end + 1)
+      }
       else {
         const jobs = await this.redisClient.send('LRANGE', [
           this.getKey(status),
@@ -1338,7 +1345,7 @@ export class Queue<T = any> {
   async getJobCounts(): Promise<Record<JobStatus, number>> {
     await this.initialization
     try {
-      const [waiting, prioritized, active, completed, failed, delayed, pausedList] = await Promise.all([
+      const [waiting, prioritized, active, completed, failed, delayed, pausedList, blocked] = await Promise.all([
         this.redisClient.send('LLEN', [this.getKey('waiting')]),
         this.redisClient.send('ZCARD', [this.getKey('prioritized')]),
         this.redisClient.send('LLEN', [this.getKey('active')]),
@@ -1346,6 +1353,7 @@ export class Queue<T = any> {
         this.redisClient.send('LLEN', [this.getKey('failed')]),
         this.redisClient.send('ZCARD', [this.getKey('delayed')]),
         this.redisClient.send('LLEN', [this.getKey('paused')]),
+        this.redisClient.send('SCARD', [this.getKey('dependency-wait')]),
       ])
 
       return {
@@ -1355,6 +1363,7 @@ export class Queue<T = any> {
         failed: Number(failed) || 0,
         delayed: Number(delayed) || 0,
         paused: Number(pausedList) || 0,
+        blocked: Number(blocked) || 0,
       }
     }
     catch (err) {
@@ -1364,11 +1373,13 @@ export class Queue<T = any> {
   }
 
   /**
-   * Atomically remove pending (waiting, prioritized, and optionally delayed) jobs in bounded
-   * batches without deleting active jobs' hashes or orphaning concurrently enqueued jobs.
+   * Remove the jobs that have not started: waiting, blocked and, unless `includeDelayed` is
+   * false, delayed ones. Works in batches, so that other clients are not held up.
    */
   async drain(includeDelayed = true): Promise<void> {
     await this.ensureReady()
+    // First, or finishing jobs would keep moving them into the waiting list
+    await this.clean(0, 'blocked')
     const batchSize = 200
     while (true) {
       const popped = await scriptLoader.execCommand(
@@ -1403,7 +1414,9 @@ export class Queue<T = any> {
       this.redisClient.send(command, [this.getKey(group), '0', '-1'])
     const ids = status === 'waiting'
       ? (await Promise.all([all('ZRANGE', 'prioritized'), all('LRANGE', 'waiting')])).flat()
-      : await all(status === 'delayed' ? 'ZRANGE' : 'LRANGE', status)
+      : status === 'blocked'
+        ? await this.redisClient.send('SMEMBERS', [this.getKey('dependency-wait')]) as string[]
+        : await all(status === 'delayed' ? 'ZRANGE' : 'LRANGE', status)
 
     const cutoff = Date.now() - graceMs
     const finished = status === 'completed' || status === 'failed'
@@ -1868,16 +1881,7 @@ export class Queue<T = any> {
       pending: number
     }
   }> {
-    const [waiting, active, delayed, paused, completed, failed] = await Promise.all([
-      this.getJobs('waiting'),
-      this.getJobs('active'),
-      this.getJobs('delayed'),
-      this.getJobs('paused'),
-      this.getJobs('completed'),
-      this.getJobs('failed'),
-    ])
-
-    const allJobs = [...waiting, ...active, ...delayed, ...paused, ...completed, ...failed]
+    const allJobs = (await Promise.all(JOB_STATUSES.map(status => this.getJobs(status)))).flat()
     const jobClasses = allJobs.filter(job => this.isJobClass(job.data))
 
     const byClass: Record<string, { total: number, completed: number, failed: number, pending: number }> = {}
@@ -1930,16 +1934,7 @@ export class Queue<T = any> {
   }
 
   async clearJobClasses(): Promise<void> {
-    const [waiting, active, delayed, paused, completed, failed] = await Promise.all([
-      this.getJobs('waiting'),
-      this.getJobs('active'),
-      this.getJobs('delayed'),
-      this.getJobs('paused'),
-      this.getJobs('completed'),
-      this.getJobs('failed'),
-    ])
-
-    const allJobs = [...waiting, ...active, ...delayed, ...paused, ...completed, ...failed]
+    const allJobs = (await Promise.all(JOB_STATUSES.map(status => this.getJobs(status)))).flat()
     const jobClassIds = allJobs
       .filter(job => this.isJobClass(job.data))
       .map(job => job.id)

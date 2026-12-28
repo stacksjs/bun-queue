@@ -42,7 +42,7 @@ describe('Core Queue, Worker, Cron, Metrics & Coordinator Enhancements', () => {
     expect(bulk.length).toBe(2)
 
     expect(await bulk[0].getState()).toBe('waiting')
-    expect(await bulk[1].getState()).toBe('dependency-wait')
+    expect(await bulk[1].getState()).toBe('blocked')
 
     // updateData + job logs
     await bulk[0].updateData({ step: 'first-updated', val: 15 })

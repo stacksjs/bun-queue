@@ -256,7 +256,7 @@ export class QueueGroup<T = any> {
     const countsList = await Promise.all(targetQueues.map(q => q.getJobCounts()))
     let pendingJobs = 0
     for (const counts of countsList) {
-      pendingJobs += counts.waiting + counts.active + counts.delayed
+      pendingJobs += counts.waiting + counts.active + counts.delayed + counts.blocked
     }
 
     if (pendingJobs + targetQueues.length > group.limit) {
