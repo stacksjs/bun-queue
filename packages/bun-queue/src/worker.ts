@@ -117,13 +117,11 @@ export class Worker<T = any> {
       return
     }
     this.microtaskBurst = 0
+    // Keeps the process alive: the local drivers have no open socket to do so
     this.timer = setTimeout(() => {
       this.timer = null
       void this.runTick()
     }, delayMs)
-    if (typeof this.timer.unref === 'function') {
-      this.timer.unref()
-    }
   }
 
   private async runTick(): Promise<void> {

@@ -113,9 +113,7 @@ async function persist<R>(leaseMs: number, logger: Logger, write: () => Promise<
     catch (err) {
       if (Date.now() + delay >= deadline) throw err
       logger.warn(`Redis write failed, trying again in ${delay}ms: ${toError(err).message}`)
-      await new Promise<void>((resolve) => {
-        setTimeout(resolve, delay).unref?.()
-      })
+      await Bun.sleep(delay)
     }
   }
 }
@@ -381,6 +379,5 @@ function startHeartbeat(job: Job<any>, controller: AbortController, logger: Logg
       inFlight = false
     })
   }, Math.max(10, Math.floor(job.leaseDuration / 3)))
-  timer.unref?.()
   return () => clearInterval(timer)
 }
