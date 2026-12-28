@@ -343,14 +343,10 @@ export class DeadLetterQueue<T = any> {
    * Republish up to `limit` (or all) jobs currently in the dead letter queue.
    */
   async republishAll(options: RepublishOptions & { limit?: number } = {}): Promise<{ republished: number, failed: number }> {
-    const end = options.limit && options.limit > 0 ? options.limit - 1 : -1
-    const jobIds = await this.originalQueue.redisClient.send('LRANGE', [
-      this.getListKey(),
-      '0',
-      end.toString(),
-    ]) as string[]
-    if (!jobIds || jobIds.length === 0) return { republished: 0, failed: 0 }
-    return this.republishBatch(jobIds, options)
+    // New ones are added in front
+    const start = options.limit && options.limit > 0 ? -options.limit : 0
+    const jobIds = await this.originalQueue.redisClient.send('LRANGE', [this.getListKey(), String(start), '-1']) as string[]
+    return this.republishBatch(jobIds.reverse(), options)
   }
 
   /**

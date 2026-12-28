@@ -16,4 +16,16 @@ describeBackends('dead letters', ({ queue }) => {
       expect((await q.getJobCounts()).waiting).toBe(0)
     }
   })
+
+  it('are republished oldest first', async () => {
+    const q = queue('order')
+    const dlq = q.getDeadLetterQueue()
+    const jobs = await q.addBulk([1, 2, 3, 4].map(data => ({ data })))
+    for (const job of jobs) await dlq.moveToDeadLetter(job, 'broken')
+    await q.drain()
+
+    expect(await dlq.republishAll({ limit: 3 })).toEqual({ republished: 3, failed: 0 })
+    expect((await q.getJobs('waiting')).map(job => job.data)).toEqual([1, 2, 3])
+    expect((await dlq.getJobs()).map(job => job.data)).toEqual([4])
+  })
 })
