@@ -15,6 +15,7 @@ import {
   QueueManager,
   QueueWorker,
   registerJob,
+  setQueueManager,
 } from '../src'
 
 const VALID_DRIVERS = new Set<QueueDriverName>(['redis', 'dragonfly', 'valkey', 'memory', 'database'])
@@ -170,6 +171,9 @@ cli
       },
     })
 
+    // Jobs that dispatch other jobs do so on the same connection
+    setQueueManager(manager)
+
     const worker = new QueueWorker(manager, {
       connection: connectionName,
       queue: queues || 'default',
@@ -211,7 +215,7 @@ cli
     finally {
       process.off('SIGINT', onSignal)
       process.off('SIGTERM', onSignal)
-      worker.close()
+      await worker.close()
       await manager.close()
     }
   })

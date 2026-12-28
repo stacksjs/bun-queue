@@ -10,7 +10,7 @@ import { FailedJobManager } from '../failed'
 import { claimJobs, drainRunningJobs, executeJob } from '../job-execution'
 import { JobProcessor } from '../job-processor'
 import { createLogger } from '../logger'
-import { getQueueManager } from '../queue-manager'
+import { createWorkerManager, getQueueManager } from '../queue-manager'
 import { generateId, toError } from '../utils'
 
 export type QueueSchedulingStrategy = 'priority' | 'round-robin' | 'weighted'
@@ -89,6 +89,8 @@ function parseWeightedQueues(input: string | string[] | undefined): WeightedQueu
  */
 export class QueueWorker {
   private readonly manager: QueueManager
+  /** Whether the manager was created for this worker, which then closes it. */
+  private readonly ownsManager: boolean
   private readonly failedJobManager: FailedJobManager
   private readonly processor: JobProcessor
   private readonly emitter = new EventEmitter()
@@ -118,9 +120,11 @@ export class QueueWorker {
   constructor(configOrManager?: QueueManagerConfig | QueueManager, options: WorkerOptions = {}) {
     if (configOrManager && 'connection' in configOrManager && typeof configOrManager.connection === 'function') {
       this.manager = configOrManager as QueueManager
+      this.ownsManager = false
     }
     else {
-      this.manager = getQueueManager(configOrManager as QueueManagerConfig | undefined)
+      this.manager = configOrManager ? createWorkerManager(configOrManager as QueueManagerConfig) : getQueueManager()
+      this.ownsManager = Boolean(configOrManager)
     }
 
     const managerCfg = this.manager.getConfig()
@@ -186,11 +190,10 @@ export class QueueWorker {
     this.sleepCancel?.()
   }
 
-  /**
-   * Release the worker's owned `FailedJobManager` client cleanly.
-   */
-  close(): void {
+  /** Close the connections that belong to this worker. */
+  async close(): Promise<void> {
     this.failedJobManager.close()
+    if (this.ownsManager) await this.manager.close()
   }
 
   /**
@@ -301,7 +304,7 @@ export class QueueWorker {
     }
 
     if (options.close) {
-      this.close()
+      await this.close()
     }
   }
 

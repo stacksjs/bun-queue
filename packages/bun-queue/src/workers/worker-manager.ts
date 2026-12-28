@@ -2,19 +2,27 @@ import type { QueueManager } from '../queue-manager'
 import type { QueueManagerConfig } from '../types'
 import type { WorkerOptions, WorkerStats } from './queue-worker'
 import { createLogger } from '../logger'
+import { createWorkerManager } from '../queue-manager'
 import { toError } from '../utils'
 import { QueueWorker } from './queue-worker'
 
 let workerCounter = 0
 
 export class WorkerManager {
-  private readonly workers = new Map<string, { worker: QueueWorker, options: WorkerOptions }>()
+  private readonly workers = new Map<string, { worker: QueueWorker, options: WorkerOptions, finished: Promise<void> }>()
   private readonly monitorTimers = new Set<ReturnType<typeof setInterval>>()
-  private readonly configOrManager?: QueueManagerConfig | QueueManager
+  private readonly config?: QueueManagerConfig
+  /** Shared by all workers. */
+  private manager?: QueueManager
   private readonly logger = createLogger('worker-manager')
 
   constructor(configOrManager?: QueueManagerConfig | QueueManager) {
-    this.configOrManager = configOrManager
+    if (configOrManager && 'connection' in configOrManager && typeof configOrManager.connection === 'function') {
+      this.manager = configOrManager as QueueManager
+    }
+    else {
+      this.config = configOrManager as QueueManagerConfig | undefined
+    }
   }
 
   /**
@@ -26,18 +34,19 @@ export class WorkerManager {
       throw new Error(`Worker "${name}" is already running`)
     }
 
-    const worker = new QueueWorker(this.configOrManager, { ...options, name })
-    this.workers.set(name, { worker, options })
+    if (this.config) this.manager ??= createWorkerManager(this.config)
+    const worker = new QueueWorker(this.manager, { ...options, name })
 
-    worker.work().catch((error) => {
+    const finished = worker.work().catch((error) => {
       this.logger.error(`Worker "${name}" encountered error: ${toError(error).message}`)
-    }).finally(() => {
-      worker.close()
+    }).finally(async () => {
+      await worker.close()
       const entry = this.workers.get(name)
       if (entry?.worker === worker) {
         this.workers.delete(name)
       }
     })
+    this.workers.set(name, { worker, options, finished })
 
     return worker
   }
@@ -63,6 +72,15 @@ export class WorkerManager {
     await Promise.allSettled(
       entries.map(e => e.worker.stop(0, { wait: options.wait, timeout: options.timeout, close: Boolean(options.wait) })),
     )
+
+    // Connections made for the workers of this manager are done with after the last job
+    if (this.config && this.manager) {
+      const manager = this.manager
+      const closed = Promise.allSettled(entries.map(e => e.finished)).then(async () => {
+        if (this.workers.size === 0) await manager.close()
+      })
+      if (options.wait && options.timeout === undefined) await closed
+    }
   }
 
   async restartWorker(name: string): Promise<QueueWorker | null> {
