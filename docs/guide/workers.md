@@ -228,6 +228,11 @@ await worker.stop(10000)
 await worker.stop(0)
 ```
 
+A job still running when the timeout ends is aborted and goes back to the queue without using up
+an attempt, so another worker can run it from the start. Watch `job.signal` (or the handler's
+second argument) and stop working when it aborts: a handler that ignores it may still be running
+while the next worker has already picked the job up.
+
 ### Graceful Shutdown
 
 ```typescript

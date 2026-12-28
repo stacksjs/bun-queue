@@ -67,6 +67,18 @@ export class Job<T = any> {
     this.dependencies = []
   }
 
+  /** How long, in ms, the job stays with its worker without a heartbeat. */
+  get leaseDuration(): number {
+    const lease = Number(this.opts.lease)
+    return lease > 0 ? lease : this.queue.stalledThreshold
+  }
+
+  /** The reason passed to `queue.cancelJob()`, if the job was cancelled. */
+  async getCancelReason(): Promise<string | undefined> {
+    const reason = await this.queue.redisClient.send('HGET', [this.queue.getJobKey(this.id), 'cancelReason'])
+    return reason || undefined
+  }
+
   /**
    * Populate job fields directly from an already-fetched Redis hash.
    */

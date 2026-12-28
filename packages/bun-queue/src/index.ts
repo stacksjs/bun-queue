@@ -37,6 +37,15 @@ export {
 } from './failed'
 export { type FlowJobNode, type FlowJobResult, FlowProducer, type FlowProducerOptions } from './flow-producer'
 export { QueueGroup } from './group'
+export {
+  JobCancelledError,
+  JobExpiredError,
+  JobLeaseLostError,
+  JobTimeoutError,
+  LockContentionError,
+  UnprocessableJobError,
+  WorkerShutdownError,
+} from './errors'
 export { Job } from './job'
 export {
   type Dispatchable,
@@ -166,7 +175,7 @@ export {
   toError,
 } from './utils'
 export { type InstanceInfo, WorkCoordinator, type WorkCoordinatorOptions } from './work-coordinator'
-export { JobCancelledError, JobExpiredError, JobTimeoutError, LockContentionError, Worker } from './worker'
+export { Worker } from './worker'
 export {
   type QueueSchedulingStrategy,
   QueueWorker,

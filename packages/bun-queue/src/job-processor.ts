@@ -1,12 +1,12 @@
 import type { Job } from './job'
 import type { JobContract, JobMiddleware } from './job-base'
 import type { LogLevel } from './types'
-import { JobManualFailError, JobManualReleaseError } from './job-base'
+import { JobManualFailError, JobManualReleaseError, JobTimeoutError, UnprocessableJobError } from './errors'
+import { isFinalFailure, untilAborted } from './job-execution'
 import { getRegisteredHandler, getRegisteredJob, unregisterHandler } from './job-registry'
 import { createLogger } from './logger'
 import { JobMiddlewareStack } from './middleware'
 import { toError } from './utils'
-import { JobTimeoutError } from './worker'
 
 export interface JobProcessorOptions {
   logLevel?: LogLevel
@@ -15,7 +15,6 @@ export interface JobProcessorOptions {
 export interface ProcessExecutionContext {
   maxTries?: number
   workerMiddleware?: JobMiddleware[]
-  abortController?: AbortController
 }
 
 export class JobProcessor {
@@ -42,7 +41,7 @@ export class JobProcessor {
       return this.processNamedHandler(job, jobData, ctx)
     }
 
-    return jobData
+    throw new UnprocessableJobError(job.id)
   }
 
   private isJobClassPayload(data: any): boolean {
@@ -159,9 +158,11 @@ export class JobProcessor {
         return fn.apply(j, args)
       }
 
-      const result = allMiddleware.length > 0
-        ? await new JobMiddlewareStack(jobInstance, allMiddleware).execute(invokeHandler)
-        : await invokeHandler(jobInstance)
+      // Watching the signal here lets `failOnTimeout` and `failed()` see timeouts and cancellations
+      const result = await untilAborted(
+        queueJob.signal,
+        new JobMiddlewareStack(jobInstance, allMiddleware).execute(invokeHandler),
+      )
 
       // Route JobBase.fail() and JobBase.release() through canonical worker failure/retry paths
       const manualFailErr = (jobInstance as any)._manualFailError as Error | undefined
@@ -191,27 +192,16 @@ export class JobProcessor {
 
       this.logger.error(`Job class ${jobData.class} failed: ${error.message}`)
 
-      const maxAttempts = queueJob.opts.attempts ?? jobInstance.tries ?? ctx.maxTries ?? 1
-      const maxExceptions = typeof jobInstance.maxExceptions === 'number' && jobInstance.maxExceptions > 0
-        ? jobInstance.maxExceptions
-        : undefined
-      const isTimeoutTerminal = error instanceof JobTimeoutError && Boolean(jobInstance.failOnTimeout)
-      const isManualFail = error instanceof JobManualFailError
-      const isReleaseError = typeof (error as any)?.releaseAfterSeconds === 'number'
-      const isManualRelease = error instanceof JobManualReleaseError
-      const nextAttempts = queueJob.attemptsMade + 1
-      const exceededMaxExceptions = maxExceptions !== undefined && !isReleaseError && !isManualRelease && nextAttempts >= maxExceptions
-
-      if (isTimeoutTerminal || exceededMaxExceptions) {
+      const isRelease = error instanceof JobManualReleaseError || typeof (error as any).releaseAfterSeconds === 'number'
+      const maxExceptions = Number(jobInstance.maxExceptions)
+      if (
+        (error instanceof JobTimeoutError && jobInstance.failOnTimeout)
+        || (!isRelease && maxExceptions > 0 && queueJob.attemptsMade + 1 >= maxExceptions)
+      ) {
         ;(error as any).isTerminal = true
       }
 
-      const isFinalAttempt = isManualFail
-        || isTimeoutTerminal
-        || exceededMaxExceptions
-        || (nextAttempts >= maxAttempts)
-
-      if (isFinalAttempt && !isReleaseError && typeof jobInstance.failed === 'function') {
+      if (typeof jobInstance.failed === 'function' && isFinalFailure(queueJob, error, jobInstance.tries ?? ctx.maxTries)) {
         try {
           await jobInstance.failed(error)
         }
@@ -236,15 +226,14 @@ export class JobProcessor {
     this.logger.debug(`Processing named handler "${jobData.handlerName}" (job ${queueJob.id})`)
 
     try {
-      const result = await handler(...args)
+      const result = await untilAborted(queueJob.signal, (async () => handler(...args))())
       if (isEphemeral) {
         unregisterHandler(jobData.handlerName)
       }
       return result
     }
     catch (err) {
-      const maxAttempts = queueJob.opts.attempts ?? ctx.maxTries ?? 1
-      if (isEphemeral && (queueJob.attemptsMade + 1) >= maxAttempts) {
+      if (isEphemeral && isFinalFailure(queueJob, toError(err), ctx.maxTries)) {
         unregisterHandler(jobData.handlerName)
       }
       throw err
@@ -252,38 +241,26 @@ export class JobProcessor {
   }
 
   /**
-   * Process a job with an optional properly cleaned-up timeout (aborting `ctx.abortController`
-   * when the timeout fires so handlers observing `job.signal` stop cleanly).
+   * Process a job, aborting `job.signal` when `timeout` ms pass (default: the job's own timeout).
    */
   async processWithTimeout(
     job: Job<any>,
-    timeout?: number,
+    timeout: number | undefined = job.opts.timeout,
     ctx: ProcessExecutionContext = {},
   ): Promise<any> {
-    const actualTimeout = timeout ?? job.opts.timeout
-    if (actualTimeout === undefined || !Number.isFinite(actualTimeout) || actualTimeout <= 0) {
+    if (timeout === undefined || !Number.isFinite(timeout) || timeout <= 0) {
       return this.process(job, ctx)
     }
 
-    let timeoutHandle: ReturnType<typeof setTimeout> | null = null
+    const controller = new AbortController()
+    job.signal = job.signal ? AbortSignal.any([job.signal, controller.signal]) : controller.signal
+    const timer = setTimeout(() => controller.abort(new JobTimeoutError(timeout)), timeout)
+    timer.unref?.()
     try {
-      const timeoutPromise = new Promise<never>((_, reject) => {
-        timeoutHandle = setTimeout(() => {
-          const timeoutErr = new JobTimeoutError(actualTimeout)
-          ctx.abortController?.abort(timeoutErr)
-          reject(timeoutErr)
-        }, actualTimeout)
-        if (typeof timeoutHandle.unref === 'function') {
-          timeoutHandle.unref()
-        }
-      })
-
-      return await Promise.race([this.process(job, ctx), timeoutPromise])
+      return await this.process(job, ctx)
     }
     finally {
-      if (timeoutHandle) {
-        clearTimeout(timeoutHandle)
-      }
+      clearTimeout(timer)
     }
   }
 }

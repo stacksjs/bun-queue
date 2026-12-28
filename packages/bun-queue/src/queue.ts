@@ -13,6 +13,7 @@ import { CronScheduler } from './cron-scheduler'
 import { DeadLetterQueue } from './dead-letter-queue'
 import { DistributedLock } from './distributed-lock'
 import { escapeGlob } from './drivers/glob'
+import { JobCancelledError, LockContentionError } from './errors'
 import { JobEvents } from './events'
 import { Job } from './job'
 import { createJobProcessor } from './job-processor'
@@ -33,7 +34,7 @@ import {
   toError,
 } from './utils'
 import { WorkCoordinator } from './work-coordinator'
-import { JobCancelledError, LockContentionError, Worker } from './worker'
+import { Worker } from './worker'
 
 export function serializeJobContract(
   job: JobContract,
@@ -116,6 +117,8 @@ export class Queue<T = any> {
   private readonly overflowPolicy: QueueOverflowPolicy
   private readonly hooks?: QueueHooks<T>
   private worker: Worker<T> | null = null
+  /** Jobs that workers of this queue instance are running, so cancelling one takes effect at once. */
+  readonly runningJobs: Map<string, AbortController> = new Map()
   private metrics: Metrics | null = null
   private cleanupService: CleanupService | null = null
   private stalledChecker: StalledJobChecker | null = null
@@ -856,7 +859,7 @@ export class Queue<T = any> {
     await this.redisClient.send('HSET', [jobKey, 'cancelled', '1', 'cancelReason', reason])
 
     if (state === 'active') {
-      this.worker?.cancelLocalJob(jobId, reason)
+      this.runningJobs.get(jobId)?.abort(new JobCancelledError(reason))
       return true
     }
 
@@ -1522,10 +1525,8 @@ export class Queue<T = any> {
     }
 
     const lockResource = `job:${jobId}`
-    const duration = Number(job.opts.lease) > 0 ? Number(job.opts.lease) : this.stalledThreshold
-
     const token = await this.lock.acquire(lockResource, {
-      duration,
+      duration: job.leaseDuration,
       retries: 3,
       retryDelay: 100,
     })
@@ -1784,7 +1785,10 @@ export class Queue<T = any> {
   processJobs(concurrency = 1): void {
     this.process(concurrency, async (job) => {
       const dataTimeout = (job.data && typeof job.data === 'object') ? (job.data as any).payload?.timeout ?? (job.data as any).job?.timeout : undefined
-      return this.jobProcessor.processWithTimeout(job, job.opts.timeout ?? dataTimeout)
+      // The worker already applies the job's own timeout
+      return job.opts.timeout || !dataTimeout
+        ? this.jobProcessor.process(job)
+        : this.jobProcessor.processWithTimeout(job, dataTimeout)
     })
 
     this.logger.info(`Started processing jobs on queue ${this.name} with concurrency ${concurrency}`)

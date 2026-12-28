@@ -1,30 +1,9 @@
 import type { Job } from './job'
 import type { BackoffOptions, JobOptions } from './types'
+import { JobTimeoutError } from './errors'
 import { type JobConstructor, registerJob } from './job-registry'
 import { JobMiddlewareStack } from './middleware'
 import { getQueueManager } from './queue-manager'
-import { JobTimeoutError } from './worker'
-
-export class JobManualFailError extends Error {
-  readonly isManualFail = true
-  constructor(cause: Error | string) {
-    super(typeof cause === 'string' ? cause : cause.message)
-    this.name = 'JobManualFailError'
-    if (cause instanceof Error && cause.stack) {
-      this.stack = cause.stack
-    }
-  }
-}
-
-export class JobManualReleaseError extends Error {
-  readonly releaseDelayMs: number
-  readonly countAttempt = true
-  constructor(delayMs: number) {
-    super(`Job released back to queue${delayMs > 0 ? ` for ${delayMs}ms` : ''}`)
-    this.name = 'JobManualReleaseError'
-    this.releaseDelayMs = Math.max(0, delayMs)
-  }
-}
 
 export interface JobMiddleware {
   handle: (job: JobContract, next: () => Promise<any>) => Promise<any>

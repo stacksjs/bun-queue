@@ -1,7 +1,25 @@
+import type { Logger } from './logger'
 import type { LogLevel, QueueEvents } from './types'
 import { EventEmitter } from 'node:events'
 import { createLogger } from './logger'
 import { toError } from './utils'
+
+/**
+ * Call every listener of `event`, logging what listeners throw or reject with instead of
+ * letting it reach the job being processed. `rawListeners()` keeps `once()` working.
+ */
+export function emitSafely(emitter: EventEmitter, event: string, args: unknown[], logger: Logger): void {
+  const report = (err: unknown): void => logger.error(`Error in "${event}" listener: ${toError(err).message}`)
+  for (const listener of emitter.rawListeners(event)) {
+    try {
+      const result: unknown = listener.apply(emitter, args)
+      if (result instanceof Promise) result.catch(report)
+    }
+    catch (err) {
+      report(err)
+    }
+  }
+}
 
 export class JobEvents extends EventEmitter {
   private readonly logger = createLogger('events')
@@ -46,25 +64,8 @@ export class JobEvents extends EventEmitter {
     return super.removeListener(event, listener)
   }
 
-  /**
-   * Safely emit an event using `rawListeners()` so `.once()` wrappers auto-remove
-   * properly, while isolating both sync exceptions and async listener rejections.
-   */
   private safeEmit(event: string, ...args: any[]): void {
-    const listeners = this.rawListeners(event)
-    for (const listener of listeners) {
-      try {
-        const result = (listener as (...a: any[]) => unknown).apply(this, args)
-        if (result && typeof (result as PromiseLike<unknown>).then === 'function') {
-          Promise.resolve(result).catch((err) => {
-            this.logger.error(`Unhandled async error in "${event}" listener on queue ${this.queueName}: ${toError(err).message}`)
-          })
-        }
-      }
-      catch (err) {
-        this.logger.error(`Error in "${event}" listener on queue ${this.queueName}: ${toError(err).message}`)
-      }
-    }
+    emitSafely(this, event, args, this.logger)
   }
 
   emitJobAdded(jobId: string, name: string): void {
