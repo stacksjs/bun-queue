@@ -20,7 +20,6 @@
 
   useHead({ title: 'Dependencies — bun-queue' })
 
-
   const STATUS_COLORS: Record<string, string> = {
     completed: '#10b981',
     active: '#6366f1',
@@ -34,8 +33,8 @@
 
   interface GraphNode {
     id: string
-    name?: string
-    label?: string
+    name: string
+    queue: string
     status: string
     x?: number
     y?: number
@@ -50,8 +49,7 @@
 
   interface GraphData {
     nodes: GraphNode[]
-    links?: GraphLink[]
-    edges?: GraphLink[]
+    links: GraphLink[]
   }
 
   const statusMessage = state<string>('Loading dependency graph...')
@@ -71,6 +69,12 @@
   const depsStore = useDependencies()
 
   let simulation: any = null
+  let shownData = ''
+  let shownNodes = new Map<string, GraphNode>()
+
+  function openJob(node: GraphNode): void {
+    navigate('/jobs/' + encodeURIComponent(node.id) + '?queue=' + encodeURIComponent(node.queue))
+  }
 
   function cleanupGraph(): void {
     if (simulation) {
@@ -128,8 +132,13 @@
     svg.call(zoom as any)
     svg.call(zoom.transform as any, d3.zoomIdentity.translate(width / 2, height / 2).scale(0.8).translate(-width / 2, -height / 2))
 
-    const nodes: GraphNode[] = data.nodes.map((d: GraphNode) => Object.assign({}, d))
-    const links: GraphLink[] = (data.links || data.edges || []).map((d: GraphLink) => Object.assign({}, d))
+    // Jobs that were shown before stay where they are
+    const nodes: GraphNode[] = data.nodes.map((d: GraphNode) => {
+      const before = shownNodes.get(d.id)
+      return before ? { ...d, x: before.x, y: before.y } : { ...d }
+    })
+    shownNodes = new Map(nodes.map(d => [d.id, d]))
+    const links: GraphLink[] = data.links.map((d: GraphLink) => Object.assign({}, d))
 
     simulation = d3.forceSimulation(nodes)
       .force('link', d3.forceLink(links).id((d: any) => d.id).distance(120))
@@ -156,17 +165,17 @@
       .attr('r', 12)
       .attr('tabindex', '0')
       .attr('role', 'button')
-      .attr('aria-label', (d: GraphNode) => 'Inspect job ' + (d.name || d.id) + ' (' + (d.status || 'waiting') + ')')
+      .attr('aria-label', (d: GraphNode) => 'Inspect job ' + d.name + ' (' + d.status + ')')
       .attr('fill', (d: GraphNode) => getStatusColor(d.status))
       .on('keydown', function(event: KeyboardEvent, d: GraphNode) {
         if ((event.key === 'Enter' || event.key === ' ') && d.id) {
           event.preventDefault()
-          navigate('/jobs/' + encodeURIComponent(d.id))
+          openJob(d)
         }
       })
       .on('mouseover', function(event: MouseEvent, d: GraphNode) {
         d3.select(this).attr('r', 16).attr('stroke-width', 3)
-        tooltipName.set(d.name || d.label || 'Job')
+        tooltipName.set(d.name)
         tooltipId.set('ID: ' + d.id)
         tooltipStatus.set(d.status || 'waiting')
         positionTooltip(event)
@@ -181,7 +190,7 @@
       })
       .on('click', function(_event: MouseEvent, d: GraphNode) {
         if (!dragged && d.id) {
-          navigate('/jobs/' + encodeURIComponent(d.id))
+          openJob(d)
         }
       })
       .call(d3.drag()
@@ -207,7 +216,7 @@
       .attr('class', 'node-label')
       .attr('dy', 28)
       .text((d: GraphNode) => {
-        const name: string = d.name || d.label || d.id || ''
+        const name: string = d.name
         return name.length > 16 ? name.slice(0, 14) + '...' : name
       })
 
@@ -232,7 +241,11 @@
       return
     }
     const data: GraphData = depsStore.data() as any
-    if (!data || !data.nodes || data.nodes.length === 0) {
+    const version = JSON.stringify(data)
+    if (version === shownData) return
+    shownData = version
+    if (data.nodes.length === 0) {
+      cleanupGraph()
       statusMessage.set('No job dependencies found.')
       return
     }
@@ -249,6 +262,10 @@
         'job.added': throttledReload,
         'job.completed': throttledReload,
         'job.failed': throttledReload,
+        'job.active': throttledReload,
+        'job.removed': throttledReload,
+        'queue.drained': throttledReload,
+        'queue.obliterated': throttledReload,
       },
     })
     return () => { disconnect() }
