@@ -11,7 +11,7 @@
 @section('content')
 <script client>
   useHead({ title: 'Queues — bun-queue' })
-  import { useQueues } from '@/stores/queues'
+  import { useQueues } from '../stores/queues'
 
   interface QueueItem {
     id: string

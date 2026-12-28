@@ -5,7 +5,7 @@
 @section('content')
 <script client>
   useHead({ title: 'Dead Letter Queue — bun-queue' })
-  import { useQueues } from '@/stores/queues'
+  import { useQueues } from '../stores/queues'
 
   const { connectDashboardSocket } = stx.helpers
 

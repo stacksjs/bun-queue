@@ -42,7 +42,7 @@
 @section('content')
 <script client>
   useHead({ title: 'Monitoring — bun-queue' })
-  import { useStats } from '@/stores/stats'
+  import { useStats } from '../stores/stats'
 
   const { formatEventTime, connectDashboardSocket } = stx.helpers
   const MAX_EVENTS = 50

@@ -12,7 +12,7 @@
 @section('content')
 <script client>
   useHead({ title: 'Jobs — bun-queue' })
-  import { useQueues } from '@/stores/queues'
+  import { useQueues } from '../stores/queues'
 
   const { connectDashboardSocket, responseError } = stx.helpers
 

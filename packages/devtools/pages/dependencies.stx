@@ -16,7 +16,7 @@
 @section('content')
 <script client>
   useHead({ title: 'Dependencies — bun-queue' })
-  import { useDependencies } from '@/stores/dependencies'
+  import { useDependencies } from '../stores/dependencies'
 
   const STATUS_COLORS: Record<string, string> = {
     completed: '#10b981',
