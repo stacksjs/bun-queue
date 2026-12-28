@@ -3,6 +3,7 @@ import type { LocalScriptExecutor } from '../commands/script-loader'
 import type { ScriptName } from '../commands/scripts'
 import type { SyncRedisOps } from './script-executor'
 import { Database } from 'bun:sqlite'
+import { globToRegExp } from './glob'
 import { executeBundledScriptSync } from './script-executor'
 
 type EntryType = 'string' | 'hash' | 'list' | 'set' | 'zset'
@@ -11,19 +12,6 @@ const INTEGER_RE = /^-?\d+$/
 
 function compareBinary(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0
-}
-
-function globToRegExp(pattern: string): RegExp {
-  let regex = '^'
-  for (let i = 0; i < pattern.length; i++) {
-    const ch = pattern[i]
-    if (ch === '*') regex += '.*'
-    else if (ch === '?') regex += '.'
-    else if ('\\^$.|+()[]{}'.includes(ch)) regex += `\\${ch}`
-    else regex += ch
-  }
-  regex += '$'
-  return new RegExp(regex)
 }
 
 function wrongTypeError(): Error {

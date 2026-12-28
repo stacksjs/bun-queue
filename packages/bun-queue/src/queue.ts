@@ -12,6 +12,7 @@ import { config } from './config'
 import { CronScheduler } from './cron-scheduler'
 import { DeadLetterQueue } from './dead-letter-queue'
 import { DistributedLock } from './distributed-lock'
+import { escapeGlob } from './drivers/glob'
 import { JobEvents } from './events'
 import { Job } from './job'
 import { createJobProcessor } from './job-processor'
@@ -52,6 +53,39 @@ export function serializeJobContract(
     ...extra,
   }
 }
+
+/** First segment of every key a queue writes below its own prefix. */
+const QUEUE_KEYS = new Set([
+  'active',
+  'active-leases',
+  'batch',
+  'batches',
+  'bus-batch',
+  'bus-batches',
+  'completed',
+  'coordinator',
+  'cron',
+  'dedup',
+  'delayed',
+  'delayed-priorities',
+  'dependency-wait',
+  'dlq',
+  'failed',
+  'job',
+  'leader',
+  'limit',
+  'lock',
+  'meta',
+  'metrics',
+  'paused',
+  'prioritized',
+  'priority',
+  'unique',
+  'waiting',
+])
+
+/** Keys that describe how a queue runs rather than what it holds; `empty()` keeps them. */
+const OPERATIONAL_KEYS = new Set(['coordinator', 'leader', 'lock', 'meta'])
 
 /** Outcomes of the `addJob` script. */
 const ADD_ID_TAKEN = 0
@@ -1404,15 +1438,7 @@ export class Queue<T = any> {
    */
   async empty(): Promise<void> {
     await this.ensureReady()
-    const keys = await scanKeys(this.redisClient, `${this.keyPrefix}:*`)
-    const preservePrefixes = [
-      `${this.keyPrefix}:meta:`,
-      `${this.keyPrefix}:leader`,
-      `${this.keyPrefix}:coordinator`,
-      `${this.keyPrefix}:lock:`,
-    ]
-    const deletable = keys.filter(k => !preservePrefixes.some(p => k.startsWith(p)))
-    await this.deleteKeysChunked(deletable)
+    await this.deleteKeysChunked(await this.findOwnKeys(OPERATIONAL_KEYS))
     this.logger.info(`Queue ${this.name} emptied`)
   }
 
@@ -1427,9 +1453,21 @@ export class Queue<T = any> {
         throw new Error(`Cannot obliterate queue ${this.name} while ${activeCount} jobs are active (pass { force: true } to override)`)
       }
     }
-    const keys = await scanKeys(this.redisClient, `${this.keyPrefix}:*`)
-    await this.deleteKeysChunked(keys)
+    await this.deleteKeysChunked(await this.findOwnKeys())
     this.logger.info(`Queue ${this.name} obliterated`)
+  }
+
+  /**
+   * Find the keys this queue wrote. Queue names may contain colons, so the keys of a queue
+   * called `mail:high` also start with those of `mail` and must be told apart.
+   */
+  private async findOwnKeys(except?: Set<string>): Promise<string[]> {
+    const start = `${this.keyPrefix}:`
+    const keys = await scanKeys(this.redisClient, `${escapeGlob(start)}*`)
+    return keys.filter((key) => {
+      const [group] = key.slice(start.length).split(':', 1)
+      return QUEUE_KEYS.has(group) && !except?.has(group)
+    })
   }
 
   private async deleteKeysChunked(keys: string[]): Promise<void> {
