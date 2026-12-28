@@ -509,6 +509,12 @@ export class MemoryStore {
       return 1
     },
 
+    pttl: (key: string): number => {
+      const entry = this.getEntry(key)
+      if (!entry) return -2
+      return entry.expiresAt === undefined ? -1 : Math.max(0, entry.expiresAt - Date.now())
+    },
+
     hget: (key: string, field: string): string | null => {
       const map = this.readType<Map<string, string>>(key, 'hash')
       return map?.get(field) ?? null
@@ -971,6 +977,8 @@ export class MemoryRedisClient implements LocalScriptExecutor {
         return ops.expire(args[0], Number(args[1]))
       case 'PEXPIRE':
         return ops.pexpire(args[0], Number(args[1]))
+      case 'PTTL':
+        return ops.pttl(args[0])
       case 'HGET':
         return ops.hget(args[0], args[1])
       case 'HMGET':

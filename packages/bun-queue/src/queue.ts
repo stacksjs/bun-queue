@@ -53,6 +53,11 @@ export function serializeJobContract(
   }
 }
 
+/** Outcomes of the `addJob` script. */
+const ADD_ID_TAKEN = 0
+const ADD_DUPLICATE = 2
+const ADD_QUEUE_FULL = 3
+
 export class QueueFullError extends Error {
   readonly queueName: string
   readonly maxQueueSize: number
@@ -354,81 +359,36 @@ export class Queue<T = any> {
         delayMs = opts.delay
       }
 
+      const timestamp = Date.now()
+      let expiresAt: number | undefined
+      if (opts.expiresAt !== undefined) {
+        if (!Number.isFinite(opts.expiresAt) || opts.expiresAt <= 0) {
+          throw new Error('Job expiresAt must be a positive finite epoch timestamp')
+        }
+        expiresAt = Math.floor(opts.expiresAt)
+      }
+      else if (opts.ttl !== undefined) {
+        if (!Number.isFinite(opts.ttl) || opts.ttl <= 0) {
+          throw new Error('Job ttl must be a positive finite number in milliseconds')
+        }
+        expiresAt = timestamp + Math.floor(opts.ttl)
+      }
+
       const serializedData = safeSerializeJobData(data)
       const jobId = opts.jobId || generateId()
       const jobKey = this.getJobKey(jobId)
 
-      // TTL-based deduplication / throttling / debouncing (atomic Lua)
-      let acquiredDedupKey: string | undefined
-      if (opts.deduplication?.id) {
-        const dedup = opts.deduplication
-        const dedupKey = `${this.keyPrefix}:dedup:${dedup.id}`
-        const dedupTtlMs = dedup.ttl !== undefined && Number.isFinite(dedup.ttl) && dedup.ttl > 0
-          ? Math.floor(dedup.ttl)
-          : 0
-        const res = await scriptLoader.execCommand(
-          this.redisClient,
-          'dedupAcquire',
-          [dedupKey],
-          [jobId, String(dedupTtlMs), dedup.extend ? '1' : '0'],
-        ) as [number, string]
-
-        const acquired = Array.isArray(res) && Number(res[0]) === 1
-        if (!acquired) {
-          const existingId = Array.isArray(res) && res[1] ? String(res[1]) : jobId
-          const existing = await this.getJob(existingId)
-          if (existing) {
-            if (dedup.replace) {
-              await existing.updateData(data)
-              if (delayMs > 0) {
-                const nextScore = Date.now() + delayMs
-                const inDelayed = await this.redisClient.send('ZSCORE', [this.getKey('delayed'), existingId])
-                if (inDelayed !== null && inDelayed !== undefined) {
-                  await this.redisClient.send('ZADD', [this.getKey('delayed'), String(nextScore), existingId])
-                }
-              }
-            }
-            return existing
-          }
-          // Throttle window active even though original job completed/removed -> suppress duplicate
-          const suppressed = new Job<T>(this, existingId)
-          suppressed.name = this.name
-          suppressed.data = data
-          suppressed.opts = opts
-          suppressed.timestamp = Date.now()
-          return suppressed
-        }
-        if (dedupTtlMs === 0) {
-          acquiredDedupKey = dedupKey
-        }
-      }
+      const dedup = opts.deduplication?.id ? opts.deduplication : undefined
+      const dedupKey = this.getDedupKey(dedup?.id)
+      const dedupTtlMs = dedup?.ttl !== undefined && Number.isFinite(dedup.ttl) && dedup.ttl > 0
+        ? Math.floor(dedup.ttl)
+        : 0
 
       // Avoid burning rate-limit tokens when an explicit duplicate jobId already exists
       if (opts.jobId) {
         const existing = await this.getJob(jobId)
         if (existing) {
           return existing
-        }
-      }
-
-      // Enforce maxQueueSize backpressure atomically before consuming rate limits or writing job
-      if (enqueue && this.maxQueueSize > 0) {
-        const capRes = await scriptLoader.execCommand(
-          this.redisClient,
-          'checkQueueCapacity',
-          [this.getKey('waiting'), this.getKey('prioritized'), this.getKey('delayed')],
-          [String(this.maxQueueSize), this.overflowPolicy],
-        ) as [number, string?]
-
-        const outcome = Array.isArray(capRes) ? Number(capRes[0]) : 1
-        if (outcome === 0) {
-          if (acquiredDedupKey) {
-            await scriptLoader.execCommand(this.redisClient, 'lockRelease', [acquiredDedupKey], [jobId]).catch(() => {})
-          }
-          throw new QueueFullError(this.name, this.maxQueueSize)
-        }
-        if (outcome === 2 && capRes[1]) {
-          await this.removeJob(String(capRes[1])).catch(() => {})
         }
       }
 
@@ -443,21 +403,6 @@ export class Queue<T = any> {
           delayMs = Math.max(delayMs, rateDelay)
           opts.delay = delayMs
         }
-      }
-
-      const timestamp = Date.now()
-      let expiresAt: number | undefined
-      if (opts.expiresAt !== undefined) {
-        if (!Number.isFinite(opts.expiresAt) || opts.expiresAt <= 0) {
-          throw new Error('Job expiresAt must be a positive finite epoch timestamp')
-        }
-        expiresAt = Math.floor(opts.expiresAt)
-      }
-      else if (opts.ttl !== undefined) {
-        if (!Number.isFinite(opts.ttl) || opts.ttl <= 0) {
-          throw new Error('Job ttl must be a positive finite number in milliseconds')
-        }
-        expiresAt = timestamp + Math.floor(opts.ttl)
       }
 
       const dependencies = opts.dependsOn
@@ -503,8 +448,12 @@ export class Queue<T = any> {
       if (opts.tracestate) {
         fields.push('tracestate', opts.tracestate)
       }
-      if (acquiredDedupKey) {
-        fields.push('dedupKey', acquiredDedupKey)
+      if (dedup) {
+        fields.push(dedupTtlMs > 0 ? 'dedupWindowKey' : 'dedupKey', dedupKey)
+      }
+      const uniqueKey = (data as Record<string, any> | null | undefined)?._uniqueKey
+      if (typeof uniqueKey === 'string' && uniqueKey) {
+        fields.push('uniqueKey', uniqueKey)
       }
 
       const hasDeps = Boolean(enqueue && dependencies && dependencies.length > 0)
@@ -528,13 +477,7 @@ export class Queue<T = any> {
         }
       }
 
-      // Preserve priority for delayed jobs so promotion routes them into `:prioritized`
-      if (mode === 'delay' && priorityScore !== undefined) {
-        await this.redisClient.send('HSET', [this.getKey('delayed-priorities'), jobId, priorityScore.toString()])
-      }
-
-      // Atomic EXISTS check + HSET + enqueue (eliminates duplicate jobId TOCTOU & partial-write orphans)
-      const created = Number(await scriptLoader.execCommand(
+      const enqueueJob = async (): Promise<[number, string?]> => scriptLoader.execCommand(
         this.redisClient,
         'addJob',
         [
@@ -542,19 +485,49 @@ export class Queue<T = any> {
           this.getKey('waiting'),
           this.getKey('delayed'),
           this.getKey('prioritized'),
+          this.getKey('delayed-priorities'),
+          dedupKey,
         ],
-        [jobId, mode, score.toString(), ...fields],
-      ))
+        [
+          jobId,
+          mode,
+          score.toString(),
+          priorityScore !== undefined ? priorityScore.toString() : '',
+          dedup ? String(dedupTtlMs) : '',
+          dedup?.extend ? '1' : '0',
+          enqueue ? String(this.maxQueueSize) : '0',
+          this.overflowPolicy,
+          ...fields,
+        ],
+      )
 
-      if (created === 0) {
-        if (mode === 'delay' && priorityScore !== undefined) {
-          await this.redisClient.send('HDEL', [this.getKey('delayed-priorities'), jobId]).catch(() => {})
+      let [outcome, relatedId] = await enqueueJob()
+
+      if (Number(outcome) === ADD_DUPLICATE) {
+        let holder = await this.getJob(String(relatedId))
+        if ((!holder || holder.finishedOn) && await this.releaseAbandonedDedupKey(dedupKey, String(relatedId))) {
+          [outcome, relatedId] = await enqueueJob()
+          holder = Number(outcome) === ADD_DUPLICATE ? await this.getJob(String(relatedId)) : null
         }
+        if (Number(outcome) === ADD_DUPLICATE) {
+          return this.resolveDuplicate(String(relatedId), holder, data, opts, delayMs)
+        }
+      }
+
+      if (Number(outcome) === ADD_QUEUE_FULL) {
+        throw new QueueFullError(this.name, this.maxQueueSize)
+      }
+
+      if (Number(outcome) === ADD_ID_TAKEN) {
         const existing = await this.getJob(jobId)
         if (existing) {
           return existing
         }
         throw new Error(`Job ${jobId} already exists`)
+      }
+
+      if (relatedId) {
+        await this.discardPoppedJob(String(relatedId))
       }
 
       // Register pending-deps & dependents BEFORE checking completion to eliminate lost-wakeup races
@@ -633,7 +606,7 @@ export class Queue<T = any> {
       job.expiresAt = expiresAt
       job.traceparent = opts.traceparent
       job.tracestate = opts.tracestate
-      job.dedupKey = acquiredDedupKey
+      job.dedupKey = dedup && dedupTtlMs === 0 ? dedupKey : undefined
 
       this.events.emitJobAdded(jobId, this.name)
       if (this.metrics) {
@@ -664,6 +637,47 @@ export class Queue<T = any> {
       this.events.emitError(error)
       throw error
     }
+  }
+
+  private getDedupKey(id = ''): string {
+    return this.getKey(`dedup:${id}`)
+  }
+
+  /**
+   * Free a dedup id whose job ended without releasing it (the process died in between, or an
+   * older bun-queue removed the job). Ids held for a time window expire on their own.
+   */
+  private async releaseAbandonedDedupKey(dedupKey: string, holderId: string): Promise<boolean> {
+    if (Number(await this.redisClient.send('PTTL', [dedupKey])) !== -1) return false
+    return Number(await scriptLoader.execCommand(this.redisClient, 'lockRelease', [dedupKey], [holderId])) === 1
+  }
+
+  private async resolveDuplicate(
+    holderId: string,
+    holder: Job<T> | null,
+    data: T,
+    opts: JobOptions,
+    delayMs: number,
+  ): Promise<Job<T>> {
+    if (!holder) {
+      // The time window outlives a job that already finished and was removed
+      const suppressed = new Job<T>(this, holderId)
+      suppressed.name = this.name
+      suppressed.data = data
+      suppressed.opts = opts
+      suppressed.timestamp = Date.now()
+      suppressed.deduplicated = true
+      return suppressed
+    }
+
+    if (opts.deduplication?.replace) {
+      await holder.updateData(data)
+      if (delayMs > 0) {
+        await this.redisClient.send('ZADD', [this.getKey('delayed'), 'XX', String(Date.now() + delayMs), holderId])
+      }
+    }
+    holder.deduplicated = true
+    return holder
   }
 
   private async releaseUniqueLockIfPresent(job: Job<T>): Promise<void> {
@@ -1124,6 +1138,43 @@ export class Queue<T = any> {
   }
 
   /**
+   * The dedup key and unique lock a job may still hold, or same-slot placeholders for none.
+   */
+  private async getHeldKeys(jobId: string): Promise<[string, string]> {
+    const [dedupKey, dedupWindowKey, uniqueKey, finishedOn] = await this.redisClient.send('HMGET', [
+      this.getJobKey(jobId),
+      'dedupKey',
+      'dedupWindowKey',
+      'uniqueKey',
+      'finishedOn',
+    ]) as Array<string | null>
+    // A dedup window keeps throttling after its job finished, so only an unfinished job gives it back
+    const heldDedupKey = dedupKey || (finishedOn ? null : dedupWindowKey)
+    return [heldDedupKey || this.getDedupKey(), uniqueKey || this.getKey('unique:')]
+  }
+
+  /**
+   * Delete a pending job that a script already popped from its state collection.
+   */
+  private async discardPoppedJob(jobId: string): Promise<void> {
+    const jobKey = this.getJobKey(jobId)
+    await scriptLoader.execCommand(
+      this.redisClient,
+      'discardJob',
+      [
+        jobKey,
+        `${jobKey}:dependents`,
+        `${jobKey}:logs`,
+        `${jobKey}:pending-deps`,
+        this.getKey('delayed-priorities'),
+        ...await this.getHeldKeys(jobId),
+      ],
+      [jobId],
+    )
+    this.events.emitJobRemoved(jobId)
+  }
+
+  /**
    * Atomically remove a job from all state collections without WRONGTYPE errors.
    * Does NOT falsely unblock dependents as if the removed prerequisite succeeded.
    */
@@ -1134,9 +1185,13 @@ export class Queue<T = any> {
     const logsKey = `${jobKey}:logs`
     const pendingDepsKey = `${jobKey}:pending-deps`
 
+    const [heldKeys, rawDeps] = await Promise.all([
+      this.getHeldKeys(jobId),
+      this.redisClient.send('HGET', [jobKey, 'dependencies']),
+    ])
+
     // Clean this job out of its prerequisites' :dependents sets so they never leak
     try {
-      const rawDeps = await this.redisClient.send('HGET', [jobKey, 'dependencies'])
       if (typeof rawDeps === 'string' && rawDeps.length > 2) {
         const parsedDeps = JSON.parse(rawDeps)
         if (Array.isArray(parsedDeps)) {
@@ -1170,6 +1225,7 @@ export class Queue<T = any> {
         logsKey,
         pendingDepsKey,
         this.getKey('delayed-priorities'),
+        ...heldKeys,
       ],
       [jobId],
     )
@@ -1315,12 +1371,10 @@ export class Queue<T = any> {
 
       if (!Array.isArray(popped) || popped.length === 0) break
 
-      const keysToDelete: string[] = []
-      for (const id of popped) {
-        const k = this.getJobKey(id)
-        keysToDelete.push(k, `${k}:dependents`, `${k}:logs`, `${k}:pending-deps`)
+      const chunkSize = 50
+      for (let i = 0; i < popped.length; i += chunkSize) {
+        await Promise.all(popped.slice(i, i + chunkSize).map(id => this.discardPoppedJob(id)))
       }
-      await this.deleteKeysChunked(keysToDelete)
       if (popped.length < batchSize) break
     }
     this.events.emitQueueDrained(this.name)

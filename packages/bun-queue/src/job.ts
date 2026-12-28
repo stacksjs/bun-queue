@@ -44,6 +44,8 @@ export class Job<T = any> {
   tracestate?: string
   /** Internal dedup key for job-lifetime deduplication (released on completion/failure). */
   dedupKey?: string
+  /** True when `add()` enqueued nothing because this job already holds the deduplication id. */
+  deduplicated?: boolean
   /** Internal active lease token owned by the currently executing worker attempt. */
   leaseToken?: string
   /** AbortSignal aborted on job timeout, lease loss, cancellation, or forced worker shutdown. */

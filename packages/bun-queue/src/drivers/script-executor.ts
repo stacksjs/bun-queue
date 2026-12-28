@@ -13,6 +13,8 @@ export interface SyncRedisOps {
   incr: (key: string) => number
   expire: (key: string, seconds: number) => number
   pexpire: (key: string, ms: number) => number
+  /** Remaining TTL in ms, -1 without an expiry, -2 when the key does not exist. */
+  pttl: (key: string) => number
   hget: (key: string, field: string) => string | null
   hgetall: (key: string) => Record<string, string>
   hexists: (key: string, field: string) => number
@@ -114,19 +116,47 @@ export function executeBundledScriptSync(
     }
 
     case 'addJob': {
-      const [jobKey, waitingKey, delayedKey, prioritizedKey] = keys
+      const [jobKey, waitingKey, delayedKey, prioritizedKey, delayedPrioritiesKey, dedupKey] = keys
+      const [jobId, mode, scoreStr, promotedScore, dedupTtlStr, extend, maxSizeStr, policy] = args
       if (ops.exists(jobKey) === 1) {
-        return 0
+        return [0]
       }
-      const jobId = args[0]
-      const mode = args[1]
-      const score = toFiniteNumber(args[2]) ?? 0
+      const score = toFiniteNumber(scoreStr) ?? 0
+      const dedupTtl = toFiniteNumber(dedupTtlStr)
 
-      if (args.length >= 5) {
-        ops.hset(jobKey, ...args.slice(3))
+      if (dedupTtl !== null) {
+        const holder = ops.get(dedupKey)
+        if (holder !== null) {
+          if (extend === '1' && dedupTtl > 0) {
+            ops.pexpire(dedupKey, dedupTtl)
+          }
+          return [2, holder]
+        }
       }
+
+      const maxSize = toFiniteNumber(maxSizeStr) ?? 0
+      let dropped: string | null = null
+      if (maxSize > 0 && ops.llen(waitingKey) + ops.zcard(delayedKey) + ops.zcard(prioritizedKey) >= maxSize) {
+        if (policy !== 'dropOldest') return [3]
+        dropped = ops.lpop(waitingKey)
+        if (dropped === null) {
+          const [lowest] = ops.zrange(prioritizedKey, -1, -1)
+          const sourceKey = lowest !== undefined ? prioritizedKey : delayedKey
+          dropped = lowest ?? ops.zrange(delayedKey, 0, 0)[0]
+          ops.zrem(sourceKey, dropped)
+        }
+      }
+
+      if (dedupTtl !== null) {
+        ops.set(dedupKey, jobId, dedupTtl > 0 ? { px: dedupTtl } : undefined)
+      }
+
+      ops.hset(jobKey, ...args.slice(8))
 
       if (mode === 'delay') {
+        if (promotedScore !== '') {
+          ops.hset(delayedPrioritiesKey, jobId, promotedScore)
+        }
         ops.zadd(delayedKey, score, jobId)
       }
       else if (mode === 'priority') {
@@ -139,7 +169,7 @@ export function executeBundledScriptSync(
         ops.rpush(waitingKey, jobId)
       }
 
-      return 1
+      return dropped === null ? [1] : [1, dropped]
     }
 
     case 'claimJobs': {
@@ -513,6 +543,8 @@ export function executeBundledScriptSync(
         logsKey,
         pendingDepsKey,
         delayedPrioritiesKey,
+        dedupKey,
+        uniqueKey,
       ] = keys
       const [jobId] = args
       ops.lrem(activeKey, 0, jobId)
@@ -525,12 +557,26 @@ export function executeBundledScriptSync(
       ops.hdel(leasesKey, jobId)
       if (prioritizedKey) ops.zrem(prioritizedKey, jobId)
       if (delayedPrioritiesKey) ops.hdel(delayedPrioritiesKey, jobId)
+      for (const heldKey of [dedupKey, uniqueKey]) {
+        if (ops.get(heldKey) === jobId) ops.del(heldKey)
+      }
       const dependents = ops.smembers(dependentsKey)
       const delKeys = [jobKey, dependentsKey]
       if (logsKey) delKeys.push(logsKey)
       if (pendingDepsKey) delKeys.push(pendingDepsKey)
       ops.del(...delKeys)
       return dependents
+    }
+
+    case 'discardJob': {
+      const [jobKey, dependentsKey, logsKey, pendingDepsKey, delayedPrioritiesKey, dedupKey, uniqueKey] = keys
+      const [jobId] = args
+      ops.hdel(delayedPrioritiesKey, jobId)
+      for (const heldKey of [dedupKey, uniqueKey]) {
+        if (ops.get(heldKey) === jobId) ops.del(heldKey)
+      }
+      ops.del(dependentsKey, logsKey, pendingDepsKey)
+      return ops.del(jobKey)
     }
 
     case 'bulkPauseJob': {
@@ -958,51 +1004,6 @@ export function executeBundledScriptSync(
       ops.del(pausedKey)
       ops.set(pauseFlagKey, '1')
       return 1
-    }
-
-    case 'dedupAcquire': {
-      const [dedupKey] = keys
-      const [candidateId, ttlStr, extendFlag] = args
-      const ttlMs = Math.floor(Number(ttlStr) || 0)
-      const extend = extendFlag === '1'
-      const existing = ops.get(dedupKey)
-      if (existing !== null) {
-        if (extend && ttlMs > 0) {
-          ops.pexpire(dedupKey, ttlMs)
-        }
-        return [0, existing]
-      }
-      if (ttlMs > 0) {
-        ops.set(dedupKey, candidateId, { px: ttlMs })
-      }
-      else {
-        ops.set(dedupKey, candidateId)
-      }
-      return [1, candidateId]
-    }
-
-    case 'checkQueueCapacity': {
-      const [waitingKey, prioritizedKey, delayedKey] = keys
-      const [maxStr, policy] = args
-      const maxSize = Math.floor(Number(maxStr) || 0)
-      if (maxSize <= 0) return [1]
-      const total = ops.llen(waitingKey) + ops.zcard(prioritizedKey) + ops.zcard(delayedKey)
-      if (total < maxSize) return [1]
-      if (policy === 'dropOldest') {
-        const w = ops.lpop(waitingKey)
-        if (w !== null) return [2, w]
-        const p = ops.zrange(prioritizedKey, -1, -1)
-        if (p.length > 0) {
-          ops.zrem(prioritizedKey, p[0])
-          return [2, p[0]]
-        }
-        const d = ops.zrange(delayedKey, 0, 0)
-        if (d.length > 0) {
-          ops.zrem(delayedKey, d[0])
-          return [2, d[0]]
-        }
-      }
-      return [0]
     }
   }
 }

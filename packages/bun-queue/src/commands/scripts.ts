@@ -26,6 +26,7 @@ export type ScriptName =
   | 'retryImmediate'
   | 'retryFailedJob'
   | 'removeJob'
+  | 'discardJob'
   | 'bulkPauseJob'
   | 'bulkResumeJob'
   | 'unblockDependent'
@@ -47,8 +48,6 @@ export type ScriptName =
   | 'jobLog'
   | 'jobGetState'
   | 'busBatchRecordOutcome'
-  | 'dedupAcquire'
-  | 'checkQueueCapacity'
   | 'adoptLegacyPause'
 
 const SCRIPTS_MAP: Record<ScriptName, BundledScript> = {
@@ -105,34 +104,84 @@ return { limited, remaining, timeToReset }
   },
 
   /**
-   * Atomically create a job hash (failing if jobId already exists) and enqueue it.
+   * Atomically create a job: reject a taken jobId, a duplicate dedup id or a full queue
+   * without writing anything, otherwise reserve the dedup id, store the hash and enqueue it.
    * KEYS[1] = job hash
    * KEYS[2] = waiting list
    * KEYS[3] = delayed zset
    * KEYS[4] = prioritized zset
+   * KEYS[5] = delayed-priorities hash
+   * KEYS[6] = dedup key (only touched when ARGV[5] is non-empty)
    * ARGV[1] = jobId
    * ARGV[2] = mode ('wait' | 'lifo' | 'delay' | 'priority' | 'dep')
    * ARGV[3] = score (processAt for delay, encoded priority score for priority, '0' otherwise)
-   * ARGV[4..n] = field, value pairs for HSET
-   * Returns: 1 if created, 0 if jobId already exists
+   * ARGV[4] = priority score a delayed job is promoted with ('' = none)
+   * ARGV[5] = dedup TTL in ms ('' = no dedup, '0' = held until the job finishes)
+   * ARGV[6] = extend the dedup TTL on a duplicate ('1' or '0')
+   * ARGV[7] = maxQueueSize (0 = unbounded)
+   * ARGV[8] = overflow policy ('reject' | 'dropOldest')
+   * ARGV[9..n] = field, value pairs for HSET
+   * Returns: { 1 } created, { 1, droppedJobId } created after evicting a job,
+   *          { 0 } jobId taken, { 2, existingJobId } duplicate dedup id, { 3 } queue full
    */
   addJob: {
     name: 'addJob',
-    numberOfKeys: 4,
+    numberOfKeys: 6,
     lua: `
 if redis.call('EXISTS', KEYS[1]) == 1 then
-  return 0
+  return { 0 }
 end
 
 local jobId = ARGV[1]
 local mode = ARGV[2]
 local score = tonumber(ARGV[3]) or 0
+local dedupTtl = tonumber(ARGV[5])
 
-if #ARGV >= 5 then
-  redis.call('HSET', KEYS[1], unpack(ARGV, 4))
+if dedupTtl then
+  local holder = redis.call('GET', KEYS[6])
+  if holder then
+    if ARGV[6] == '1' and dedupTtl > 0 then
+      redis.call('PEXPIRE', KEYS[6], dedupTtl)
+    end
+    return { 2, holder }
+  end
 end
 
+local maxSize = tonumber(ARGV[7]) or 0
+local dropped = nil
+if maxSize > 0 then
+  local pending = redis.call('LLEN', KEYS[2]) + redis.call('ZCARD', KEYS[3]) + redis.call('ZCARD', KEYS[4])
+  if pending >= maxSize then
+    if ARGV[8] ~= 'dropOldest' then
+      return { 3 }
+    end
+    dropped = redis.call('LPOP', KEYS[2])
+    if not dropped then
+      dropped = redis.call('ZRANGE', KEYS[4], -1, -1)[1]
+      if dropped then
+        redis.call('ZREM', KEYS[4], dropped)
+      else
+        dropped = redis.call('ZRANGE', KEYS[3], 0, 0)[1]
+        redis.call('ZREM', KEYS[3], dropped)
+      end
+    end
+  end
+end
+
+if dedupTtl then
+  if dedupTtl > 0 then
+    redis.call('SET', KEYS[6], jobId, 'PX', dedupTtl)
+  else
+    redis.call('SET', KEYS[6], jobId)
+  end
+end
+
+redis.call('HSET', KEYS[1], unpack(ARGV, 9))
+
 if mode == 'delay' then
+  if ARGV[4] ~= '' then
+    redis.call('HSET', KEYS[5], jobId, ARGV[4])
+  end
   redis.call('ZADD', KEYS[3], score, jobId)
 elseif mode == 'priority' then
   redis.call('ZADD', KEYS[4], score, jobId)
@@ -142,7 +191,10 @@ elseif mode == 'wait' then
   redis.call('RPUSH', KEYS[2], jobId)
 end
 
-return 1
+if dropped then
+  return { 1, dropped }
+end
+return { 1 }
 `.trim(),
   },
 
@@ -748,12 +800,14 @@ return 1
    * KEYS[12] = job logs list
    * KEYS[13] = pending-deps set
    * KEYS[14] = delayed-priorities hash
+   * KEYS[15] = dedup key the job may hold
+   * KEYS[16] = unique lock the job may hold
    * ARGV[1] = jobId
    * Returns: array of dependent jobIds
    */
   removeJob: {
     name: 'removeJob',
-    numberOfKeys: 14,
+    numberOfKeys: 16,
     lua: `
 local jobId = ARGV[1]
 redis.call('LREM', KEYS[1], 0, jobId)
@@ -766,9 +820,43 @@ redis.call('SREM', KEYS[7], jobId)
 redis.call('HDEL', KEYS[10], jobId)
 redis.call('ZREM', KEYS[11], jobId)
 redis.call('HDEL', KEYS[14], jobId)
+for _, heldKey in ipairs({ KEYS[15], KEYS[16] }) do
+  if redis.call('GET', heldKey) == jobId then
+    redis.call('DEL', heldKey)
+  end
+end
 local dependents = redis.call('SMEMBERS', KEYS[9])
 redis.call('DEL', KEYS[8], KEYS[9], KEYS[12], KEYS[13])
 return dependents
+`.trim(),
+  },
+
+  /**
+   * Delete everything a job owns once it has been popped from its state collection, giving
+   * back the dedup id and unique lock it still holds.
+   * KEYS[1] = job hash
+   * KEYS[2] = dependents set
+   * KEYS[3] = job logs list
+   * KEYS[4] = pending-deps set
+   * KEYS[5] = delayed-priorities hash
+   * KEYS[6] = dedup key the job may hold
+   * KEYS[7] = unique lock the job may hold
+   * ARGV[1] = jobId
+   * Returns: 1 if the job hash existed, 0 otherwise
+   */
+  discardJob: {
+    name: 'discardJob',
+    numberOfKeys: 7,
+    lua: `
+local jobId = ARGV[1]
+redis.call('HDEL', KEYS[5], jobId)
+for _, heldKey in ipairs({ KEYS[6], KEYS[7] }) do
+  if redis.call('GET', heldKey) == jobId then
+    redis.call('DEL', heldKey)
+  end
+end
+redis.call('DEL', KEYS[2], KEYS[3], KEYS[4])
+return redis.call('DEL', KEYS[1])
 `.trim(),
   },
 
@@ -1541,78 +1629,6 @@ if cap > 0 then
   end
 end
 return {}
-`.trim(),
-  },
-
-  /**
-   * Atomically acquire or check a deduplication key with optional TTL and debounce extension.
-   * KEYS[1] = dedup key
-   * ARGV[1] = candidateJobId
-   * ARGV[2] = ttlMs (0 = no TTL)
-   * ARGV[3] = extend ('1' or '0')
-   * Returns: { 1, candidateJobId } if acquired, or { 0, existingJobId } if duplicate
-   */
-  dedupAcquire: {
-    name: 'dedupAcquire',
-    numberOfKeys: 1,
-    lua: `
-local candidateId = ARGV[1]
-local ttlMs = math.floor(tonumber(ARGV[2]) or 0)
-local extend = ARGV[3] == '1'
-local existing = redis.call('GET', KEYS[1])
-if existing then
-  if extend and ttlMs > 0 then
-    redis.call('PEXPIRE', KEYS[1], ttlMs)
-  end
-  return { 0, existing }
-end
-if ttlMs > 0 then
-  redis.call('SET', KEYS[1], candidateId, 'PX', ttlMs)
-else
-  redis.call('SET', KEYS[1], candidateId)
-end
-return { 1, candidateId }
-`.trim(),
-  },
-
-  /**
-   * Atomically enforce maxQueueSize backpressure across waiting, prioritized, and delayed collections.
-   * KEYS[1] = waiting list
-   * KEYS[2] = prioritized zset
-   * KEYS[3] = delayed zset
-   * ARGV[1] = maxQueueSize
-   * ARGV[2] = policy ('reject' | 'dropOldest')
-   * Returns: { 1 } if allowed, { 0 } if rejected, or { 2, droppedJobId } if dropOldest evicted 1 job
-   */
-  checkQueueCapacity: {
-    name: 'checkQueueCapacity',
-    numberOfKeys: 3,
-    lua: `
-local maxSize = math.floor(tonumber(ARGV[1]) or 0)
-if maxSize <= 0 then
-  return { 1 }
-end
-local total = redis.call('LLEN', KEYS[1]) + redis.call('ZCARD', KEYS[2]) + redis.call('ZCARD', KEYS[3])
-if total < maxSize then
-  return { 1 }
-end
-if ARGV[2] == 'dropOldest' then
-  local w = redis.call('LPOP', KEYS[1])
-  if w then
-    return { 2, w }
-  end
-  local p = redis.call('ZRANGE', KEYS[2], -1, -1)
-  if #p > 0 then
-    redis.call('ZREM', KEYS[2], p[1])
-    return { 2, p[1] }
-  end
-  local d = redis.call('ZRANGE', KEYS[3], 0, 0)
-  if #d > 0 then
-    redis.call('ZREM', KEYS[3], d[1])
-    return { 2, d[1] }
-  end
-end
-return { 0 }
 `.trim(),
   },
 

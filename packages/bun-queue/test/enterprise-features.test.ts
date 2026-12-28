@@ -287,7 +287,7 @@ describe('Phase 5: Enterprise Production Capabilities', () => {
     expect(parentResult).toBe(42)
 
     // Verify Phase 5 utility exports
-    expect(BUNDLED_SCRIPTS.dedupAcquire.numberOfKeys).toBe(1)
+    expect(BUNDLED_SCRIPTS.lockRelease.numberOfKeys).toBe(1)
     expect(typeof ScriptLoader).toBe('function')
     expect(typeof executeBundledScriptSync).toBe('function')
     expect(priorityScoreRange(5)[0]).toBeLessThanOrEqual(encodePriorityScore(5))

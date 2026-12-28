@@ -296,6 +296,12 @@ export class DatabaseRedisClient implements LocalScriptExecutor {
       return 1
     },
 
+    pttl: (key: string): number => {
+      const row = this.getRow(key, true)
+      if (!row) return -2
+      return row.expires_at === null ? -1 : Math.max(0, row.expires_at - Date.now())
+    },
+
     hget: (key: string, field: string): string | null => {
       const parsed = this.readParsed<Record<string, string>>(key, 'hash', true)
       if (!parsed || !Object.hasOwn(parsed.value, field)) return null
@@ -750,6 +756,8 @@ export class DatabaseRedisClient implements LocalScriptExecutor {
         return this.runTxImmediate(() => ops.expire(args[0], Number(args[1])))
       case 'PEXPIRE':
         return this.runTxImmediate(() => ops.pexpire(args[0], Number(args[1])))
+      case 'PTTL':
+        return ops.pttl(args[0])
       case 'HGET':
         return ops.hget(args[0], args[1])
       case 'HMGET': {

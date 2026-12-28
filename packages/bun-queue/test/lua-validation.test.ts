@@ -65,11 +65,18 @@ describe('Lua script static validation & executor parity', () => {
           `${prefix}:waiting`,
           `${prefix}:delayed`,
           `${prefix}:prioritized`,
+          `${prefix}:delayed-priorities`,
+          `${prefix}:dedup:`,
         ],
         [
           'j1',
           'wait',
           '0',
+          '',
+          '',
+          '0',
+          '0',
+          'reject',
           'id',
           'j1',
           'name',
@@ -82,7 +89,7 @@ describe('Lua script static validation & executor parity', () => {
           String(Date.now()),
         ],
       )
-      expect(addedId).toBe(1)
+      expect(addedId).toEqual([1])
 
       const claimed = await client.execBundledScript(
         'promoteAndClaim',
