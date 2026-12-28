@@ -189,30 +189,6 @@ describe.each(driverMatrix)('Core Queue Engine (%s driver)', (driver) => {
     expect(ranFail).toEqual(['boom'])
   })
 
-  it('enforces rate limiting on same-ms bursts without recursing infinitely or mutating on isRateLimited()', async () => {
-    const q = makeQueue<{ user: { id: number } }>('ratelimit', {
-      limiter: { max: 2, duration: 200, keyPrefix: 'user.id' },
-    })
-
-    // Peek should NOT consume tokens
-    expect((await q.isRateLimited(undefined, { user: { id: 0 } })).limited).toBe(false)
-    expect((await q.isRateLimited(undefined, { user: { id: 0 } })).limited).toBe(false)
-    expect((await q.isRateLimited(undefined, { user: { id: 0 } })).limited).toBe(false)
-
-    // 2 immediate jobs for falsy key `0` succeed immediately; 3rd is delayed (no stack overflow!)
-    const j1 = await q.add({ user: { id: 0 } })
-    const j2 = await q.add({ user: { id: 0 } })
-    const j3 = await q.add({ user: { id: 0 } })
-
-    expect(j1.delay).toBe(0)
-    expect(j2.delay).toBe(0)
-    expect(j3.delay).toBeGreaterThan(0)
-    expect((await q.isRateLimited(undefined, { user: { id: 0 } })).limited).toBe(true)
-
-    // Different nested user.id has its own bucket
-    expect((await q.isRateLimited(undefined, { user: { id: 42 } })).limited).toBe(false)
-  })
-
   it('honors per-queue defaultJobOptions, timeout, removeOnComplete, deadLetter:{enabled:false}, and jobActive', async () => {
     const q = makeQueue<{ mode: string }>('opts', {
       defaultJobOptions: { attempts: 1, removeOnComplete: true },

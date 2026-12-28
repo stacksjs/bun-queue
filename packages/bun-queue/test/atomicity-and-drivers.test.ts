@@ -110,8 +110,9 @@ describe('Core Queue Atomicity & Storage Driver Correctness', () => {
         q.getKey('prioritized'),
         q.getKey('delayed-priorities'),
         q.getKey('priority-seq'),
+        q.getKey('limit-starts'),
       ],
-      ['1', String(Date.now()), 'lease-1', '100'],
+      ['1', String(Date.now()), 'lease-1', '100', '', ''],
     )
     // Wait: prioritized job jPrio is claimed first! Let's check which one is active
     const activeIds = await q.redisClient.send('LRANGE', [q.getKey('active'), '0', '-1']) as string[]

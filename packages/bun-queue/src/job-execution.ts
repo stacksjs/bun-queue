@@ -45,11 +45,12 @@ const SKIPPED = { status: 'skipped' } as const
 const REQUEUE_GRACE_MS = 5000
 
 /**
- * Promote due delayed jobs, then claim up to `limit` jobs under one lease token.
+ * Promote due delayed jobs, then claim up to `count` jobs under one lease token, fewer if the queue has a rate limit.
  */
-export async function claimJobs(queue: Queue<any>, limit: number): Promise<{ ids: string[], leaseToken: string, claimedAt: number }> {
+export async function claimJobs(queue: Queue<any>, count: number): Promise<{ ids: string[], leaseToken: string, claimedAt: number }> {
   const leaseToken = generateId()
   const claimedAt = Date.now()
+  const limit = queue.limiter?.claimLimit
   const ids = await scriptLoader.execCommand(
     queue.redisClient,
     'promoteAndClaim',
@@ -62,8 +63,9 @@ export async function claimJobs(queue: Queue<any>, limit: number): Promise<{ ids
       queue.getKey('prioritized'),
       queue.getKey('delayed-priorities'),
       queue.getKey('priority-seq'),
+      `${queue.getKey('limit-starts')}:${queue.name}`,
     ],
-    [limit.toString(), claimedAt.toString(), leaseToken, '100'],
+    [count.toString(), claimedAt.toString(), leaseToken, '100', limit ? String(limit.max) : '', limit ? String(limit.duration) : ''],
   ) as string[] | null
   return { ids: ids ?? [], leaseToken, claimedAt }
 }
@@ -200,6 +202,15 @@ export async function executeJob<T>(queue: Queue<T>, jobId: string, options: Job
     job.leaseToken = leaseToken
     job.processedOn = claimedAt
     job.heartbeatAt = claimedAt
+    if (queue.limiter && !queue.limiter.claimLimit) {
+      const startAt = await queue.limiter.reserveStart(jobId, job.data)
+      if (startAt > 0) {
+        if (await job.moveToDelayedRetry(new Error('Rate limited'), startAt, leaseToken, true)) {
+          queue.events.emitJobDelayed(jobId, Math.max(0, startAt - Date.now()))
+        }
+        return SKIPPED
+      }
+    }
     queue.events.emitJobActive(jobId)
     options.onStart?.(job)
   }

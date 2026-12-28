@@ -131,6 +131,40 @@ export function executeBundledScriptSync(
       return [limited, remaining, timeToReset]
     }
 
+    case 'reserveStart': {
+      const [startsKey, plannedKey] = keys
+      const [jobId, ...rest] = args
+      const [max, duration, now] = rest.map(Number)
+      const member = args[4]
+      ops.zremrangebyscore(startsKey, Number.NEGATIVE_INFINITY, now - duration)
+      ops.zremrangebyscore(plannedKey, Number.NEGATIVE_INFINITY, now - duration)
+      const wasPlanned = jobId !== '' && ops.zrem(plannedKey, jobId) === 1
+      const started = ops.zcard(startsKey)
+      const planned = ops.zcard(plannedKey)
+
+      if (started < max && (wasPlanned || started + planned < max)) {
+        if (jobId !== '') {
+          ops.zadd(startsKey, now, member)
+          ops.pexpire(startsKey, duration)
+        }
+        return 0
+      }
+
+      let startAt: number
+      if (!wasPlanned && planned >= max) {
+        startAt = Math.max(now, Number(ops.zrange(plannedKey, -max, -max, true)[1])) + duration
+      }
+      else {
+        const back = wasPlanned ? max : max - planned
+        startAt = Number(ops.zrange(startsKey, -back, -back, true)[1]) + duration
+      }
+      if (jobId !== '') {
+        ops.zadd(plannedKey, startAt, jobId)
+        ops.pexpire(plannedKey, startAt - now + duration)
+      }
+      return startAt
+    }
+
     case 'addJob': {
       const [jobKey, waitingKey, delayedKey, prioritizedKey, delayedPrioritiesKey, dedupKey, sequenceKey] = keys
       const [jobId, mode, processAt, priority, dedupTtlStr, extend, maxSizeStr, policy] = args
@@ -188,8 +222,8 @@ export function executeBundledScriptSync(
     }
 
     case 'promoteAndClaim': {
-      const [delayedKey, waitingKey, activeKey, pausedKey, leasesKey, prioritizedKey, delayedPrioritiesKey, sequenceKey] = keys
-      const maxCount = toFiniteNumber(args[0]) ?? 1
+      const [delayedKey, waitingKey, activeKey, pausedKey, leasesKey, prioritizedKey, delayedPrioritiesKey, sequenceKey, startsKey] = keys
+      let maxCount = toFiniteNumber(args[0]) ?? 1
       const nowStr = args[1]
       const now = parseScoreBound(nowStr)
       const leaseToken = args[2]
@@ -212,8 +246,14 @@ export function executeBundledScriptSync(
         }
       }
 
-      if (ops.exists(pausedKey) === 1 || maxCount <= 0) {
+      if (ops.exists(pausedKey) === 1) {
         return []
+      }
+      const maxStarts = toFiniteNumber(args[4])
+      const duration = Number(args[5])
+      if (maxStarts !== null) {
+        ops.zremrangebyscore(startsKey, Number.NEGATIVE_INFINITY, now - duration)
+        maxCount = Math.min(maxCount, maxStarts - ops.zcard(startsKey))
       }
 
       const leaseValue = `${nowStr}:${leaseToken}`
@@ -233,6 +273,12 @@ export function executeBundledScriptSync(
         ops.lpush(activeKey, jobId)
         ops.hset(leasesKey, jobId, leaseValue)
         claimed.push(jobId)
+        if (maxStarts !== null) {
+          ops.zadd(startsKey, now, `${jobId}:${leaseToken}`)
+        }
+      }
+      if (maxStarts !== null && claimed.length > 0) {
+        ops.pexpire(startsKey, duration)
       }
 
       return claimed

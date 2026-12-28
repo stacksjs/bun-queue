@@ -22,13 +22,17 @@ function getPropertyByPath(obj: unknown, path: string): unknown {
   return cur
 }
 
+/**
+ * Limits how often something happens. A queue with a `limiter` option uses one to space out the
+ * starts of its jobs; `check()` and `checkByKey()` count uses of your own, separately from those.
+ */
 export class RateLimiter {
   queue: Queue
   options: RateLimiterOptions
 
   constructor(queue: Queue, options: RateLimiterOptions) {
-    if (!Number.isFinite(options.max) || options.max <= 0) {
-      throw new Error('RateLimiter max must be a positive number')
+    if (!Number.isFinite(options.max) || options.max < 1) {
+      throw new Error('RateLimiter max must be at least 1')
     }
     if (!Number.isFinite(options.duration) || options.duration <= 0) {
       throw new Error('RateLimiter duration must be a positive number')
@@ -113,5 +117,40 @@ export class RateLimiter {
    */
   async peekByKey(key: string): Promise<RateLimitResult> {
     return this.runCheck(`${this.queue.name}:${key}`, true)
+  }
+
+  /** The limit for claiming jobs, or undefined when every job has to be checked for its key. */
+  get claimLimit(): { max: number, duration: number } | undefined {
+    if (this.options.keyPrefix) return undefined
+    return { max: Math.floor(this.options.max), duration: Math.ceil(this.options.duration) }
+  }
+
+  /**
+   * Take a start for a claimed job. Returns 0 when it can start now, or the time to start it at.
+   */
+  async reserveStart(jobId: string, data: unknown): Promise<number> {
+    return this.nextStart(this.resolveIdentifier(data), jobId)
+  }
+
+  /**
+   * When a job would start if it was next, without taking the start: 0 for now.
+   */
+  async peekStart(data?: unknown, key?: string): Promise<number> {
+    return this.nextStart(key ? `${this.queue.name}:${key}` : this.resolveIdentifier(data), '')
+  }
+
+  private async nextStart(identifier: string, jobId: string): Promise<number> {
+    return Number(await scriptLoader.execCommand(
+      this.queue.redisClient,
+      'reserveStart',
+      [`${this.queue.getKey('limit-starts')}:${identifier}`, `${this.queue.getKey('limit-planned')}:${identifier}`],
+      [
+        jobId,
+        Math.floor(this.options.max).toString(),
+        Math.ceil(this.options.duration).toString(),
+        Date.now().toString(),
+        `${jobId}:${crypto.randomUUID()}`,
+      ],
+    ))
   }
 }

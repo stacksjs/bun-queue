@@ -17,6 +17,7 @@ export interface BundledScript {
 
 export type ScriptName =
   | 'rateLimit'
+  | 'reserveStart'
   | 'addJob'
   | 'promoteAndClaim'
   | 'heartbeat'
@@ -131,6 +132,61 @@ return { limited, remaining, timeToReset }
   },
 
   /**
+   * Let a claimed job start if its rate limit allows it now, or plan the earliest time that it
+   * does. Planned times count towards the limit, so every job gets one of its own.
+   * KEYS[1] = recent job starts
+   * KEYS[2] = planned job starts
+   * ARGV[1] = jobId ('' = only look)
+   * ARGV[2] = most job starts per window
+   * ARGV[3] = length of the window (ms)
+   * ARGV[4] = now (ms)
+   * ARGV[5] = unique id of this start
+   * Returns: 0 to start now, otherwise the time to start at (ms)
+   */
+  reserveStart: {
+    name: 'reserveStart',
+    numberOfKeys: 2,
+    lua: `
+local jobId = ARGV[1]
+local max = tonumber(ARGV[2])
+local duration = tonumber(ARGV[3])
+local now = tonumber(ARGV[4])
+
+redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', now - duration)
+redis.call('ZREMRANGEBYSCORE', KEYS[2], '-inf', now - duration)
+local wasPlanned = jobId ~= '' and redis.call('ZREM', KEYS[2], jobId) == 1
+local started = redis.call('ZCARD', KEYS[1])
+local planned = redis.call('ZCARD', KEYS[2])
+
+-- A job whose time has come goes ahead of the jobs planned after it
+if started < max and (wasPlanned or started + planned < max) then
+  if jobId ~= '' then
+    redis.call('ZADD', KEYS[1], now, ARGV[5])
+    redis.call('PEXPIRE', KEYS[1], duration)
+  end
+  return 0
+end
+
+-- There is room again once the start that is max places back leaves the window. New jobs line
+-- up behind the planned ones; a job that was planned only waits for the starts.
+local startAt = nil
+if not wasPlanned and planned >= max then
+  local before = redis.call('ZRANGE', KEYS[2], -max, -max, 'WITHSCORES')
+  startAt = math.max(now, tonumber(before[2])) + duration
+else
+  local back = wasPlanned and max or max - planned
+  local before = redis.call('ZRANGE', KEYS[1], -back, -back, 'WITHSCORES')
+  startAt = tonumber(before[2]) + duration
+end
+if jobId ~= '' then
+  redis.call('ZADD', KEYS[2], startAt, jobId)
+  redis.call('PEXPIRE', KEYS[2], startAt - now + duration)
+end
+return startAt
+`.trim(),
+  },
+
+  /**
    * Atomically create a job: reject a taken jobId, a duplicate dedup id or a full queue
    * without writing anything, otherwise reserve the dedup id, store the hash and enqueue it.
    * KEYS[1] = job hash
@@ -237,15 +293,18 @@ return { 1 }
    * KEYS[6] = prioritized zset
    * KEYS[7] = delayed-priorities hash
    * KEYS[8] = priority sequence
+   * KEYS[9] = recent job starts, for the rate limit
    * ARGV[1] = maxCount
    * ARGV[2] = now (ms)
    * ARGV[3] = leaseToken
    * ARGV[4] = promoteLimit
+   * ARGV[5] = most job starts per window ('' = no limit)
+   * ARGV[6] = length of the window (ms)
    * Returns: array of claimed jobIds
    */
   promoteAndClaim: {
     name: 'promoteAndClaim',
-    numberOfKeys: 8,
+    numberOfKeys: 9,
     lua: `
 ${RANK}
 local promoteLimit = tonumber(ARGV[4])
@@ -278,6 +337,11 @@ local maxCount = tonumber(ARGV[1])
 if not maxCount then
   maxCount = 1
 end
+local maxStarts = tonumber(ARGV[5])
+if maxStarts then
+  redis.call('ZREMRANGEBYSCORE', KEYS[9], '-inf', tonumber(ARGV[2]) - tonumber(ARGV[6]))
+  maxCount = math.min(maxCount, maxStarts - redis.call('ZCARD', KEYS[9]))
+end
 if maxCount <= 0 then
   return {}
 end
@@ -301,6 +365,12 @@ for i = 1, maxCount do
   redis.call('LPUSH', KEYS[3], jobId)
   redis.call('HSET', KEYS[5], jobId, leaseValue)
   claimed[#claimed + 1] = jobId
+  if maxStarts then
+    redis.call('ZADD', KEYS[9], tonumber(ARGV[2]), jobId .. ':' .. ARGV[3])
+  end
+end
+if maxStarts and #claimed > 0 then
+  redis.call('PEXPIRE', KEYS[9], tonumber(ARGV[6]))
 end
 
 return claimed

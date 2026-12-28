@@ -6,21 +6,24 @@ Learn how to control the rate at which jobs are processed to prevent overwhelmin
 
 Rate limiting allows you to control how many jobs are processed within a given time window. This is essential when working with external APIs that have rate limits or when you need to protect your own resources.
 
-## Basic Rate Limiting
+## Limit a Queue
 
-Configure rate limiting when creating a queue:
+Set a `limiter` on the queue that processes the jobs:
 
 ```typescript
-import { Queue, RateLimiter } from '@stacksjs/bun-queue'
+import { Queue } from '@stacksjs/bun-queue'
 
-const queue = new Queue('api-calls')
-
-// Create a rate limiter (100 jobs per minute)
-const limiter = new RateLimiter(queue, {
-  max: 100,
-  duration: 60000 // milliseconds
+const queue = new Queue('api-calls', {
+  limiter: {
+    max: 100, // at most 100 jobs start
+    duration: 60_000, // in any 60 seconds
+  },
 })
 ```
+
+Add as many jobs as you like. No more than `max` of them start within any `duration`, across all workers of the queue. The others stay in line and keep their order, so a job with a higher priority still goes first. A retry counts as another start.
+
+The limit applies where jobs are processed: give every process that works on the queue the same `limiter`.
 
 ## Rate Limiter Options
 
@@ -32,11 +35,23 @@ interface RateLimiter {
 }
 ```
 
-## Checking Rate Limits
-
-Before adding a job, check if the rate limit has been exceeded:
+## Is the Queue Limited Right Now?
 
 ```typescript
+const { limited, resetIn } = await queue.isRateLimited()
+if (limited) console.log(`The next job starts in ${resetIn}ms`)
+```
+
+This only looks, it doesn't use up a start. With a `keyPrefix`, pass the key (`queue.isRateLimited('user-1')`) or the data of a job (`queue.isRateLimited(undefined, { userId: 'user-1' })`).
+
+## Limiting Something Else
+
+A `RateLimiter` of your own counts whatever you want to limit, apart from the starts of jobs. For example, to turn away requests instead of queueing them:
+
+```typescript
+import { RateLimiter } from '@stacksjs/bun-queue'
+
+const limiter = new RateLimiter(queue, { max: 100, duration: 60_000 })
 const { limited, remaining, resetIn } = await limiter.check()
 
 if (!limited) {
@@ -72,10 +87,12 @@ const queue = new Queue('api-calls', {
   }
 })
 
-// Each user is limited to 10 requests per minute
+// At most 10 jobs per minute start for each user
 await queue.add({ userId: 'user-1', action: 'fetch' })
 await queue.add({ userId: 'user-2', action: 'fetch' })
 ```
+
+Jobs over the limit of their key are delayed until it has room, so they don't hold up the jobs of other keys.
 
 ### Dynamic Key Generation
 
@@ -118,48 +135,30 @@ if (!result.limited) {
 
 ## Examples
 
-### API Rate Limiting
+### Calling an API with a Limit
 
 ```typescript
 const apiQueue = new Queue('external-api', {
   limiter: {
     max: 1000,
-    duration: 3600000 // 1000 requests per hour
-  }
+    duration: 3_600_000, // 1000 requests per hour
+  },
 })
 
-async function callExternalApi(endpoint: string, data: any) {
-  const limiter = new RateLimiter(apiQueue, apiQueue.options.limiter)
-  const { limited, remaining, resetIn } = await limiter.check()
+apiQueue.process(10, job => fetch(`https://api.example.com${job.data.endpoint}`))
 
-  if (limited) {
-    throw new Error(`Rate limited. Reset in ${Math.ceil(resetIn / 1000)}s`)
-  }
-
-  await apiQueue.add({ endpoint, data })
-  console.log(`API call queued. ${remaining} calls remaining this hour.`)
-}
+await apiQueue.add({ endpoint: '/users' })
 ```
 
-### Per-User Email Rate Limiting
+### Refusing More Emails per User
 
 ```typescript
-const emailQueue = new Queue('emails', {
-  limiter: {
-    max: 5,
-    duration: 3600000, // 5 emails per hour per user
-    keyPrefix: 'recipientId'
-  }
-})
+const emailQueue = new Queue('emails')
+const perUser = new RateLimiter(emailQueue, { max: 5, duration: 3_600_000 })
 
 async function sendEmail(recipientId: string, subject: string, body: string) {
-  const limiter = new RateLimiter(emailQueue, emailQueue.options.limiter)
-  const result = await limiter.checkByKey(recipientId)
-
-  if (result.limited) {
-    console.log(`User ${recipientId} has received too many emails`)
-    return false
-  }
+  const { limited } = await perUser.checkByKey(recipientId)
+  if (limited) return false
 
   await emailQueue.add({ recipientId, subject, body })
   return true
@@ -188,9 +187,7 @@ await requestQueue.add({
 
 1. **Set Appropriate Limits**: Match your rate limits to external API limits with some buffer
 2. **Use Per-Key Limiting**: For multi-user systems, rate limit per user or tenant
-3. **Handle Rate Limit Errors**: Implement proper error handling when rate limited
-4. **Monitor Usage**: Track rate limit hits to understand usage patterns
-5. **Combine with Backoff**: Use exponential backoff when rate limited
+3. **Watch the Backlog**: Jobs that arrive faster than the limit allows keep piling up
 
 ## Next Steps
 

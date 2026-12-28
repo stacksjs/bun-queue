@@ -4,7 +4,6 @@ import type { JobContract } from './job-base'
 import type { JobProcessor } from './job-processor'
 import type { MetricsData } from './metrics'
 import type { HistoryOptions, HistoryPoint } from './metrics-history'
-import type { RateLimitResult } from './rate-limiter'
 import type { DeadLetterQueueOptions, JobOptions, JobStatus, LogLevel, QueueConfig, QueueHooks, QueueOverflowPolicy } from './types'
 import type { InstanceInfo } from './work-coordinator'
 import { CleanupService } from './cleanup'
@@ -81,6 +80,8 @@ const QUEUE_KEYS = new Set([
   'job',
   'leader',
   'limit',
+  'limit-planned',
+  'limit-starts',
   'lock',
   'meta',
   'metrics',
@@ -93,7 +94,7 @@ const QUEUE_KEYS = new Set([
 ])
 
 /** Keys that describe how a queue runs rather than what it holds; `empty()` keeps them. */
-const OPERATIONAL_KEYS = new Set(['coordinator', 'leader', 'lock', 'meta'])
+const OPERATIONAL_KEYS = new Set(['coordinator', 'leader', 'limit', 'limit-starts', 'lock', 'meta'])
 
 /** Outcomes of the `addJob` script. */
 const ADD_ID_TAKEN = 0
@@ -134,7 +135,8 @@ export class Queue<T = any> {
   /** How long an active job may go without a heartbeat (ms); see `QueueConfig.stalledThreshold`. */
   readonly stalledThreshold: number
   protected readonly logger: ReturnType<typeof createLogger> = createLogger()
-  private limiter: RateLimiter | null = null
+  /** Spaces out the starts of jobs, see the `limiter` option. */
+  readonly limiter: RateLimiter | null = null
   private defaultJobOptions: JobOptions | undefined
   private lock: DistributedLock | null = null
   private readonly cronScheduler: CronScheduler
@@ -465,19 +467,6 @@ export class Queue<T = any> {
         const existing = await this.getJob(jobId)
         if (existing) {
           return existing
-        }
-      }
-
-      // Check rate limit if configured; stagger overflow delay with jitter to prevent thundering herds
-      if (this.limiter && enqueue) {
-        const limiterResult = await this.limiter.check(data)
-        if (limiterResult.limited) {
-          const baseDelay = Math.max(limiterResult.resetIn, 1)
-          const jitter = Math.floor(Math.random() * Math.min(250, Math.max(10, Math.floor(baseDelay * 0.2))))
-          const rateDelay = baseDelay + jitter
-          this.logger.warn(`Rate limit exceeded, delaying job by ${rateDelay}ms`)
-          delayMs = Math.max(delayMs, rateDelay)
-          opts.delay = delayMs
         }
       }
 
@@ -1594,23 +1583,14 @@ export class Queue<T = any> {
   }
 
   /**
-   * Check whether the queue is currently rate limited (read-only peek; does not consume a token).
+   * Whether the `limiter` would hold back a job that is next in line, and for how long (ms).
+   * With a `keyPrefix`, pass the key or the data of the job.
    */
   async isRateLimited(key?: string, data?: T): Promise<{ limited: boolean, resetIn: number }> {
-    if (!this.limiter) {
-      return { limited: false, resetIn: 0 }
-    }
-
+    if (!this.limiter) return { limited: false, resetIn: 0 }
     await this.ensureReady()
-
-    const result: RateLimitResult = key
-      ? await this.limiter.peekByKey(key)
-      : await this.limiter.peek(data)
-
-    return {
-      limited: result.limited,
-      resetIn: result.resetIn,
-    }
+    const startAt = await this.limiter.peekStart(data, key)
+    return { limited: startAt > 0, resetIn: startAt > 0 ? Math.max(0, startAt - Date.now()) : 0 }
   }
 
   /**

@@ -103,8 +103,9 @@ describe('Lua script static validation & executor parity', () => {
           `${prefix}:prioritized`,
           `${prefix}:delayed-priorities`,
           `${prefix}:priority-seq`,
+          `${prefix}:limit-starts`,
         ],
-        ['1', String(Date.now()), 'lease-tok-1', '50'],
+        ['1', String(Date.now()), 'lease-tok-1', '50', '', ''],
       )
       expect(claimed).toEqual(['j1'])
 
