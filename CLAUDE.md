@@ -24,17 +24,19 @@ All UI behavior goes through stx directives and the reactive system. No `classLi
 
 ### RULE 4: CHECK STX SOURCE BEFORE GUESSING
 
+`$STX` stands for your checkout of [stacksjs/stx](https://github.com/stacksjs/stx) (look for it next to this repository, or clone it; the published package has no sources).
+
 Before writing **any** frontend code, read these files to know what's available:
 
 | What | File to read |
 |------|-------------|
-| Browser runtime API | `/Users/glennmichaeltorregosa/Documents/Projects/stx/packages/stx/src/signals.ts` |
-| Template directives | `/Users/glennmichaeltorregosa/Documents/Projects/stx/packages/stx/src/process.ts` |
-| Expression evaluation | `/Users/glennmichaeltorregosa/Documents/Projects/stx/packages/stx/src/expressions.ts` |
-| Reactive system | `/Users/glennmichaeltorregosa/Documents/Projects/stx/packages/stx/src/reactivity.ts` |
-| SPA router | `/Users/glennmichaeltorregosa/Documents/Projects/stx/packages/router/src/client.ts` |
-| Browser composables | `/Users/glennmichaeltorregosa/Documents/Projects/stx/packages/stx/src/browser-composables.ts` |
-| Composable types | `/Users/glennmichaeltorregosa/Documents/Projects/stx/packages/stx/src/composables.ts` |
+| Browser runtime API | `$STX/packages/stx/src/signals.ts` |
+| Template directives | `$STX/packages/stx/src/process.ts` |
+| Expression evaluation | `$STX/packages/stx/src/expressions.ts` |
+| Reactive system | `$STX/packages/stx/src/reactivity.ts` |
+| SPA router | `$STX/packages/router/src/client.ts` |
+| Browser composables | `$STX/packages/stx/src/browser-composables.ts` |
+| Composable types | `$STX/packages/stx/src/composables.ts` |
 
 Search for `window.stx = {` in `signals.ts` to see every function exposed to the browser. Search for `window.` assignments after it to see all globals.
 
@@ -42,10 +44,10 @@ Search for `window.stx = {` in `signals.ts` to see every function exposed to the
 
 If stx is missing a composable, directive, or has a bug:
 
-1. Fix it in `/Users/glennmichaeltorregosa/Documents/Projects/stx/packages/stx/src/`
+1. Fix it in `$STX/packages/stx/src/`
 2. Take inspiration from Vue 3 Composition API, Svelte 5 runes, React hooks
-3. Rebuild: `cd /Users/glennmichaeltorregosa/Documents/Projects/stx/packages/stx && bun --bun build.ts`
-4. If router changes: `cd /Users/glennmichaeltorregosa/Documents/Projects/stx/packages/router && bun --bun build.ts`
+3. Rebuild: `cd $STX/packages/stx && bun --bun build.ts`
+4. If router changes: `cd $STX/packages/router && bun --bun build.ts`
 5. Test in bun-queue devtools: `cd packages/devtools && bun --watch serve.ts`
 
 ---
@@ -315,13 +317,13 @@ packages/
     serve.ts            # Dev entry -> devtools/src/serve-dashboard.ts
 ```
 
-**stx (bun-linked):** `/Users/glennmichaeltorregosa/Documents/Projects/stx`
+**stx:** `$STX`, installed from npm unless you `bun link` it
 
 ## RUNNING
 
 - Dev server: `cd packages/devtools && bun --watch serve.ts` (port 4400)
-- Build stx: `cd /Users/glennmichaeltorregosa/Documents/Projects/stx/packages/stx && bun --bun build.ts`
-- Build router: `cd /Users/glennmichaeltorregosa/Documents/Projects/stx/packages/router && bun --bun build.ts`
+- Build stx: `cd $STX/packages/stx && bun --bun build.ts`
+- Build router: `cd $STX/packages/router && bun --bun build.ts`
 
 ## CORRECT PATTERNS
 
