@@ -35,7 +35,7 @@ interface RateLimiter {
 }
 ```
 
-## Is the Queue Limited Right Now?
+## Checking the Limit
 
 ```typescript
 const { limited, resetIn } = await queue.isRateLimited()
