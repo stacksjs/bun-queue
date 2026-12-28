@@ -126,7 +126,7 @@ if (!existsSync(devtoolsDistCli)) {
   throw new Error('Published packages/devtools/dist/cli.js does not exist (run `bun run build` first)')
 }
 const devtoolsFiles = inspectTarball('packages/devtools')
-for (const required of ['LICENSE.md', 'README.md', 'dist/index.js', 'dist/index.d.ts', 'dist/cli.js', 'pages/index.stx', 'pages/dlq.stx', 'pages/schedules.stx']) {
+for (const required of ['LICENSE.md', 'README.md', 'dist/index.js', 'dist/index.d.ts', 'dist/cli.js']) {
   if (!devtoolsFiles.has(required)) {
     throw new Error(`@stacksjs/bun-queue-dashboard tarball is missing ${required}`)
   }
@@ -134,6 +134,36 @@ for (const required of ['LICENSE.md', 'README.md', 'dist/index.js', 'dist/index.
 const dashCliCheck = Bun.spawnSync(['bun', devtoolsDistCli, '--help'], { stdout: 'pipe', stderr: 'pipe' })
 if (!dashCliCheck.success || !dashCliCheck.stdout.toString().includes('bun-queue dashboard')) {
   throw new Error(`Published devtools dist/cli.js failed --help check: ${dashCliCheck.stderr.toString()}`)
+}
+
+// 6. Open every dashboard page of the built package, started outside the repository
+const pageFiles = [...devtoolsFiles].filter(file => file.startsWith('dist/pages/'))
+if (pageFiles.length === 0) throw new Error('@stacksjs/bun-queue-dashboard tarball contains no pages')
+const dashboardDir = mkdtempSync(join(tmpdir(), 'bun-queue-dashboard-'))
+const dashboard = Bun.spawn(['bun', devtoolsDistCli, '--port', '0', '--redis', '127.0.0.1:1', '--queues', 'verify'], {
+  cwd: dashboardDir,
+  stdout: 'pipe',
+  stderr: 'inherit',
+})
+try {
+  let output = ''
+  let address: string | undefined
+  for await (const chunk of dashboard.stdout.pipeThrough(new TextDecoderStream())) {
+    output += chunk
+    address = output.match(/listening at (http:\S+)/)?.[1]
+    if (address) break
+  }
+  if (!address) throw new Error(`Published dashboard did not start: ${output}`)
+  for (const file of pageFiles) {
+    const path = file.slice('dist/pages'.length, -'.html'.length).replace('[id]', 'some-id').replace(/^\/index$/, '/')
+    const response = await fetch(address + path)
+    const html = await response.text()
+    if (!response.ok || !html.includes('</html>')) throw new Error(`Published dashboard page ${path} returned ${response.status}`)
+  }
+}
+finally {
+  dashboard.kill()
+  rmSync(dashboardDir, { recursive: true, force: true })
 }
 
 // eslint-disable-next-line no-console
