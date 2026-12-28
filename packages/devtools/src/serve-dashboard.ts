@@ -30,11 +30,13 @@ import {
   parsePaginationParams,
   pauseQueueById,
   removeDlqJob,
+  republishAllDlqJobs,
   republishDlqJob,
   resolveConfig,
   resolveWsUrl,
   resumeCronSchedule,
   resumeQueueById,
+  retryAllFailedJobs,
   retryJobById,
   triggerCronSchedule,
   updateJobData,
@@ -689,6 +691,17 @@ export function dashboardRequestHandlers(
     const notFound = (what: string): Response => Response.json({ error: `${what} not found` }, { status: 404 })
     const badRequest = (msg: string): Response => Response.json({ error: msg }, { status: 400 })
     const methodNotAllowed = (): Response => Response.json({ error: 'Method not allowed' }, { status: 405 })
+
+    // POST /api/jobs/retry-all | /api/dlq/republish-all, with { queue } for one queue only
+    if (pathname === '/api/jobs/retry-all' || pathname === '/api/dlq/republish-all') {
+      if (req.method !== 'POST') return methodNotAllowed()
+      const csrfErr = checkCsrf()
+      if (csrfErr) return csrfErr
+      const { queue } = await readBody()
+      if (queue !== undefined && (typeof queue !== 'string' || !queue)) return badRequest('"queue" must be the name of a queue')
+      const result = await (pathname === '/api/jobs/retry-all' ? retryAllFailedJobs : republishAllDlqJobs)(resolved, queue)
+      return result ? Response.json(result) : notFound('Queue')
+    }
 
     // POST /api/jobs/bulk-retry
     if (pathname === '/api/jobs/bulk-retry') {
@@ -1418,6 +1431,8 @@ export async function serveDashboard(options: DashboardConfig = {}): Promise<Das
             isApi,
           )
         }
+        // Changing all jobs of a large queue takes as long as it takes
+        srv.timeout(req, 0)
       }
 
       // 4. Static JSON API routes

@@ -209,3 +209,43 @@ it('relays progress, and why a job was moved to the dead letter queue', async ()
     ['dashboard', 'job.dead_letter', 'out of attempts'],
   ])
 })
+
+describe('all jobs at once', () => {
+  async function fail(queue: Queue<any>, count: number, options = {}): Promise<void> {
+    for (let n = 0; n < count; n++) await queue.add({ n }, { attempts: 1, ...options })
+    let failed = 0
+    await new Promise<void>((resolve) => {
+      queue.events.on('jobFailed', () => { if (++failed === count) resolve() })
+      queue.process(1, async () => { throw new Error('nope') })
+    })
+    await queue.pause({ waitForActive: true })
+  }
+
+  it('retries the failed jobs of one queue or all queues', async () => {
+    const [a, b] = [open('a'), open('b')]
+    await fail(a, 60)
+    await fail(b, 2)
+    const call = client(a, b)
+    expect((await call('/api/jobs/retry-all', 'POST', { queue: 'missing' })).status).toBe(404)
+    expect((await call('/api/jobs/retry-all', 'POST', { queue: 5 })).status).toBe(400)
+    expect((await call('/api/jobs/retry-all')).status).toBe(405)
+    expect((await b.getJobCounts()).failed).toBe(2)
+
+    expect((await call('/api/jobs/retry-all', 'POST', { queue: 'a' })).body).toEqual({ retried: 60 })
+    expect((await a.getJobCounts()).failed).toBe(0)
+    expect((await call('/api/jobs/retry-all', 'POST', {})).body).toEqual({ retried: 2 })
+    expect((await call('/api/jobs/retry-all', 'POST', {})).body).toEqual({ retried: 0 })
+  })
+
+  it('republishes the dead letters of one queue or all queues', async () => {
+    const [a, b] = [open('a'), open('b')]
+    await fail(a, 3, { deadLetter: true })
+    await fail(b, 1, { deadLetter: true })
+    const call = client(a, b)
+    // The last ones get there after they are reported as failed
+    while ((await call('/api/dlq')).body.length < 4) await Bun.sleep(5)
+    expect((await call('/api/dlq/republish-all', 'POST', { queue: 'a' })).body).toEqual({ republished: 3, failed: 0 })
+    expect((await call('/api/dlq')).body).toHaveLength(1)
+    expect((await call('/api/dlq/republish-all', 'POST', {})).body).toEqual({ republished: 1, failed: 0 })
+  })
+})

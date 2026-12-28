@@ -5,6 +5,7 @@
 @section('content')
 <script client>
   import { connectDashboardSocket } from '../functions/realtime'
+  import { responseError } from '../functions/requests'
   import { useQueues } from '../stores/queues'
 
   useHead({ title: 'Dead Letter Queue — bun-queue' })
@@ -29,6 +30,8 @@
   const errorMessage = state<string>('')
   const actionMessage = state<string>('')
   const confirmingClear = state<boolean>(false)
+  const confirmingRepublish = state<boolean>(false)
+  const republishing = state<boolean>(false)
   const confirmDeleteKey = state<string>('')
   const wsStatus = state<string>('CLOSED')
 
@@ -82,6 +85,34 @@
       })
   }
 
+  function republishAll(): void {
+    const queue = selectedQueue()
+    errorMessage.set('')
+    actionMessage.set('')
+    republishing.set(true)
+    fetch('/api/dlq/republish-all', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'fetch' },
+      body: JSON.stringify(queue ? { queue } : {}),
+    })
+      .then(async (res: Response) => {
+        if (!res.ok) throw await responseError(res, 'Republish failed')
+        return res.json()
+      })
+      .then((r: { republished: number, failed: number }) => {
+        actionMessage.set('Republished ' + r.republished + ' job(s)' + (r.failed > 0 ? ', ' + r.failed + ' could not be republished' : ''))
+        pageOffset.set(0)
+        loadDlq()
+      })
+      .catch((err: unknown) => {
+        errorMessage.set(err instanceof Error ? err.message : 'Republish failed')
+      })
+      .finally(() => {
+        republishing.set(false)
+        confirmingRepublish.set(false)
+      })
+  }
+
   function confirmRemoveJob(job: DlqJob): void {
     errorMessage.set('')
     actionMessage.set('')
@@ -126,6 +157,7 @@
     selectedQueue.set(val)
     pageOffset.set(0)
     confirmingClear.set(false)
+    confirmingRepublish.set(false)
     confirmDeleteKey.set('')
     loadDlq()
   }
@@ -187,6 +219,14 @@
       <button type='button' @click='loadDlq()' class='px-3 py-2 text-sm text-zinc-300 hover:text-zinc-50 bg-[#1e1e26] border border-zinc-800 rounded-md hover:border-indigo-500 cursor-pointer'>
         Refresh
       </button>
+      <button :if='totalJobs() > 0 && !confirmingRepublish()' type='button' @click='confirmingRepublish.set(true)' class='px-3 py-2 text-emerald-300 text-sm bg-emerald-500/10 hover:bg-emerald-500/20 border border-emerald-500/30 rounded-md cursor-pointer'>
+        Republish All
+      </button>
+      <div :if='confirmingRepublish()' class='inline-flex gap-2 items-center px-3 py-1.5 text-emerald-300 text-xs bg-emerald-500/10 border border-emerald-500/30 rounded-md'>
+        <span>Republish {{ totalJobs() }} job(s) of {{ selectedQueue() || "all queues" }}?</span>
+        <button type='button' :disabled='republishing()' @click='republishAll()' class='px-2 py-0.5 text-white bg-emerald-600 border-none rounded disabled:opacity-40 cursor-pointer'>Confirm</button>
+        <button type='button' @click='confirmingRepublish.set(false)' class='px-2 py-0.5 text-zinc-300 bg-zinc-800 border-none rounded cursor-pointer'>Cancel</button>
+      </div>
       <button :if='selectedQueue() && !confirmingClear()' type='button' @click='confirmingClear.set(true)' class='px-3 py-2 text-red-400 text-sm bg-red-500/10 hover:bg-red-500/20 border border-red-500/30 rounded-md cursor-pointer'>
         Clear DLQ
       </button>

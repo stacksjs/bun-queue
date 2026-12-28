@@ -54,6 +54,8 @@
   const pendingUpdates = state<number>(0)
   const selectedKeys = state<string[]>([])
   const confirmingBulkDelete = state<boolean>(false)
+  const confirmingRetryAll = state<boolean>(false)
+  const retryingAll = state<boolean>(false)
   const wsStatus = state<string>('CLOSED')
 
   let hasLoaded = false
@@ -102,6 +104,7 @@
   }, 250)
 
   function setStatusFilter(next: string): void {
+    confirmingRetryAll.set(false)
     activeFilter.set(next)
     pageOffset.set(0)
     selectedKeys.set([])
@@ -110,6 +113,7 @@
   }
 
   function onQueueFilterChange(q: string): void {
+    confirmingRetryAll.set(false)
     selectedQueue.set(q)
     pageOffset.set(0)
     selectedKeys.set([])
@@ -118,6 +122,7 @@
   }
 
   function onSearchInput(val: string): void {
+    confirmingRetryAll.set(false)
     searchQuery.set(val)
     debouncedSearchFetch()
   }
@@ -206,6 +211,38 @@
       })
       .catch((err: unknown) => {
         actionError.set(err instanceof Error ? err.message : 'Retry failed')
+      })
+  }
+
+  // It retries what the list shows, which a search would narrow down
+  const canRetryAll = derived<boolean>(() => activeFilter() === 'failed' && !searchQuery().trim() && totalJobs() > 0)
+
+  function retryAll(): void {
+    const queue = selectedQueue()
+    actionError.set('')
+    actionMessage.set('')
+    retryingAll.set(true)
+    fetch('/api/jobs/retry-all', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'fetch' },
+      body: JSON.stringify(queue ? { queue } : {}),
+    })
+      .then(async (res: Response) => {
+        if (!res.ok) throw await responseError(res, 'Retry failed')
+        return res.json()
+      })
+      .then((r: { retried: number }) => {
+        actionMessage.set('Retried ' + r.retried + ' job(s)')
+        selectedKeys.set([])
+        pageOffset.set(0)
+        fetchPage()
+      })
+      .catch((err: unknown) => {
+        actionError.set(err instanceof Error ? err.message : 'Retry failed')
+      })
+      .finally(() => {
+        retryingAll.set(false)
+        confirmingRetryAll.set(false)
       })
   }
 
@@ -367,6 +404,17 @@
     <div class='relative flex-1 max-w-[260px] min-w-[180px]'>
       <svg class='absolute left-3 top-1/2 text-zinc-400 pointer-events-none -translate-y-1/2' aria-hidden='true' width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><circle cx='11' cy='11' r='8'/><line x1='21' y1='21' x2='16.65' y2='16.65'/></svg>
       <input type='text' aria-label='Search jobs' class='pl-9 pr-3 py-2 w-full text-sm text-zinc-50 bg-[#141419] border border-zinc-800 outline-none rounded-md focus:border-indigo-500 duration-150 transition-colors search-input' :value='searchQuery()' @input='onSearchInput($event.target.value)' placeholder='Search jobs...'>
+    </div>
+
+    <div class='flex gap-2 items-center'>
+      <button :if='canRetryAll() && !confirmingRetryAll()' type='button' @click='confirmingRetryAll.set(true)' class='px-3 py-2 text-amber-300 text-sm bg-amber-500/10 hover:bg-amber-500/20 border border-amber-500/30 rounded-md cursor-pointer'>
+        Retry All Failed
+      </button>
+      <div :if='confirmingRetryAll()' class='inline-flex gap-2 items-center px-3 py-1.5 text-amber-300 text-xs bg-amber-500/10 border border-amber-500/30 rounded-md'>
+        <span>Retry {{ totalJobs() }} failed job(s) of {{ selectedQueue() || "all queues" }}?</span>
+        <button type='button' :disabled='retryingAll()' @click='retryAll()' class='px-2 py-0.5 text-white bg-amber-600 border-none rounded disabled:opacity-40 cursor-pointer'>Confirm</button>
+        <button type='button' @click='confirmingRetryAll.set(false)' class='px-2 py-0.5 text-zinc-300 bg-zinc-800 border-none rounded cursor-pointer'>Cancel</button>
+      </div>
     </div>
 
     <!-- Bulk actions with inline delete confirmation -->

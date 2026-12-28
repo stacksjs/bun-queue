@@ -66,4 +66,4 @@ Behind a reverse proxy, set `trustProxy` to the addresses of your proxies, or to
 
 - **Single-port HTTP + WebSocket (`/ws`)** with automatic `ws:` / `wss:` protocol detection and short-lived WS auth tokens.
 - **Security hardening**: constant-time Basic Auth, same-origin CSRF protection, WebSocket origin validation, sliding-window rate limiting, and defense-in-depth security headers (`X-Frame-Options`, `CSP`, `nosniff`, `Cache-Control: no-store` on `/api/*`).
-- **Operational controls**: Pause/Resume/Empty/Clean queues, enqueue new jobs via JSON modal, bulk retry/delete jobs, Dead Letter Queue republish/clear (`/dlq`), Cron Schedule pause/resume/unschedule (`/schedules`), interactive D3 dependency graph (`/dependencies`), and Prometheus-backed latency/throughput metrics (`/metrics`).
+- **Operational controls**: Pause/Resume/Empty/Clean queues, enqueue new jobs via JSON modal, retry or delete selected jobs, retry all failed ones, Dead Letter Queue republish (one or all) and clear (`/dlq`), Cron Schedule pause/resume/unschedule (`/schedules`), interactive D3 dependency graph (`/dependencies`), and Prometheus-backed latency/throughput metrics (`/metrics`).

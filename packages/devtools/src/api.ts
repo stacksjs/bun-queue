@@ -142,6 +142,13 @@ function findQueue(config: DashboardConfig, queueName: string): any | undefined 
 // Helpers
 // ---------------------------------------------------------------------------
 
+/** The queue of that name, or all queues without one. Returns null if there is no such queue. */
+function selectQueues(config: DashboardConfig, queueName?: string): any[] | null {
+  if (!queueName) return getQueuesFromConfig(config)
+  const queue = findQueue(config, queueName)
+  return queue ? [queue] : null
+}
+
 function formatTimestamp(ts?: number): string {
   if (!ts || !Number.isFinite(ts) || ts <= 0) return ''
   return new Date(ts).toISOString()
@@ -782,6 +789,14 @@ export async function bulkRetryJobs(
   return { retried, skipped, failed }
 }
 
+/** Retry all failed jobs of one queue or of every queue. Returns null if there is no such queue. */
+export async function retryAllFailedJobs(config: DashboardConfig, queueName?: string): Promise<{ retried: number } | null> {
+  const queues = selectQueues(config, queueName)
+  if (!queues) return null
+  const counts = await Promise.all(queues.map(queue => queue.retryAllFailed() as Promise<number>))
+  return { retried: counts.reduce((sum, count) => sum + count, 0) }
+}
+
 /** Delete many jobs. Jobs that are running are reported as `skipped`. */
 export async function bulkDeleteJobs(
   config: DashboardConfig,
@@ -929,6 +944,19 @@ export async function republishDlqJob(config: DashboardConfig, queueId: string, 
   if (!q || typeof q.republishDeadLetterJob !== 'function') return false
   const republished = await q.republishDeadLetterJob(jobId, { resetRetries: true })
   return Boolean(republished)
+}
+
+/** Republish all dead letters of one queue or of every queue. Returns null if there is no such queue. */
+export async function republishAllDlqJobs(config: DashboardConfig, queueName?: string): Promise<{ republished: number, failed: number } | null> {
+  const queues = selectQueues(config, queueName)
+  if (!queues) return null
+  const results = await Promise.all(queues.map(queue =>
+    queue.getDeadLetterQueue().republishAll({ resetRetries: true }) as Promise<{ republished: number, failed: number }>,
+  ))
+  return results.reduce((sum, { republished, failed }) => ({
+    republished: sum.republished + republished,
+    failed: sum.failed + failed,
+  }), { republished: 0, failed: 0 })
 }
 
 export async function removeDlqJob(config: DashboardConfig, queueId: string, jobId: string): Promise<boolean> {
