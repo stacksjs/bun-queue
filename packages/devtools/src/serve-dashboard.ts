@@ -1342,6 +1342,8 @@ export async function serveDashboard(options: DashboardConfig = {}): Promise<Das
   const assetCacheScope = config.auth?.enabled ? 'private' : 'public'
 
   const server = Bun.serve<WsSocketData>({
+    // Rendering a page for the first time can take longer than the default of 10 seconds on a busy machine
+    idleTimeout: 120,
     hostname: config.host,
     port: config.port,
     maxRequestBodySize,
