@@ -28,6 +28,7 @@
     pending: '#f59e0b',
     delayed: '#38bdf8',
     paused: '#fbbf24',
+    blocked: '#a78bfa',
     failed: '#ef4444',
   }
   const DEFAULT_STATUS_COLOR = '#a1a1aa'

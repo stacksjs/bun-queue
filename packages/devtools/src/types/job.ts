@@ -28,4 +28,6 @@ export enum JobStatus {
   COMPLETED = 'completed',
   FAILED = 'failed',
   DELAYED = 'delayed',
+  PAUSED = 'paused',
+  BLOCKED = 'blocked',
 }

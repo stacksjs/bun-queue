@@ -303,7 +303,7 @@
         Empty Queue
       </button>
       <div :if='confirmingEmpty()' class='inline-flex gap-2 items-center px-3 py-1 text-red-300 text-xs bg-red-500/10 border border-red-500/30 rounded-md'>
-        <span>Remove all waiting and delayed jobs?</span>
+        <span>Remove all jobs that have not started?</span>
         <button type='button' @click='confirmEmpty()' class='px-2 py-0.5 text-white bg-red-600 border-none rounded cursor-pointer'>Confirm</button>
         <button type='button' @click='confirmingEmpty.set(false)' class='px-2 py-0.5 text-zinc-300 bg-zinc-800 border-none rounded cursor-pointer'>Cancel</button>
       </div>

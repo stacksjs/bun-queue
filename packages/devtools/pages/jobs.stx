@@ -352,6 +352,7 @@
       <button type='button' class='px-3 py-1.5 font-medium text-sm text-zinc-400 hover:text-zinc-50 hover:bg-[#1e1e26] border-none rounded duration-150 transition-all cursor-pointer filter-btn' :class='{ active: activeFilter() === "failed" }' :aria-pressed='String(activeFilter() === "failed")' @click='setStatusFilter("failed")'>Failed</button>
       <button type='button' class='px-3 py-1.5 font-medium text-sm text-zinc-400 hover:text-zinc-50 hover:bg-[#1e1e26] border-none rounded duration-150 transition-all cursor-pointer filter-btn' :class='{ active: activeFilter() === "delayed" }' :aria-pressed='String(activeFilter() === "delayed")' @click='setStatusFilter("delayed")'>Delayed</button>
       <button type='button' class='px-3 py-1.5 font-medium text-sm text-zinc-400 hover:text-zinc-50 hover:bg-[#1e1e26] border-none rounded duration-150 transition-all cursor-pointer filter-btn' :class='{ active: activeFilter() === "paused" }' :aria-pressed='String(activeFilter() === "paused")' @click='setStatusFilter("paused")'>Paused</button>
+      <button type='button' class='px-3 py-1.5 font-medium text-sm text-zinc-400 hover:text-zinc-50 hover:bg-[#1e1e26] border-none rounded duration-150 transition-all cursor-pointer filter-btn' :class='{ active: activeFilter() === "blocked" }' :aria-pressed='String(activeFilter() === "blocked")' @click='setStatusFilter("blocked")'>Blocked</button>
     </div>
 
     <select

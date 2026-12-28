@@ -116,11 +116,12 @@ describe('bun-queue-dashboard', () => {
       const queues = await fetchQueues(cfg)
       expect(queues.length).toBe(1)
       expect(queues[0].status).toBe('paused')
-      // Only j1 is waiting (j2 is in dependency-wait, batch job is isolated); paused flag MUST NOT inflate total!
-      expect(queues[0].jobCount).toBe(1)
+      // j1 is waiting and j2 blocked; the batch has its own queue, and the pause flag is not a job
+      expect(queues[0].jobCount).toBe(2)
+      expect((await fetchJobs(cfg, 'emails', 'blocked')).map(job => [job.id, job.status])).toEqual([[j2.id, 'blocked']])
 
       const stats = await fetchDashboardStats(cfg)
-      expect(stats.totalJobs).toBe(1)
+      expect(stats.totalJobs).toBe(2)
       expect(stats.uptime).toBeGreaterThanOrEqual(0)
 
       const graph = await fetchDependencyGraph(cfg)

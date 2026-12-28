@@ -32,7 +32,7 @@ const defaultConfig: Required<Pick<DashboardConfig, 'port' | 'host'>> = {
   host: '127.0.0.1',
 }
 
-const VALID_JOB_STATUSES = new Set<string>(['all', 'waiting', 'active', 'completed', 'failed', 'delayed', 'paused'])
+const VALID_JOB_STATUSES = new Set<string>(['all', 'waiting', 'active', 'completed', 'failed', 'delayed', 'paused', 'blocked'])
 const MAX_GRAPH_JOBS = 100
 const GRAPH_JOBS_PER_STATUS = 50
 const MINUTE = 60_000
@@ -49,7 +49,7 @@ const RECENT: HistoryOptions = { range: 5 * MINUTE, interval: MINUTE }
 const MAX_PAGE_LIMIT = 100
 const HYDRATION_CHUNK_SIZE = 25
 /** The order in which a listing over all states shows them: what is happening now comes first. */
-const LISTED_STATUSES = ['active', 'waiting', 'paused', 'delayed', 'failed', 'completed'] as const
+const LISTED_STATUSES = ['active', 'waiting', 'paused', 'delayed', 'blocked', 'failed', 'completed'] as const
 /** Jobs one search request reads at most. */
 const MAX_SEARCHED_JOBS = 5000
 
@@ -160,6 +160,12 @@ function sumJobCounts(counts: Record<string, number>): number {
     + (counts.failed || 0)
     + (counts.delayed || 0)
     + (counts.paused || 0)
+    + (counts.blocked || 0)
+}
+
+/** Jobs that have not started, whatever they wait for. */
+function countPending(counts: Record<string, number>): number {
+  return (counts.waiting || 0) + (counts.delayed || 0) + (counts.paused || 0) + (counts.blocked || 0)
 }
 
 export function parsePaginationParams(url: URL): { limit: number, offset: number } {
@@ -303,7 +309,7 @@ export async function fetchQueues(config: DashboardConfig): Promise<Queue[]> {
       name: getQueueId(q),
       status: deriveQueueStatus(counts, isPaused),
       jobCount: total,
-      pendingJobs: (counts.waiting || 0) + (counts.delayed || 0) + (counts.paused || 0),
+      pendingJobs: countPending(counts),
       activeJobs: counts.active || 0,
       completedJobs: counts.completed || 0,
       failedJobs: counts.failed || 0,
@@ -387,7 +393,7 @@ export async function fetchQueueById(config: DashboardConfig, id: string): Promi
     name: getQueueId(q),
     status: deriveQueueStatus(counts, isPaused),
     jobCount: total,
-    pendingJobs: (counts.waiting || 0) + (counts.delayed || 0) + (counts.paused || 0),
+    pendingJobs: countPending(counts),
     activeJobs: counts.active || 0,
     completedJobs: counts.completed || 0,
     failedJobs: counts.failed || 0,
@@ -476,7 +482,7 @@ async function findJob(config: DashboardConfig, id: string, queueName?: string):
 async function getJobStatus(job: any): Promise<string> {
   const state = await job.getState()
   // "unknown" is a job that changed its state between two reads
-  return state === 'unknown' || state === 'dependency-wait' ? JobStatus.WAITING : state
+  return state === 'unknown' ? JobStatus.WAITING : state
 }
 
 async function describeJob({ q, job }: { q: any, job: any }): Promise<JobData> {
@@ -517,7 +523,7 @@ async function summarizeGroup(name: string, queues: any[]): Promise<JobGroup> {
     name,
     jobCount: counts.reduce((total, count) => total + sumJobCounts(count), 0),
     activeJobs: sum('active'),
-    waitingJobs: sum('waiting', 'delayed', 'paused'),
+    waitingJobs: sum('waiting', 'delayed', 'paused', 'blocked'),
     completedJobs: sum('completed'),
     failedJobs: sum('failed'),
   }
@@ -1090,13 +1096,8 @@ export async function fetchDependencyGraph(config: DashboardConfig): Promise<Job
   interface Found { q: any, job: any, status: string }
   const queues = getQueuesFromConfig(config)
 
-  const lists = await Promise.all(queues.flatMap((q: any) => [
-    q.redisClient.send('SMEMBERS', [`${q.keyPrefix}:dependency-wait`])
-      .then((ids: string[] | null) => hydrateJobsChunked(q, (ids ?? []).slice(0, MAX_GRAPH_JOBS)))
-      .then((jobs: any[]) => jobs.map((job): Found => ({ q, job, status: JobStatus.WAITING }))),
-    ...LISTED_STATUSES.map(async status =>
-      (await q.getJobs(status, 0, GRAPH_JOBS_PER_STATUS - 1)).map((job: any): Found => ({ q, job, status }))),
-  ]))
+  const lists = await Promise.all(queues.flatMap((q: any) => LISTED_STATUSES.map(async status =>
+    (await q.getJobs(status, 0, GRAPH_JOBS_PER_STATUS - 1)).map((job: any): Found => ({ q, job, status })))))
   const known = new Map<string, Found>(lists.flat().map((found: Found) => [String(found.job.id), found]))
   const dependenciesOf = ({ job }: Found): string[] => (job.dependencies ?? []).map(String)
 

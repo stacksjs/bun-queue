@@ -16,6 +16,7 @@ export function badgeClass(status: string): string {
     pending: 'bg-amber-500/15 text-amber-400',
     delayed: 'bg-sky-500/15 text-sky-400',
     paused: 'bg-amber-500/15 text-amber-400',
+    blocked: 'bg-violet-500/15 text-violet-400',
     idle: 'bg-zinc-500/15 text-zinc-400',
     stopped: 'bg-red-500/15 text-red-400',
   }

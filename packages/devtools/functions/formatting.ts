@@ -44,6 +44,7 @@ export function statusLabel(status: string): string {
     failed: 'Failed',
     waiting: 'Waiting',
     delayed: 'Delayed',
+    blocked: 'Blocked',
   }
   return map[status] || status
 }
