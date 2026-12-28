@@ -133,7 +133,7 @@ cli
   .option('--sleep <ms>', 'Time in ms between two looks for jobs when idle, if Redis cannot tell about new ones', { default: 50 })
   .option('--tries <count>', 'Attempts for jobs that set none (default: 3)')
   .option('--retry-delay <ms>', 'Time between attempts for jobs without a backoff (default: 1000, doubling)')
-  .option('--memory <mb>', 'Memory limit in MB (0 = unlimited)', { default: 256 })
+  .option('--memory <mb>', 'Stop after a job once the process uses this many MB (0 = unlimited)', { default: 256 })
   .option('--max-jobs <count>', 'Stop after processing N jobs (0 = unlimited)', { default: 0 })
   .option('--max-time <seconds>', 'Stop after running N seconds (0 = unlimited)', { default: 0 })
   .option('--strategy <mode>', 'Multi-queue selection strategy (weighted, round-robin, priority)', { default: 'weighted' })

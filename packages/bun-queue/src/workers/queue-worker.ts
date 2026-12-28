@@ -23,7 +23,7 @@ export interface WorkerOptions {
   queueStrategy?: QueueSchedulingStrategy
   /** Time in ms between the attempts of a job that has no backoff of its own. */
   delay?: number
-  memory?: number // Memory limit in MB
+  memory?: number // Stop after a job once the process uses this many MB (default: 0 = unlimited)
   timeout?: number // Job timeout in ms
   sleep?: number // Time between two looks for jobs in ms when there are none, where Redis can't tell about new ones
   /** Attempts for a job that sets none (default: 3). */
@@ -166,7 +166,7 @@ export class QueueWorker {
       concurrency: Math.max(1, Math.floor(options.concurrency ?? 1)),
       queueStrategy: options.queueStrategy ?? (this.weightedQueues.some(q => q.weight > 1) ? 'weighted' : 'priority'),
       delay: options.delay,
-      memory: options.memory ?? 128,
+      memory: options.memory ?? 0,
       timeout: options.timeout ?? 60000,
       sleep: options.sleep ?? 50,
       maxTries: options.maxTries,
@@ -461,7 +461,8 @@ export class QueueWorker {
       }
     }
 
-    if (this.options.memory > 0) {
+    // A worker that starts above the limit still gets something done before it is restarted
+    if (this.options.memory > 0 && totalFinished > 0) {
       const memoryUsageMB = process.memoryUsage().rss / 1024 / 1024
       if (memoryUsageMB >= this.options.memory) {
         this.stopStatus = 12

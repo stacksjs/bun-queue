@@ -58,7 +58,8 @@ interface WorkerOptions {
   concurrency?: number
   // Multi-queue scheduling strategy: 'priority' | 'round-robin' | 'weighted'
   queueStrategy?: 'priority' | 'round-robin' | 'weighted'
-  // Memory limit in MB before graceful stop (0 = unlimited)
+  // Stop after a job once the whole process uses this many MB (default: 0 = unlimited;
+  // the CLI, whose process does nothing else, stops at 256)
   memory?: number
   // Per-job timeout in milliseconds (0 = no timeout)
   timeout?: number
