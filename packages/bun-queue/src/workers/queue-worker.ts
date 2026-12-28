@@ -289,7 +289,7 @@ export class QueueWorker {
     this.sleepCancel?.()
 
     if (options.wait && this.workPromise) {
-      if (options.timeout && options.timeout > 0) {
+      if (options.timeout !== undefined) {
         await drainRunningJobs([this.workPromise], this.activeControllers, options.timeout, this.logger)
       }
       else {
@@ -353,6 +353,7 @@ export class QueueWorker {
 
       const queue = conn.queue(queueName)
       await queue.ensureReady()
+      queue.startCleanup()
 
       const { ids, leaseToken, claimedAt } = await claimJobs(queue, available)
       for (const jobId of ids) {
@@ -457,22 +458,14 @@ export class QueueWorker {
     return false
   }
 
-  private sleep(ms: number): Promise<void> {
-    return new Promise((resolve) => {
-      let settled = false
-      const finish = () => {
-        if (settled) return
-        settled = true
-        if (this.sleepCancel === finish) {
-          this.sleepCancel = null
-        }
-        clearTimeout(t)
-        resolve()
-      }
-      const t = setTimeout(finish, Math.max(1, ms))
-      if (typeof t.unref === 'function') t.unref()
-      this.sleepCancel = finish
-    })
+  /** Wait for `ms`, or until `sleepCancel()`. Keeps the process alive, as a waiting worker must. */
+  private async sleep(ms: number): Promise<void> {
+    const { promise, resolve } = Promise.withResolvers<void>()
+    const timer = setTimeout(resolve, Math.max(1, ms))
+    this.sleepCancel = resolve
+    await promise
+    clearTimeout(timer)
+    if (this.sleepCancel === resolve) this.sleepCancel = null
   }
 
   on<K extends keyof WorkerEvents>(event: K, listener: WorkerEvents[K]): this {

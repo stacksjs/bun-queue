@@ -978,12 +978,7 @@ export class Queue<T = any> {
       if (this.closed || this.worker !== nextWorker) return
       nextWorker.start()
       this.logger.info(`Started worker for queue ${this.name} with concurrency ${concurrency}`)
-
-      if (!this.cleanupService && this.cleanupConfig?.enabled !== false && (!this.horizontalScalingEnabled || this.isLeader())) {
-        this.cleanupService = new CleanupService(this, this.cleanupConfig)
-        this.cleanupService.start()
-        this.logger.debug(`Cleanup service started for queue ${this.name}`)
-      }
+      this.startCleanup()
     }
 
     if (prevWorker) {
@@ -993,6 +988,17 @@ export class Queue<T = any> {
     else {
       begin()
     }
+  }
+
+  /**
+   * Remove old finished jobs from time to time. Workers call this when they start.
+   */
+  startCleanup(): void {
+    if (this.closed || this.cleanupService || this.cleanupConfig?.enabled === false) return
+    if (this.horizontalScalingEnabled && !this.isLeader()) return
+    this.cleanupService = new CleanupService(this, this.cleanupConfig)
+    this.cleanupService.start()
+    this.logger.debug(`Cleanup service started for queue ${this.name}`)
   }
 
   /**

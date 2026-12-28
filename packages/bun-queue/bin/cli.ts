@@ -58,7 +58,11 @@ function parseFiniteNumber(raw: unknown, fallback: number, min?: number): number
   return n
 }
 
-async function buildQueueConfig(options: CommonCliOptions): Promise<QueueConfig> {
+/**
+ * Resolve CLI flags over the project's queue config. Only a command that runs jobs should also
+ * recover stalled ones; the others would hold their process open for it.
+ */
+async function buildQueueConfig(options: CommonCliOptions, runsJobs = false): Promise<QueueConfig> {
   const cfg = await getConfig()
   const driver = parseDriver(options.driver ?? options.connection, cfg.driver || 'redis')
   const logFormat = options.logFormat && VALID_LOG_FORMATS.has(options.logFormat as LogFormat)
@@ -70,7 +74,7 @@ async function buildQueueConfig(options: CommonCliOptions): Promise<QueueConfig>
     prefix: options.prefix ?? cfg.prefix ?? 'queue',
     logLevel: (options.logLevel as LogLevel | undefined) ?? 'silent',
     logFormat,
-    stalledJobCheckInterval: 0,
+    stalledJobCheckInterval: runsJobs ? cfg.stalledJobCheckInterval : 0,
   }
   if (options.url) {
     if (driver === 'dragonfly') merged.dragonfly = { ...merged.dragonfly, url: options.url }
@@ -152,7 +156,7 @@ cli
       db: options.db,
       logLevel: options.logLevel || 'info',
       logFormat: options.logFormat || 'text',
-    })
+    }, true)
     const connectionName = options.connection || options.driver || queueCfg.driver || 'redis'
     const shutdownTimeout = parseFiniteNumber(options.shutdownTimeout, 30000, 0)
 
@@ -186,21 +190,8 @@ cli
       if (shuttingDown) return
       shuttingDown = true
       console.log('Shutting down worker...')
-      let forceTimer: ReturnType<typeof setTimeout> | null = null
-      if (shutdownTimeout > 0) {
-        forceTimer = setTimeout(() => {
-          console.error(`Shutdown timed out after ${shutdownTimeout}ms; forcing exit`)
-          process.exit(1)
-        }, shutdownTimeout)
-        if (typeof forceTimer.unref === 'function') forceTimer.unref()
-      }
-      try {
-        await worker.stop(0, { wait: true, close: true })
-        await manager.close()
-      }
-      finally {
-        if (forceTimer) clearTimeout(forceTimer)
-      }
+      await worker.stop(0, { wait: true, close: true, timeout: shutdownTimeout })
+      await manager.close()
       process.exit(worker.getExitCode() || 0)
     }
 

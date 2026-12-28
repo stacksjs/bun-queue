@@ -1,8 +1,10 @@
 import { afterEach, describe, expect, it } from 'bun:test'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { DatabaseFailedJobProvider, Queue } from '../src'
+import { claimJobs } from '../src/job-execution'
+import { waitFor } from './backends'
 
 const CLI_PATH = resolve(import.meta.dir, '../bin/cli.ts')
 const tempDirs: string[] = []
@@ -54,6 +56,52 @@ afterEach(() => {
 })
 
 describe('CLI end-to-end subprocess tests (SQLite database driver)', () => {
+  it('work recovers stalled jobs and returns unfinished ones when it is stopped', async () => {
+    const dbPath = makeTempDb()
+    const cwd = dirname(dbPath)
+    const started = join(cwd, 'started')
+    await Bun.write(join(cwd, 'queue.config.ts'), 'export default { stalledJobCheckInterval: 50, stalledThreshold: 300 }')
+    await Bun.write(join(cwd, 'jobs.ts'), `
+      import { registerHandler } from '${resolve(import.meta.dir, '../src/index.ts')}'
+      registerHandler('hang', async () => {
+        await Bun.write('${started}', 'yes')
+        await new Promise(() => {})
+      })
+    `)
+    const queue = new Queue('stalled', { driver: 'database', database: { path: dbPath }, logLevel: 'silent', stalledJobCheckInterval: 0 })
+    const job = await queue.add({ type: 'handler', handlerName: 'hang' }, { attempts: 1 })
+    // Claimed by a worker that died long ago
+    await claimJobs(queue, 1)
+    expect(await job.getState()).toBe('active')
+
+    const worker = Bun.spawn([
+      'bun',
+      CLI_PATH,
+      'work',
+      'stalled',
+      '--driver',
+      'database',
+      '--db',
+      dbPath,
+      '--jobs',
+      'jobs.ts',
+      '--shutdown-timeout',
+      '50',
+    ], { cwd, stdout: 'ignore', stderr: 'inherit' })
+    try {
+      await waitFor(() => existsSync(started), 10_000)
+      worker.kill('SIGTERM')
+      expect(await worker.exited).toBe(0)
+      expect(await job.getState()).toBe('waiting')
+      // The stall counts as an attempt, the shutdown does not
+      expect((await queue.getJob(job.id))!.attemptsMade).toBe(1)
+    }
+    finally {
+      worker.kill('SIGKILL')
+      await queue.close()
+    }
+  }, 20_000)
+
   it('runs version and ping and exits cleanly without hanging', async () => {
     const dbPath = makeTempDb()
 
