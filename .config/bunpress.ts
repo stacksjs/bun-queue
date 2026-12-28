@@ -56,6 +56,7 @@ const config: BunPressConfig = {
       text: 'Reference',
       items: [
         { text: 'API Reference', link: '/api-reference' },
+        { text: 'Command Line', link: '/cli' },
         { text: 'Cron Expressions', link: '/cron-expressions' },
       ],
     },
