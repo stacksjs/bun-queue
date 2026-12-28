@@ -5,5 +5,6 @@ export {
   type FailedJob,
   type FailedJobListOptions,
   type FailedJobProvider,
+  type FailedJobRetention,
   RedisFailedJobProvider,
 } from './failed-job-provider'

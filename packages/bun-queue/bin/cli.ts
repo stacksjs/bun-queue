@@ -611,14 +611,14 @@ cli
   .option('--url <url>', 'Backend connection URL')
   .option('--db <path>', 'SQLite database path')
   .option('--table <name>', 'SQLite failed jobs table name', { default: 'failed_jobs' })
-  .option('--failed-prefix <prefix>', 'Failed job key prefix', { default: 'failed_jobs' })
+  .option('--failed-prefix <prefix>', 'Failed job key prefix (default: failed_jobs, plus --prefix if set)')
   .option('--prefix <prefix>', 'Queue key prefix (default: queue)')
   .option('--limit <count>', 'Maximum failed jobs to list')
   .option('--offset <count>', 'Pagination offset', { default: 0 })
   .action(async (options: Record<string, any>) => {
     const queueCfg = await buildQueueConfig(options)
     const manager = new FailedJobManager(queueCfg.driver || 'redis', {
-      prefix: options.failedPrefix || 'failed_jobs',
+      prefix: options.failedPrefix,
       table: options.table || 'failed_jobs',
       queueConfig: queueCfg,
     })
@@ -639,11 +639,10 @@ cli
   .option('--url <url>', 'Backend connection URL')
   .option('--db <path>', 'SQLite database path')
   .option('--table <name>', 'SQLite failed jobs table name', { default: 'failed_jobs' })
-  .option('--failed-prefix <prefix>', 'Failed job key prefix', { default: 'failed_jobs' })
+  .option('--failed-prefix <prefix>', 'Failed job key prefix (default: failed_jobs, plus --prefix if set)')
   .option('--prefix <prefix>', 'Target queue key prefix (default: queue)')
   .option('--json', 'Output JSON', { default: false })
   .action(async (id: string, options: Record<string, any>) => {
-    // Queue config uses --prefix (default 'queue'), completely separate from --failed-prefix ('failed_jobs')
     const queueCfg = await buildQueueConfig(options)
     const driver = queueCfg.driver || 'redis'
     const queueManager = new QueueManager({
@@ -653,7 +652,7 @@ cli
       },
     })
     const failedManager = new FailedJobManager(driver, {
-      prefix: options.failedPrefix || 'failed_jobs',
+      prefix: options.failedPrefix,
       table: options.table || 'failed_jobs',
       queueConfig: queueCfg,
       queueManager,
@@ -689,13 +688,13 @@ cli
   .option('--url <url>', 'Backend connection URL')
   .option('--db <path>', 'SQLite database path')
   .option('--table <name>', 'SQLite failed jobs table name', { default: 'failed_jobs' })
-  .option('--failed-prefix <prefix>', 'Failed job key prefix', { default: 'failed_jobs' })
+  .option('--failed-prefix <prefix>', 'Failed job key prefix (default: failed_jobs, plus --prefix if set)')
   .option('--prefix <prefix>', 'Queue key prefix (default: queue)')
   .option('--json', 'Output JSON', { default: false })
   .action(async (id: string, options: Record<string, any>) => {
     const queueCfg = await buildQueueConfig(options)
     const manager = new FailedJobManager(queueCfg.driver || 'redis', {
-      prefix: options.failedPrefix || 'failed_jobs',
+      prefix: options.failedPrefix,
       table: options.table || 'failed_jobs',
       queueConfig: queueCfg,
     })
@@ -718,7 +717,7 @@ cli
   .option('--url <url>', 'Backend connection URL')
   .option('--db <path>', 'SQLite database path')
   .option('--table <name>', 'SQLite failed jobs table name', { default: 'failed_jobs' })
-  .option('--failed-prefix <prefix>', 'Failed job key prefix', { default: 'failed_jobs' })
+  .option('--failed-prefix <prefix>', 'Failed job key prefix (default: failed_jobs, plus --prefix if set)')
   .option('--prefix <prefix>', 'Queue key prefix (default: queue)')
   .option('--hours <hours>', 'Only flush jobs older than N hours')
   .option('--json', 'Output JSON', { default: false })
@@ -729,7 +728,7 @@ cli
     }
     const queueCfg = await buildQueueConfig(options)
     const manager = new FailedJobManager(queueCfg.driver || 'redis', {
-      prefix: options.failedPrefix || 'failed_jobs',
+      prefix: options.failedPrefix,
       table: options.table || 'failed_jobs',
       queueConfig: queueCfg,
     })

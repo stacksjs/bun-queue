@@ -152,12 +152,18 @@ export type RedisCompatibleDriverName = 'redis' | 'dragonfly' | 'valkey'
 export interface QueueManagerConfig {
   default?: string
   connections?: Record<string, QueueConnectionConfig>
+  /** Where a `QueueWorker` records jobs that failed for good, see `FailedJobManager`. */
   failed?: {
-    driver: QueueDriverName
+    /** Default: the driver of the worker's connection. */
+    driver?: QueueDriverName
     table?: string
     prefix?: string
     path?: string
     url?: string
+    /** Drop records older than this (ms). By default, they are kept until you remove them. */
+    maxAge?: number
+    /** Keep only this many records, the newest ones. */
+    maxCount?: number
   }
   batching?: {
     driver: QueueDriverName

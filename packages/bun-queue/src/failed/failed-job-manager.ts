@@ -2,13 +2,18 @@ import type { RedisClient } from 'bun'
 import type { Database } from 'bun:sqlite'
 import type { QueueManager } from '../queue-manager'
 import type { JobOptions, QueueConfig, QueueDriverName } from '../types'
-import type { FailedJob, FailedJobListOptions, FailedJobProvider } from './failed-job-provider'
+import type { FailedJob, FailedJobListOptions, FailedJobProvider, FailedJobRetention } from './failed-job-provider'
+import { config as globalConfig } from '../config'
 import { createLogger } from '../logger'
 import { getQueueManager } from '../queue-manager'
 import { toError, withoutSubmissionLimits } from '../utils'
 import { DatabaseFailedJobProvider, RedisFailedJobProvider } from './failed-job-provider'
 
-export interface FailedJobManagerOptions {
+export interface FailedJobManagerOptions extends FailedJobRetention {
+  /**
+   * Start of the keys of the records. By default `failed_jobs`, followed by the prefix of the
+   * queues if they have one of their own, so that applications sharing a server stay apart.
+   */
   prefix?: string
   table?: string
   path?: string
@@ -19,13 +24,23 @@ export interface FailedJobManagerOptions {
   queueManager?: QueueManager
 }
 
+function defaultPrefix(queueConfig?: QueueConfig): string {
+  const queuePrefix = queueConfig?.prefix ?? globalConfig.prefix ?? 'queue'
+  return queuePrefix === 'queue' ? 'failed_jobs' : `failed_jobs:${queuePrefix}`
+}
+
 export class FailedJobManager {
   private readonly provider: FailedJobProvider
   private readonly queueManager?: QueueManager
+  private readonly retention: FailedJobRetention
   private readonly logger = createLogger('failed')
 
   constructor(driver: QueueDriverName = 'redis', options: FailedJobManagerOptions = {}) {
     this.queueManager = options.queueManager
+    this.retention = { maxAge: options.maxAge, maxCount: options.maxCount }
+    for (const [name, limit] of Object.entries(this.retention)) {
+      if (limit !== undefined && !(limit >= 0)) throw new Error(`${name} of failed jobs must not be negative`)
+    }
     if (options.queueConfig?.logLevel) {
       this.logger.setLevel(options.queueConfig.logLevel)
     }
@@ -37,7 +52,7 @@ export class FailedJobManager {
         const cfg: QueueConfig | RedisClient | undefined = options.client
           ?? (options.url ? { ...options.queueConfig, driver, [driver]: { url: options.url } } : options.queueConfig)
           ?? { driver }
-        this.provider = new RedisFailedJobProvider(options.prefix || 'failed_jobs', cfg)
+        this.provider = new RedisFailedJobProvider(options.prefix || defaultPrefix(options.queueConfig), cfg)
         break
       }
       case 'database':
@@ -66,7 +81,13 @@ export class FailedJobManager {
     exception: Error,
     options?: JobOptions,
   ): Promise<string> {
-    return this.provider.log(connection, queue, payload, exception, options)
+    const id = await this.provider.log(connection, queue, payload, exception, options)
+    if (this.retention.maxAge !== undefined || this.retention.maxCount !== undefined) {
+      await this.provider.trim?.(this.retention).catch((err) => {
+        this.logger.warn(`Could not remove old records of failed jobs: ${toError(err).message}`)
+      })
+    }
+    return id
   }
 
   async all(options?: FailedJobListOptions): Promise<FailedJob[]> {

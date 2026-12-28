@@ -139,6 +139,8 @@ export class QueueWorker {
       table: failedCfg?.table,
       path: failedCfg?.path,
       url: failedCfg?.url,
+      maxAge: failedCfg?.maxAge,
+      maxCount: failedCfg?.maxCount,
       queueConfig: connConfig,
       queueManager: this.manager,
     })

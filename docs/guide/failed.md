@@ -341,29 +341,37 @@ queue.process(5, async (job) => {
 })
 ```
 
-### Custom Failure Handler
+### Records of Failed Jobs
+
+A `QueueWorker` also records jobs that failed for good, with their payload and error, apart from the queue. The records are there even if the job was removed. Look through them and queue the jobs again with a `FailedJobManager`, or with `bun-queue failed` and `bun-queue retry`:
 
 ```typescript
 import { FailedJobManager } from '@stacksjs/bun-queue'
 
-const failedManager = new FailedJobManager()
+const failed = new FailedJobManager('redis', { queueConfig: { prefix: 'myapp' } })
 
-// Register handler for failed jobs
-failedManager.onFailed(async (job, error) => {
-  // Log to external service
-  await logService.error({
-    jobId: job.id,
-    queue: job.name,
-    error: error.message,
-    data: job.data,
-  })
+for (const job of await failed.all({ limit: 50 })) {
+  console.log(job.queue, job.failed_at, job.exception)
+}
+await failed.retry(id)
+await failed.retryAll()
+await failed.prune(24 * 7) // remove records older than a week
+```
 
-  // Notify if critical
-  if (job.data.priority === 'high') {
-    await slack.notify(`High priority job failed: ${job.id}`)
-  }
+Records are kept until you remove them, unless the `failed` option of the worker's configuration has limits:
+
+```typescript
+new QueueWorker({
+  default: 'redis',
+  connections: { redis: { driver: 'redis', prefix: 'myapp' } },
+  failed: {
+    maxAge: 30 * 24 * 60 * 60 * 1000, // 30 days
+    maxCount: 10_000,
+  },
 })
 ```
+
+In Redis, they are stored under `failed_jobs`, or `failed_jobs:<prefix>` for queues with a prefix of their own. Up to version 0.1.12, it was `failed_jobs` for all of them; set `failed.prefix` to keep using that. With SQLite, they are in the `failed_jobs` table (`failed.table`).
 
 ### Retry with Modified Data
 

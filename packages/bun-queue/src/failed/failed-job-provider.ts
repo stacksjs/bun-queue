@@ -19,6 +19,13 @@ export interface FailedJobListOptions {
   offset?: number
 }
 
+export interface FailedJobRetention {
+  /** Drop records older than this (ms). */
+  maxAge?: number
+  /** Keep only this many records, the newest ones. */
+  maxCount?: number
+}
+
 export interface FailedJobProvider {
   log: (connection: string, queue: string, payload: string, exception: Error, options?: JobOptions) => Promise<string>
   all: (options?: FailedJobListOptions) => Promise<FailedJob[]>
@@ -28,6 +35,8 @@ export interface FailedJobProvider {
   forget: (id: string) => Promise<boolean>
   flush: (hours?: number) => Promise<void>
   prune: (hours: number) => Promise<number>
+  /** Drop the oldest records beyond these limits. */
+  trim?: (limits: FailedJobRetention) => Promise<number>
   count: () => Promise<number>
   close: () => void
 }
@@ -241,21 +250,27 @@ export class RedisFailedJobProvider implements FailedJobProvider {
 
   async prune(hours: number): Promise<number> {
     const cutoff = Date.now() - Math.max(0, hours) * 60 * 60 * 1000
-    const expiredIds = await this.client.send('ZRANGEBYSCORE', [
-      this.indexKey(),
-      '-inf',
-      String(cutoff),
-    ]) as string[]
+    return this.removeAll(await this.client.send('ZRANGEBYSCORE', [this.indexKey(), '-inf', String(cutoff)]) as string[])
+  }
 
-    if (!expiredIds || expiredIds.length === 0) return 0
+  async trim({ maxAge, maxCount }: FailedJobRetention): Promise<number> {
+    let removed = 0
+    if (maxAge !== undefined) {
+      removed += await this.removeAll(await this.client.send('ZRANGEBYSCORE', [this.indexKey(), '-inf', String(Date.now() - maxAge)]) as string[])
+    }
+    if (maxCount !== undefined) {
+      removed += await this.removeAll(await this.client.send('ZRANGE', [this.indexKey(), '0', String(-Math.floor(maxCount) - 1)]) as string[])
+    }
+    return removed
+  }
 
-    const chunkSize = 200
-    for (let i = 0; i < expiredIds.length; i += chunkSize) {
-      const slice = expiredIds.slice(i, i + chunkSize)
+  private async removeAll(ids: string[] | null): Promise<number> {
+    for (let i = 0; ids && i < ids.length; i += 200) {
+      const slice = ids.slice(i, i + 200)
       await this.client.send('ZREM', [this.indexKey(), ...slice])
       await this.client.send('DEL', slice.map(id => this.itemKey(id)))
     }
-    return expiredIds.length
+    return ids?.length ?? 0
   }
 
   async count(): Promise<number> {
@@ -452,6 +467,19 @@ export class DatabaseFailedJobProvider implements FailedJobProvider {
     const cutoff = Date.now() - Math.max(0, hours) * 60 * 60 * 1000
     const result = this.db.query(`DELETE FROM ${this.table} WHERE failed_at <= ?`).run(cutoff)
     return result.changes
+  }
+
+  async trim({ maxAge, maxCount }: FailedJobRetention): Promise<number> {
+    let removed = 0
+    if (maxAge !== undefined) {
+      removed += this.db.query(`DELETE FROM ${this.table} WHERE failed_at <= ?`).run(Date.now() - maxAge).changes
+    }
+    if (maxCount !== undefined) {
+      removed += this.db.query(
+        `DELETE FROM ${this.table} WHERE id IN (SELECT id FROM ${this.table} ORDER BY failed_at DESC, rowid DESC LIMIT -1 OFFSET ?)`,
+      ).run(Math.floor(maxCount)).changes
+    }
+    return removed
   }
 
   async count(): Promise<number> {

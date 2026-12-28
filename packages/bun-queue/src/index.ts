@@ -35,6 +35,7 @@ export {
   FailedJobManager,
   type FailedJobManagerOptions,
   type FailedJobProvider,
+  type FailedJobRetention,
   RedisFailedJobProvider,
 } from './failed'
 export { type FlowJobNode, type FlowJobResult, FlowProducer, type FlowProducerOptions } from './flow-producer'
