@@ -421,6 +421,12 @@ export class Job<T = any> {
     }
   }
 
+  /** Where a job that has not started yet may be, for the scripts that finish a job. */
+  private idleKeys(): string[] {
+    return ['waiting', 'prioritized', 'delayed', 'paused', 'delayed-priorities', 'dependency-wait']
+      .map(group => this.queue.getKey(group))
+  }
+
   /**
    * Atomically move job to completed (honoring `removeOnComplete` with evicted hash cleanup and lease fencing).
    */
@@ -439,6 +445,8 @@ export class Job<T = any> {
         this.queue.getKey('completed'),
         jobKey,
         this.queue.getKey('active-leases'),
+        ...this.idleKeys(),
+        this.queue.getKey('failed'),
       ],
       [this.id, now.toString(), serializedReturn, token, removeMode, '1'],
     )
@@ -503,6 +511,8 @@ export class Job<T = any> {
         this.queue.getKey('failed'),
         jobKey,
         this.queue.getKey('active-leases'),
+        ...this.idleKeys(),
+        this.queue.getKey('completed'),
       ],
       [this.id, now.toString(), reason, safeJsonStringify(nextStacktrace, '[]'), token, removeMode, '1'],
     )

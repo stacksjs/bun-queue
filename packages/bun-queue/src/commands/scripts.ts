@@ -51,6 +51,22 @@ export type ScriptName =
   | 'busBatchRecordOutcome'
   | 'adoptLegacyPause'
 
+/**
+ * Take a job that was not running out of the state it was in. Finishing a running job
+ * skips this, so that its cost does not grow with the number of finished jobs.
+ * Expects the keys of `moveToCompleted` and `moveToFailed`.
+ */
+const LEAVE_IDLE_STATE = `
+    redis.call('LREM', KEYS[2], 0, jobId)
+    redis.call('LREM', KEYS[5], 0, jobId)
+    redis.call('ZREM', KEYS[6], jobId)
+    redis.call('ZREM', KEYS[7], jobId)
+    redis.call('LREM', KEYS[8], 0, jobId)
+    redis.call('HDEL', KEYS[9], jobId)
+    redis.call('SREM', KEYS[10], jobId)
+    redis.call('LREM', KEYS[11], 0, jobId)
+`.trim()
+
 const SCRIPTS_MAP: Record<ScriptName, BundledScript> = {
   /**
    * Sliding-window rate limiter.
@@ -421,6 +437,7 @@ return 1
    * KEYS[2] = completed list
    * KEYS[3] = job hash
    * KEYS[4] = active-leases hash
+   * KEYS[5..11] = waiting, prioritized, delayed, paused, delayed-priorities, dependency-wait, failed
    * ARGV[1] = jobId
    * ARGV[2] = now (ms)
    * ARGV[3] = returnvalue JSON
@@ -431,7 +448,7 @@ return 1
    */
   moveToCompleted: {
     name: 'moveToCompleted',
-    numberOfKeys: 4,
+    numberOfKeys: 11,
     lua: `
 local jobId = ARGV[1]
 local expectedToken = ARGV[4]
@@ -462,7 +479,9 @@ else
     redis.call('HDEL', KEYS[4], jobId)
     return wantEvicted and { 0 } or 0
   end
-  redis.call('LREM', KEYS[1], 0, jobId)
+  if redis.call('LREM', KEYS[1], 0, jobId) == 0 then
+    ${LEAVE_IDLE_STATE}
+  end
 end
 
 redis.call('HDEL', KEYS[4], jobId)
@@ -493,7 +512,6 @@ if removeMode == '1' or isCapZero then
 end
 
 redis.call('HSET', KEYS[3], 'finishedOn', ARGV[2], 'returnvalue', ARGV[3])
-redis.call('LREM', KEYS[2], 0, jobId)
 redis.call('LPUSH', KEYS[2], jobId)
 
 local evicted = {}
@@ -519,6 +537,7 @@ return 1
    * KEYS[2] = failed list
    * KEYS[3] = job hash
    * KEYS[4] = active-leases hash
+   * KEYS[5..11] = waiting, prioritized, delayed, paused, delayed-priorities, dependency-wait, completed
    * ARGV[1] = jobId
    * ARGV[2] = now (ms)
    * ARGV[3] = failedReason
@@ -530,7 +549,7 @@ return 1
    */
   moveToFailed: {
     name: 'moveToFailed',
-    numberOfKeys: 4,
+    numberOfKeys: 11,
     lua: `
 local jobId = ARGV[1]
 local expectedToken = ARGV[5]
@@ -561,7 +580,9 @@ else
     redis.call('HDEL', KEYS[4], jobId)
     return wantEvicted and { 0 } or 0
   end
-  redis.call('LREM', KEYS[1], 0, jobId)
+  if redis.call('LREM', KEYS[1], 0, jobId) == 0 then
+    ${LEAVE_IDLE_STATE}
+  end
 end
 
 redis.call('HDEL', KEYS[4], jobId)
@@ -593,7 +614,6 @@ if removeMode == '1' or isCapZero then
 end
 
 redis.call('HSET', KEYS[3], 'finishedOn', ARGV[2], 'failedReason', ARGV[3], 'stacktrace', ARGV[4])
-redis.call('LREM', KEYS[2], 0, jobId)
 redis.call('LPUSH', KEYS[2], jobId)
 
 local evicted = {}

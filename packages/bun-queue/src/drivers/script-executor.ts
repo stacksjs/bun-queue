@@ -69,6 +69,16 @@ function toFiniteNumber(raw: string | null | undefined): number | null {
   return Number.isFinite(n) ? n : null
 }
 
+/** Take a job that was not running out of the state it was in, see `LEAVE_IDLE_STATE`. */
+function leaveIdleState(ops: SyncRedisOps, targetKey: string, idleKeys: string[], jobId: string): void {
+  const [waiting, prioritized, delayed, paused, delayedPriorities, dependencyWait, otherFinished] = idleKeys
+  for (const list of [targetKey, waiting, paused, otherFinished]) ops.lrem(list, 0, jobId)
+  ops.zrem(prioritized, jobId)
+  ops.zrem(delayed, jobId)
+  ops.hdel(delayedPriorities, jobId)
+  ops.srem(dependencyWait, jobId)
+}
+
 /**
  * Execute any bundled bun-queue script synchronously against a SyncRedisOps backend.
  * Semantics match the Lua scripts in `src/commands/scripts.ts` 1:1.
@@ -293,7 +303,7 @@ export function executeBundledScriptSync(
     }
 
     case 'moveToCompleted': {
-      const [activeKey, completedKey, jobKey, leasesKey] = keys
+      const [activeKey, completedKey, jobKey, leasesKey, ...idleKeys] = keys
       const [jobId, nowStr, returnvalue, expectedToken, removeMode, wantEvictedStr] = args
       const wantEvicted = wantEvictedStr === '1'
       const currentLease = parseLease(ops.hget(leasesKey, jobId))
@@ -318,7 +328,7 @@ export function executeBundledScriptSync(
           ops.hdel(leasesKey, jobId)
           return wantEvicted ? [0] : 0
         }
-        ops.lrem(activeKey, 0, jobId)
+        if (ops.lrem(activeKey, 0, jobId) === 0) leaveIdleState(ops, completedKey, idleKeys, jobId)
       }
 
       ops.hdel(leasesKey, jobId)
@@ -341,7 +351,6 @@ export function executeBundledScriptSync(
       }
 
       ops.hset(jobKey, 'finishedOn', nowStr, 'returnvalue', returnvalue)
-      ops.lrem(completedKey, 0, jobId)
       ops.lpush(completedKey, jobId)
 
       let evicted: string[] = []
@@ -355,7 +364,7 @@ export function executeBundledScriptSync(
     }
 
     case 'moveToFailed': {
-      const [activeKey, failedKey, jobKey, leasesKey] = keys
+      const [activeKey, failedKey, jobKey, leasesKey, ...idleKeys] = keys
       const [jobId, nowStr, failedReason, stacktrace, expectedToken, removeMode, wantEvictedStr] = args
       const wantEvicted = wantEvictedStr === '1'
       const currentLease = parseLease(ops.hget(leasesKey, jobId))
@@ -380,7 +389,7 @@ export function executeBundledScriptSync(
           ops.hdel(leasesKey, jobId)
           return wantEvicted ? [0] : 0
         }
-        ops.lrem(activeKey, 0, jobId)
+        if (ops.lrem(activeKey, 0, jobId) === 0) leaveIdleState(ops, failedKey, idleKeys, jobId)
       }
 
       ops.hdel(leasesKey, jobId)
@@ -405,7 +414,6 @@ export function executeBundledScriptSync(
       }
 
       ops.hset(jobKey, 'finishedOn', nowStr, 'failedReason', failedReason, 'stacktrace', stacktrace)
-      ops.lrem(failedKey, 0, jobId)
       ops.lpush(failedKey, jobId)
 
       let evicted: string[] = []
