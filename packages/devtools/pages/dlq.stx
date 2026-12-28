@@ -219,7 +219,7 @@
       <button type='button' @click='loadDlq()' class='px-3 py-2 text-sm text-zinc-300 hover:text-zinc-50 bg-[#1e1e26] border border-zinc-800 rounded-md hover:border-indigo-500 cursor-pointer'>
         Refresh
       </button>
-      <button :if='totalJobs() > 0 && !confirmingRepublish()' type='button' @click='confirmingRepublish.set(true)' class='px-3 py-2 text-emerald-300 text-sm bg-emerald-500/10 hover:bg-emerald-500/20 border border-emerald-500/30 rounded-md cursor-pointer'>
+      <button :if='canEdit() && totalJobs() > 0 && !confirmingRepublish()' type='button' @click='confirmingRepublish.set(true)' class='px-3 py-2 text-emerald-300 text-sm bg-emerald-500/10 hover:bg-emerald-500/20 border border-emerald-500/30 rounded-md cursor-pointer'>
         Republish All
       </button>
       <div :if='confirmingRepublish()' class='inline-flex gap-2 items-center px-3 py-1.5 text-emerald-300 text-xs bg-emerald-500/10 border border-emerald-500/30 rounded-md'>
@@ -227,7 +227,7 @@
         <button type='button' :disabled='republishing()' @click='republishAll()' class='px-2 py-0.5 text-white bg-emerald-600 border-none rounded disabled:opacity-40 cursor-pointer'>Confirm</button>
         <button type='button' @click='confirmingRepublish.set(false)' class='px-2 py-0.5 text-zinc-300 bg-zinc-800 border-none rounded cursor-pointer'>Cancel</button>
       </div>
-      <button :if='selectedQueue() && !confirmingClear()' type='button' @click='confirmingClear.set(true)' class='px-3 py-2 text-red-400 text-sm bg-red-500/10 hover:bg-red-500/20 border border-red-500/30 rounded-md cursor-pointer'>
+      <button :if='canEdit() && selectedQueue() && !confirmingClear()' type='button' @click='confirmingClear.set(true)' class='px-3 py-2 text-red-400 text-sm bg-red-500/10 hover:bg-red-500/20 border border-red-500/30 rounded-md cursor-pointer'>
         Clear DLQ
       </button>
       <div :if='confirmingClear()' class='inline-flex gap-2 items-center px-3 py-1.5 text-red-300 text-xs bg-red-500/10 border border-red-500/30 rounded-md'>
@@ -268,8 +268,8 @@
             <td class='px-4 py-2.5 tabular-nums text-right text-xs text-zinc-400 border-b border-zinc-800'>{{ job.attemptsMade }}</td>
             <td class='px-4 py-2.5 text-xs text-zinc-400 border-b border-zinc-800'>{{ formatTime(job.movedAt) }}</td>
             <td class='px-4 py-2.5 text-right whitespace-nowrap border-b border-zinc-800'>
-              <button type='button' @click='republish(job)' class='mr-3 font-medium text-emerald-400 text-xs hover:text-emerald-300 bg-transparent border-none cursor-pointer'>Republish</button>
-              <button :if='confirmDeleteKey() !== dlqKey(job)' type='button' @click='confirmDeleteKey.set(dlqKey(job))' class='font-medium text-red-400 text-xs hover:text-red-300 bg-transparent border-none cursor-pointer'>Delete</button>
+              <button :if='canEdit()' type='button' @click='republish(job)' class='mr-3 font-medium text-emerald-400 text-xs hover:text-emerald-300 bg-transparent border-none cursor-pointer'>Republish</button>
+              <button :if='canEdit() && confirmDeleteKey() !== dlqKey(job)' type='button' @click='confirmDeleteKey.set(dlqKey(job))' class='font-medium text-red-400 text-xs hover:text-red-300 bg-transparent border-none cursor-pointer'>Delete</button>
               <span :if='confirmDeleteKey() === dlqKey(job)' class='inline-flex gap-1.5 items-center text-xs'>
                 <button type='button' @click='confirmRemoveJob(job)' class='px-2 py-0.5 text-white bg-red-600 border-none rounded cursor-pointer'>Confirm</button>
                 <button type='button' @click='confirmDeleteKey.set("")' class='px-2 py-0.5 text-zinc-300 bg-zinc-800 border-none rounded cursor-pointer'>Cancel</button>

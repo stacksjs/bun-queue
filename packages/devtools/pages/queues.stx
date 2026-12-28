@@ -236,7 +236,7 @@
           </div>
         </div>
         <div class='flex flex-wrap gap-2 items-center justify-between pt-3 border-t border-zinc-800'>
-          <div class='flex gap-2 items-center'>
+          <div :if='canEdit()' class='flex gap-2 items-center'>
             <button
               type='button'
               @click='togglePause(q)'
@@ -252,7 +252,7 @@
               + Add Job
             </button>
           </div>
-          <StxLink :to='"/queues/" + encodeURIComponent(q.id)' class='font-medium no-underline text-indigo-400 text-sm hover:text-indigo-300 hover:underline duration-150 transition-colors'>Details &rarr;</StxLink>
+          <StxLink :to='"/queues/" + encodeURIComponent(q.id)' class='ml-auto font-medium no-underline text-indigo-400 text-sm hover:text-indigo-300 hover:underline duration-150 transition-colors'>Details &rarr;</StxLink>
         </div>
       </div>
     </div>

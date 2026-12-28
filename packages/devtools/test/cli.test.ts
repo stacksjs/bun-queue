@@ -15,6 +15,7 @@ describe('dashboard arguments', () => {
     })
     expect(parseArgs(['--help'], {}).help).toBe(true)
     expect(parseArgs(['--demo'], {}).config).toEqual({ demo: true })
+    expect(parseArgs(['--demo', '--read-only'], {}).config).toEqual({ demo: true, readOnly: true })
   })
 
   it('rejects what it does not understand', () => {

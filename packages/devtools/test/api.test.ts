@@ -1,3 +1,4 @@
+import type { DashboardConfig } from '../src/types'
 import { batch, BatchProcessor, getQueueManager, JobBase, MemoryStore, Queue, QueueManager, setQueueManager } from '@stacksjs/bun-queue'
 import { afterEach, describe, expect, it, spyOn } from 'bun:test'
 import { dashboardRequestHandlers, relayQueueEvents } from '../src/serve-dashboard'
@@ -16,7 +17,11 @@ function open(name: string, options: Record<string, unknown> = {}): Queue<any> {
 type Call = (path: string, method?: string, body?: unknown) => Promise<{ status: number, body: any }>
 
 function client(...served: Queue<any>[]): Call {
-  const { routes, onRequest } = dashboardRequestHandlers({ queues: served })
+  return clientFor({ queues: served })
+}
+
+function clientFor(config: DashboardConfig): Call {
+  const { routes, onRequest } = dashboardRequestHandlers(config)
   return async (path, method = 'GET', body) => {
     const request = new Request(`http://localhost${path}`, {
       method,
@@ -247,5 +252,29 @@ describe('all jobs at once', () => {
     expect((await call('/api/dlq/republish-all', 'POST', { queue: 'a' })).body).toEqual({ republished: 3, failed: 0 })
     expect((await call('/api/dlq')).body).toHaveLength(1)
     expect((await call('/api/dlq/republish-all', 'POST', {})).body).toEqual({ republished: 1, failed: 0 })
+  })
+})
+
+describe('a read-only dashboard', () => {
+  it('shows everything and refuses every change', async () => {
+    const queue = open('q')
+    const job = await queue.add({ n: 1 })
+    const call = clientFor({ queues: [queue], readOnly: true })
+    expect((await call('/api/config')).body.readOnly).toBe(true)
+    expect((await client(queue)('/api/config')).body.readOnly).toBe(false)
+    expect((await call(`/api/jobs/${job.id}`)).body.data).toEqual({ n: 1 })
+
+    const changes: Array<[string, string]> = [
+      ['POST', `jobs/${job.id}/retry`], ['PATCH', `jobs/${job.id}/data`], ['DELETE', `jobs/${job.id}`],
+      ['POST', 'jobs/bulk-retry'], ['POST', 'jobs/bulk-delete'], ['POST', 'jobs/retry-all'],
+      ['POST', 'dlq/republish-all'], ['DELETE', 'queues/q/dlq'], ['DELETE', `queues/q/dlq/${job.id}`], ['POST', `queues/q/dlq/${job.id}/republish`],
+      ...['pause', 'resume', 'empty', 'obliterate', 'clean', 'jobs'].map(action => ['POST', `queues/q/${action}`] as [string, string]),
+      ['POST', 'schedules/q/s/trigger'], ['DELETE', 'schedules/q/s'],
+    ]
+    for (const [method, path] of changes) {
+      expect([path, (await call(`/api/${path}`, method, { confirm: 'q', data: {} })).status]).toEqual([path, 403])
+    }
+    expect(await queue.getJobCounts()).toMatchObject({ waiting: 1 })
+    expect(await queue.isPaused()).toBe(false)
   })
 })

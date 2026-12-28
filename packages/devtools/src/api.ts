@@ -1239,6 +1239,7 @@ export function createApiRoutes(
       return Response.json({
         wsUrl,
         wsToken,
+        readOnly: Boolean(resolvedConfig.readOnly),
       })
     },
     '/api/stats': async (): Promise<Response> => {

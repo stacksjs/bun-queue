@@ -186,9 +186,9 @@
             <td class='px-4 py-2.5 text-xs text-zinc-400 border-b border-zinc-800'>{{ formatTime(s.nextRun) }}</td>
             <td class='px-4 py-2.5 tabular-nums text-right text-xs text-zinc-400 border-b border-zinc-800'>{{ s.runCount || 0 }}{{ s.limit ? '/' + s.limit : '' }}</td>
             <td class='px-4 py-2.5 text-right whitespace-nowrap border-b border-zinc-800'>
-              <button type='button' @click='triggerNow(s)' class='mr-3 font-medium text-indigo-400 text-xs hover:text-indigo-300 bg-transparent border-none cursor-pointer'>Trigger Now</button>
-              <button type='button' @click='togglePause(s)' class='mr-3 font-medium text-amber-400 text-xs hover:text-amber-300 bg-transparent border-none cursor-pointer'>{{ s.paused ? 'Resume' : 'Pause' }}</button>
-              <button :if='confirmUnscheduleKey() !== scheduleKey(s)' type='button' @click='confirmUnscheduleKey.set(scheduleKey(s))' class='font-medium text-red-400 text-xs hover:text-red-300 bg-transparent border-none cursor-pointer'>Unschedule</button>
+              <button :if='canEdit()' type='button' @click='triggerNow(s)' class='mr-3 font-medium text-indigo-400 text-xs hover:text-indigo-300 bg-transparent border-none cursor-pointer'>Trigger Now</button>
+              <button :if='canEdit()' type='button' @click='togglePause(s)' class='mr-3 font-medium text-amber-400 text-xs hover:text-amber-300 bg-transparent border-none cursor-pointer'>{{ s.paused ? 'Resume' : 'Pause' }}</button>
+              <button :if='canEdit() && confirmUnscheduleKey() !== scheduleKey(s)' type='button' @click='confirmUnscheduleKey.set(scheduleKey(s))' class='font-medium text-red-400 text-xs hover:text-red-300 bg-transparent border-none cursor-pointer'>Unschedule</button>
               <span :if='confirmUnscheduleKey() === scheduleKey(s)' class='inline-flex gap-1.5 items-center text-xs'>
                 <button type='button' @click='confirmRemoveSchedule(s)' class='px-2 py-0.5 text-white bg-red-600 border-none rounded cursor-pointer'>Confirm</button>
                 <button type='button' @click='confirmUnscheduleKey.set("")' class='px-2 py-0.5 text-zinc-300 bg-zinc-800 border-none rounded cursor-pointer'>Cancel</button>

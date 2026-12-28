@@ -292,7 +292,7 @@
       <p class='mt-1 text-[0.8125rem] text-zinc-400'>Queue details, operational controls, and job history</p>
     </div>
 
-    <div class='flex flex-wrap gap-2 items-center'>
+    <div :if='canEdit()' class='flex flex-wrap gap-2 items-center'>
       <button type='button' @click='togglePause()' class='px-3 py-1.5 font-medium text-xs text-zinc-200 bg-[#1e1e26] border border-zinc-700 rounded-md hover:border-indigo-500 cursor-pointer'>
         {{ queueStatus() === 'paused' ? 'Resume Queue' : 'Pause Queue' }}
       </button>

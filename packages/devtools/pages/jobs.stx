@@ -406,7 +406,7 @@
       <input type='text' aria-label='Search jobs' class='pl-9 pr-3 py-2 w-full text-sm text-zinc-50 bg-[#141419] border border-zinc-800 outline-none rounded-md focus:border-indigo-500 duration-150 transition-colors search-input' :value='searchQuery()' @input='onSearchInput($event.target.value)' placeholder='Search jobs...'>
     </div>
 
-    <div class='flex gap-2 items-center'>
+    <div :if='canEdit()' class='flex gap-2 items-center'>
       <button :if='canRetryAll() && !confirmingRetryAll()' type='button' @click='confirmingRetryAll.set(true)' class='px-3 py-2 text-amber-300 text-sm bg-amber-500/10 hover:bg-amber-500/20 border border-amber-500/30 rounded-md cursor-pointer'>
         Retry All Failed
       </button>
@@ -442,7 +442,7 @@
       <table class='w-full border-collapse'>
         <thead>
           <tr>
-            <th class='px-3 py-2.5 w-8 bg-[#141419] border-b border-zinc-800'>
+            <th :if='canEdit()' class='px-3 py-2.5 w-8 bg-[#141419] border-b border-zinc-800'>
               <input type='checkbox' aria-label='Select all visible jobs' :checked='allVisibleSelected()' @change='toggleSelectAll()'>
             </th>
             <th class='px-4 py-2.5 font-medium text-[0.6875rem] text-left text-zinc-400 tracking-wide uppercase bg-[#141419] border-b border-zinc-800'>Name</th>
@@ -456,7 +456,7 @@
         </thead>
         <tbody>
           <tr @for='job in jobs()' class='hover:bg-[#1e1e26]'>
-            <td class='px-3 py-2.5 border-b border-zinc-800'>
+            <td :if='canEdit()' class='px-3 py-2.5 border-b border-zinc-800'>
               <input type='checkbox' :aria-label='"Select job " + job.id' :checked='isSelected(job)' @change='toggleSelect(job)'>
             </td>
             <td class='px-4 py-2.5 font-medium text-sm text-zinc-50 border-b border-zinc-800'>{{ job.name }}</td>
@@ -470,7 +470,7 @@
             <td class='px-4 py-2.5 text-xs text-zinc-400 border-b border-zinc-800'>{{ formatTime(job.createdAt) }}</td>
             <td class='px-4 py-2.5 text-xs text-zinc-400 border-b border-zinc-800'>{{ formatTime(job.completedAt || job.failedAt || job.processedAt || job.createdAt) }}</td>
             <td class='px-4 py-2.5 text-right whitespace-nowrap border-b border-zinc-800'>
-              <button :if='job.status === "failed" || job.status === "stalled"' type='button' @click='retryJob(job)' class='mr-3 font-medium text-amber-400 text-xs hover:text-amber-300 bg-transparent border-none duration-150 transition-colors cursor-pointer'>Retry</button>
+              <button :if='canEdit() && (job.status === "failed" || job.status === "stalled")' type='button' @click='retryJob(job)' class='mr-3 font-medium text-amber-400 text-xs hover:text-amber-300 bg-transparent border-none duration-150 transition-colors cursor-pointer'>Retry</button>
               <StxLink :to='jobDetailUrl(job)' class='font-medium no-underline text-indigo-400 text-xs hover:text-indigo-300 hover:underline duration-150 transition-colors'>View Details</StxLink>
             </td>
           </tr>

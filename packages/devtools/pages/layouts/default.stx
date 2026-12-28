@@ -1,13 +1,17 @@
 <script client>
   import { badgeClass, queueBadgeClass, progressBarColorClass, dotColor, healthColor } from '../../functions/statusColors'
   import { formatDuration, formatTime, statusLabel } from '../../functions/formatting'
+  import { useAccess } from '../../stores/access'
   import { useSidebar } from '../../stores/sidebar'
 
   // Initialize and read sidebar store (desktop collapse + mobile drawer)
   const { collapsed, mobileOpen, toggle, toggleMobile, closeMobile } = useSidebar()
 
+  const { canEdit } = useAccess()
+
   // What templates of all pages call; page scripts import what they need
   Object.assign(stx.helpers, {
+    canEdit,
     badgeClass,
     queueBadgeClass,
     progressBarColorClass,

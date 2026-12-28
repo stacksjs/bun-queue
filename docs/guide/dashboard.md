@@ -62,6 +62,14 @@ Without a login, the dashboard answers only to IP addresses, `localhost` and the
 
 Behind a reverse proxy, set `trustProxy` to the addresses of your proxies, or to `true` if there is exactly one. The client address used for rate limits is the last one in `X-Forwarded-For` that is not one of them.
 
+## Read-Only
+
+To let others look without being able to change anything, start the dashboard with `--read-only`, or set `readOnly: true`. The server then refuses every change, and the pages show no buttons for them. The data of jobs stays visible.
+
+```bash
+bunx @stacksjs/bun-queue-dashboard --read-only
+```
+
 ## Features
 
 - **Single-port HTTP + WebSocket (`/ws`)** with automatic `ws:` / `wss:` protocol detection and short-lived WS auth tokens.

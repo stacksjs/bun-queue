@@ -692,6 +692,10 @@ export function dashboardRequestHandlers(
     const badRequest = (msg: string): Response => Response.json({ error: msg }, { status: 400 })
     const methodNotAllowed = (): Response => Response.json({ error: 'Method not allowed' }, { status: 405 })
 
+    if (resolved.readOnly && req.method !== 'GET' && req.method !== 'HEAD') {
+      return Response.json({ error: 'This dashboard is read-only' }, { status: 403 })
+    }
+
     // POST /api/jobs/retry-all | /api/dlq/republish-all, with { queue } for one queue only
     if (pathname === '/api/jobs/retry-all' || pathname === '/api/dlq/republish-all') {
       if (req.method !== 'POST') return methodNotAllowed()

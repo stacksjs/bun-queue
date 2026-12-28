@@ -21,6 +21,7 @@ bunx @stacksjs/bun-queue-dashboard
 | `--queues <names>` | all | Comma-separated queue names. Without it, new queues show up by themselves |
 | `--auth-user <user>` | `DASHBOARD_AUTH_USER` or `admin` | HTTP Basic Auth username, needs a password |
 | `--auth-pass <pass>` | `DASHBOARD_AUTH_PASS` | Enable HTTP Basic Auth with this password (prefer env var) |
+| `--read-only` | `false` | Refuse every change, and hide the buttons for them |
 | `--demo` | | Show made-up queues instead of connecting to Redis |
 
 ## Programmatic Usage
@@ -47,6 +48,8 @@ await handle.close()
 | `queueManager: manager` | The queues of a `QueueManager`, including ones created later |
 | `redis: { url, prefix, queues }` | The queues stored in Redis, whichever processes use them |
 | `demo: true` | Made-up queues with running workers, to try out the dashboard |
+
+With `readOnly: true`, the dashboard shows everything but refuses every change.
 
 - `serveDashboard(config)` starts a non-blocking `Bun.serve` serving all pages (`/`, `/monitoring`, `/metrics`, `/queues`, `/jobs`, `/dlq`, `/schedules`, `/groups`, `/batches`, `/dependencies`), JSON APIs, and the `/ws` WebSocket hub, returning `{ server, port, host, wsUrl, broadcast, close }`.
 - `dashboardRequestHandlers(config)` returns `{ routes, onRequest }` for mounting the dashboard JSON API in an existing server. It takes `queues` or `queueManager`; for Redis, pass the `queues` of `await openRedisSource({ url })`.

@@ -28,6 +28,7 @@ Options:
   --queues <names>          Comma-separated queue names (default: all, including new ones)
   --auth-user <user>        Basic Auth username (default: DASHBOARD_AUTH_USER or admin)
   --auth-pass <pass>        Enable Basic Auth with this password (prefer DASHBOARD_AUTH_PASS env var)
+  --read-only               Refuse every change, and hide the buttons for them
   --demo                    Show made-up queues instead of connecting to Redis
   -h, --help                Show this help
 `
@@ -56,6 +57,7 @@ export function parseArgs(
 
   const switches: Record<string, () => void> = {
     '--no-ws': () => { config.broadcastPort = false },
+    '--read-only': () => { config.readOnly = true },
     '--demo': () => { config.demo = true },
   }
   const options: Record<string, (value: string) => void> = {

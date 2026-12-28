@@ -334,7 +334,7 @@
   </div>
 
   <!-- Action buttons -->
-  <div class='flex flex-wrap gap-3 items-center mb-6'>
+  <div :if='canEdit()' class='flex flex-wrap gap-3 items-center mb-6'>
     <button :if='canRetry()' type='button' @click='retryJob()' class='inline-flex gap-1.5 items-center px-4 py-2 font-medium text-[0.8125rem] text-white bg-indigo-500 hover:bg-indigo-400 border border-transparent rounded-md duration-150 transition-all cursor-pointer' title='Retry this job'>
       <svg aria-hidden='true' width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><polyline points='23 4 23 10 17 10'/><path d='M20.49 15a9 9 0 1 1-2.12-9.36L23 10'/></svg>
       Retry
@@ -422,7 +422,7 @@
     <div class='flex items-center justify-between mb-4'>
       <span class='font-semibold text-sm text-zinc-50'>Job Data</span>
       <button
-        :if='!loading() && !loadError() && !editingData()'
+        :if='canEdit() && !loading() && !loadError() && !editingData()'
         type='button'
         @click='startEditData()'
         class='px-3 py-1 font-medium text-xs text-zinc-300 hover:text-zinc-50 bg-[#1e1e26] border border-zinc-700 rounded-md hover:border-indigo-500 cursor-pointer'
