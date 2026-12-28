@@ -46,6 +46,7 @@ export {
   JobLeaseLostError,
   JobTimeoutError,
   LockContentionError,
+  LockLostError,
   UnprocessableJobError,
   WorkerShutdownError,
 } from './errors'

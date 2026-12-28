@@ -303,16 +303,18 @@ describe('Core Queue Atomicity & Storage Driver Correctness', () => {
 
     const r1 = await lock.acquireWithFence('res-1', { duration: 100, autoExtend: false })
     expect(r1).not.toBeNull()
-    expect(r1!.fencingToken).toBe(1)
+    const ttl = await client.send('PTTL', ['test-lock:res-1:fence'])
+    expect(ttl).toBeGreaterThan(80_000_000)
 
-    // Contended acquire must fail and NOT increment fence
+    // Contended acquire must fail and leave the fence alone
     const contended = await lock.acquireWithFence('res-1', { duration: 100, autoExtend: false })
     expect(contended).toBeNull()
+    expect(await client.get('test-lock:res-1:fence')).toBe(String(r1!.fencingToken))
 
     await lock.release('res-1', r1!.token)
     const r2 = await lock.acquireWithFence('res-1', { duration: 100, autoExtend: false })
     expect(r2).not.toBeNull()
-    expect(r2!.fencingToken).toBe(2)
+    expect(r2!.fencingToken).toBeGreaterThan(r1!.fencingToken)
     await lock.release('res-1', r2!.token)
   })
 

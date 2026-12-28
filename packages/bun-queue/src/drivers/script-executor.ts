@@ -1001,15 +1001,12 @@ export function executeBundledScriptSync(
 
     case 'lockAcquireWithFence': {
       const [lockKey, fenceKey] = keys
-      const [token, durationStr, fenceTtlStr] = args
+      const [token, durationStr, fenceTtlStr, nowStr] = args
       const ttl = Math.max(1, Math.floor(Number(durationStr) || 1000))
       const acquired = ops.set(lockKey, token, { nx: true, px: ttl })
       if (!acquired) return 0
-      const fence = ops.incr(fenceKey)
-      const fenceTtl = Math.floor(Number(fenceTtlStr) || 0)
-      if (fenceTtl > 0) {
-        ops.pexpire(fenceKey, fenceTtl)
-      }
+      const fence = Math.max((Number(ops.get(fenceKey)) || 0) + 1, Number(nowStr))
+      ops.set(fenceKey, String(fence), { px: Number(fenceTtlStr) })
       return fence
     }
 

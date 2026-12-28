@@ -85,3 +85,11 @@ export class JobManualReleaseError extends Error {
     this.releaseDelayMs = Math.max(0, delayMs)
   }
 }
+
+/** Reason of the signal that `DistributedLock.withLock()` aborts when the lock is lost. */
+export class LockLostError extends Error {
+  constructor(resource: string) {
+    super(`Lost the lock for resource ${resource}`)
+    this.name = 'LockLostError'
+  }
+}

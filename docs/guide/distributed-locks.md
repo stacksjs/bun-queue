@@ -1,44 +1,10 @@
 # Distributed Locks
 
-Learn how to prevent concurrent processing of the same job across multiple workers or instances.
+Learn how jobs are kept from running twice at the same time, and how to protect the things that several jobs share.
 
-## Overview
+## One Worker per Job
 
-Distributed locks ensure that only one worker can process a specific job at a time, even in a horizontally scaled environment with multiple queue workers. This is crucial for preventing duplicate processing and maintaining data consistency.
-
-## Enabling Distributed Locks
-
-Enable distributed locks when creating a queue:
-
-```typescript
-import { Queue } from '@stacksjs/bun-queue'
-
-const queue = new Queue('payments', {
-  distributedLock: true
-})
-```
-
-## How It Works
-
-When distributed locks are enabled:
-
-1. Before processing a job, the worker acquires a lock in Redis
-2. If another worker already has the lock, the job is skipped
-3. The lock is released when processing completes (success or failure)
-4. Locks have a TTL to prevent deadlocks if a worker crashes
-
-## Configuration
-
-Configure distributed locks with queue options:
-
-```typescript
-const queue = new Queue('critical-tasks', {
-  distributedLock: true,
-  stalledJobCheckInterval: 5000,    // Check for stalled jobs every 5s
-  maxStalledJobRetries: 3,          // Retry stalled jobs up to 3 times
-  stalledThreshold: 30000           // Stalled after 30s without a heartbeat
-})
-```
+A job is only handed to one worker at a time, however many workers and servers there are. This needs no option: workers take jobs from the queue in one atomic step, and hold a lease on each while they run it.
 
 ### Long jobs and heartbeats
 
@@ -59,148 +25,119 @@ longer than its lease (a long synchronous loop or native call) should call
 `job.heartbeat()` between phases. It returns `false` once the job is no longer
 active, so the handler can stop early.
 
-## Horizontal Scaling
+### Stalled jobs
 
-For multi-instance deployments, configure horizontal scaling:
+```typescript
+const queue = new Queue('critical-ops', {
+  stalledJobCheckInterval: 10000,   // Check every 10 seconds
+  maxStalledJobRetries: 3           // Fail a job that stalled more often than this
+})
+
+queue.events.on('jobStalled', (jobId) => {
+  console.log(`Job ${jobId} has stalled`)
+})
+```
+
+### Jobs that must not run again
+
+A job can run more than once: it is retried after an error, and after its worker died halfway. For work that must not be repeated, turn both off and make the work itself safe to repeat where you can:
+
+```typescript
+const payments = new Queue('payments', {
+  defaultJobOptions: { attempts: 1 },
+  maxStalledJobRetries: 0
+})
+
+payments.process(5, async (job) => {
+  const { paymentId, amount, userId } = job.data
+
+  // The provider ignores a second charge with the same key
+  await charge(userId, amount, { idempotencyKey: paymentId })
+})
+```
+
+## Locks for Shared Resources
+
+Different jobs may work on the same thing at once. Use a lock to have them take turns:
+
+```typescript
+const inventory = new Queue('inventory')
+const lock = inventory.getLock()!
+
+inventory.process(5, async (job) => {
+  const { productId, quantity } = job.data
+
+  // Jobs for the same product take turns, others run side by side
+  await lock.withLock(`product:${productId}`, async (signal) => {
+    const stock = await getStock(productId)
+    signal.throwIfAborted()
+    await setStock(productId, stock - quantity)
+  }, { duration: 10_000, retries: 50, retryDelay: 100 })
+})
+```
+
+`withLock()` throws if it can't get the lock within its `retries`, which fails the job and has it retried later.
+
+The lock is extended for as long as the function runs, and runs out by itself if the process dies. If it is lost while the function still runs, for example because Redis could not be reached for longer than `duration`, `signal` is aborted.
+
+Locks belong to their queue. For one that several queues share, create it yourself:
+
+```typescript
+import { DistributedLock } from '@stacksjs/bun-queue'
+
+const lock = new DistributedLock(redisClient, 'myapp:lock')
+```
+
+### Fencing tokens
+
+A process that stops for a while, say for garbage collection, can lose its lock without noticing and then write anyway. A fencing token closes that gap: each holder gets a higher number than the one before, and the storage refuses writes with a lower number than it has seen.
+
+```typescript
+const held = await lock.acquireWithFence('report')
+if (held) {
+  try {
+    await db.query(
+      'UPDATE reports SET body = $1, fence = $2 WHERE id = $3 AND fence < $2',
+      [body, held.fencingToken, id]
+    )
+  }
+  finally {
+    await lock.release('report', held.token)
+  }
+}
+```
+
+The tokens are of the size of a timestamp in milliseconds, so store them in a 64-bit column.
+
+## Leader Election
+
+With `horizontalScaling`, the instances of a queue elect a leader, which does the work that only one of them should do, such as the check for stalled jobs and the cleanup:
 
 ```typescript
 const queue = new Queue('tasks', {
-  distributedLock: true,
   horizontalScaling: {
     enabled: true,
-    instanceId: process.env.INSTANCE_ID || 'instance-1',
     maxWorkersPerInstance: 4,
     jobsPerWorker: 10,
     leaderElection: {
       heartbeatInterval: 5000,      // Leader heartbeat every 5s
       leaderTimeout: 15000          // Leader considered dead after 15s
-    },
-    workCoordination: {
-      pollInterval: 1000,           // Poll for new work every 1s
-      keyPrefix: 'myapp:queue'
-    }
-  }
-})
-```
-
-## Leader Election
-
-bun-queue supports leader election for coordinated processing:
-
-```typescript
-const queue = new Queue('scheduled-tasks', {
-  horizontalScaling: {
-    enabled: true,
-    leaderElection: {
-      heartbeatInterval: 5000,
-      leaderTimeout: 15000
     }
   }
 })
 
-// Only the leader instance will run scheduled tasks
-queue.events.on('leader', () => {
-  console.log('This instance is now the leader')
-  // Start scheduled tasks
+queue.events.on('leaderElected', (instanceId) => {
+  console.log(`This instance, ${instanceId}, is now the leader`)
 })
 
-queue.events.on('follower', () => {
-  console.log('This instance is now a follower')
-  // Stop scheduled tasks
+queue.events.on('leadershipLost', () => {
+  console.log('This instance is no longer the leader')
 })
 ```
 
-## Stalled Job Detection
+Every instance has a random id. If you set `instanceId` yourself, make sure that no two instances have the same one, or both will take themselves for the leader.
 
-Detect and handle jobs that have stalled (worker died during processing):
-
-```typescript
-const queue = new Queue('critical-ops', {
-  distributedLock: true,
-  stalledJobCheckInterval: 10000,   // Check every 10 seconds
-  maxStalledJobRetries: 3           // Max retries for stalled jobs
-})
-
-queue.events.on('jobStalled', (jobId) => {
-  console.log(`Job ${jobId} has stalled and will be retried`)
-})
-```
-
-## Use Cases
-
-### Payment Processing
-
-Ensure a payment is only processed once:
-
-```typescript
-const paymentQueue = new Queue('payments', {
-  distributedLock: true,
-  maxStalledJobRetries: 0  // Don't auto-retry payments
-})
-
-paymentQueue.process(1, async (job) => {
-  const { paymentId, amount, userId } = job.data
-
-  // Safe to process - distributed lock ensures exclusivity
-  await processPayment(paymentId, amount, userId)
-
-  return { processed: true, paymentId }
-})
-```
-
-### Inventory Updates
-
-Prevent race conditions in inventory management:
-
-```typescript
-const inventoryQueue = new Queue('inventory', {
-  distributedLock: true
-})
-
-inventoryQueue.process(5, async (job) => {
-  const { productId, quantity, operation } = job.data
-
-  // Lock ensures atomic inventory updates
-  if (operation === 'decrement') {
-    await decrementInventory(productId, quantity)
-  } else {
-    await incrementInventory(productId, quantity)
-  }
-
-  return { updated: true }
-})
-```
-
-### Singleton Jobs
-
-Ensure only one instance of a job runs at a time:
-
-```typescript
-const maintenanceQueue = new Queue('maintenance', {
-  distributedLock: true,
-  horizontalScaling: {
-    enabled: true,
-    leaderElection: {
-      heartbeatInterval: 5000,
-      leaderTimeout: 15000
-    }
-  }
-})
-
-// Add a unique maintenance job
-await maintenanceQueue.add(
-  { task: 'cleanup-old-sessions' },
-  { jobId: 'daily-cleanup' }  // Same ID ensures only one job
-)
-```
-
-## Best Practices
-
-1. **Enable for Critical Operations**: Use distributed locks for payment, inventory, and other critical operations
-2. **Configure Stalled Job Handling**: Set appropriate intervals and retry limits
-3. **Use Leader Election**: For scheduled tasks that should only run on one instance
-4. **Monitor Lock Acquisition**: Track lock contention and failures
-5. **Handle Lock Failures Gracefully**: Jobs that can't acquire locks should be retried later
+To run something on a schedule once across all instances, use a [cron job](./cron.md): it needs no leader.
 
 ## Next Steps
 

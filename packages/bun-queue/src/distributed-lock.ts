@@ -1,8 +1,12 @@
 import type { RedisClient } from 'bun'
 import process from 'node:process'
 import { scriptLoader } from './commands'
+import { LockLostError } from './errors'
 import { createLogger } from './logger'
-import { generateId } from './utils'
+import { generateId, toError } from './utils'
+
+/** How long the last fencing token is kept at least. */
+const FENCE_TTL_MS = 86_400_000
 
 export interface LockOptions {
   /**
@@ -16,7 +20,8 @@ export interface LockOptions {
   autoExtend?: boolean
 
   /**
-   * How often to extend the lock (defaults to 2/3 of the duration)
+   * How often to extend the lock (defaults to a third of the duration, so that one failed
+   * attempt does not lose it)
    */
   extendInterval?: number
 
@@ -31,7 +36,8 @@ export interface LockOptions {
   retryDelay?: number
 
   /**
-   * Optional callback invoked if automatic lock extension detects that the lock was lost.
+   * Called when the lock turns out to be lost: someone else holds it, or it could not be
+   * extended before it ran out.
    */
   onLockLost?: (resource: string, token: string) => void
 }
@@ -65,59 +71,39 @@ export class DistributedLock {
   async acquire(resource: string, options: LockOptions = {}): Promise<string | null> {
     const lockKey = this.getLockKey(resource)
     const token = generateId()
-    const duration = options.duration ?? 30000
-    const retries = options.retries ?? 0
-    const retryDelay = options.retryDelay ?? 100
-
-    if (!Number.isFinite(duration) || duration < 1) {
-      throw new Error('Lock duration must be at least 1ms')
-    }
-    if (!Number.isFinite(retries) || retries < 0) {
-      throw new Error('Lock retries must be a non-negative number')
-    }
-
-    for (let attempt = 0; attempt <= retries; attempt++) {
-      const result = await this.redisClient.send('SET', [
-        lockKey,
-        token,
-        'NX',
-        'PX',
-        Math.floor(duration).toString(),
-      ])
-
-      if (result === 'OK') {
-        this.logger.debug(`Acquired lock ${resource} with token ${token}`)
-
-        if (options.autoExtend !== false) {
-          const requested = Math.floor(options.extendInterval ?? (duration * 2 / 3))
-          const maxSafe = Math.max(10, Math.floor(duration * 0.8))
-          const extendInterval = Math.max(10, Math.min(maxSafe, requested))
-          this.setupAutoExtend(resource, token, duration, extendInterval, options.onLockLost)
-        }
-
-        return token
-      }
-
-      if (attempt < retries) {
-        // Add jitter to avoid thundering herds across competing workers
-        const jitter = Math.floor(Math.random() * Math.max(10, Math.floor(retryDelay * 0.5)))
-        await new Promise(resolve => setTimeout(resolve, Math.max(1, retryDelay + jitter)))
-      }
-    }
-
-    this.logger.debug(`Failed to acquire lock ${resource} after ${retries + 1} attempts`)
-    return null
+    const acquired = await this.tryAcquire(resource, token, options, async duration =>
+      await this.redisClient.send('SET', [lockKey, token, 'NX', 'PX', String(duration)]) === 'OK')
+    return acquired ? token : null
   }
 
   /**
-   * Atomically acquire a lock and obtain a monotonic fencing token in a single Lua script
-   * with bounded fence-key TTL (prevents expired workers from receiving higher fence tokens).
+   * Acquire a lock along with a number that is higher than that of every earlier holder. Pass it
+   * to the storage you write to, which can then refuse a holder that lost the lock.
    */
   async acquireWithFence(resource: string, options: LockOptions = {}): Promise<FencedLockResult | null> {
     const lockKey = this.getLockKey(resource)
-    const fenceKey = `${lockKey}:fence`
     const token = generateId()
-    const duration = options.duration ?? 30000
+    const fencingToken = await this.tryAcquire(resource, token, options, async (duration) => {
+      // Tokens are never below the current time, so they keep rising even after the last one expired
+      const fenceTtl = Math.max(duration * 10, FENCE_TTL_MS)
+      return Number(await scriptLoader.execCommand(
+        this.redisClient,
+        'lockAcquireWithFence',
+        [lockKey, `${lockKey}:fence`],
+        [token, String(duration), String(fenceTtl), String(Date.now())],
+      ))
+    })
+    return fencingToken ? { token, fencingToken } : null
+  }
+
+  /** Call `attempt` until it returns something, as often as `retries` allows, and keep the lock alive. */
+  private async tryAcquire<R>(
+    resource: string,
+    token: string,
+    options: LockOptions,
+    attempt: (duration: number) => Promise<R>,
+  ): Promise<R | null> {
+    const duration = Math.floor(options.duration ?? 30000)
     const retries = options.retries ?? 0
     const retryDelay = options.retryDelay ?? 100
 
@@ -128,34 +114,21 @@ export class DistributedLock {
       throw new Error('Lock retries must be a non-negative number')
     }
 
-    // Keep fence key alive well past lock duration so monotonicity holds across handoffs, without leaking forever
-    const fenceTtlMs = Math.max(Math.floor(duration) * 10, 86_400_000)
-
-    for (let attempt = 0; attempt <= retries; attempt++) {
-      const fencingToken = Number(await scriptLoader.execCommand(
-        this.redisClient,
-        'lockAcquireWithFence',
-        [lockKey, fenceKey],
-        [token, Math.floor(duration).toString(), fenceTtlMs.toString()],
-      ))
-
-      if (fencingToken > 0) {
-        this.logger.debug(`Acquired fenced lock ${resource} with token ${token} (fence=${fencingToken})`)
-        if (options.autoExtend !== false) {
-          const requested = Math.floor(options.extendInterval ?? (duration * 2 / 3))
-          const maxSafe = Math.max(10, Math.floor(duration * 0.8))
-          const extendInterval = Math.max(10, Math.min(maxSafe, requested))
-          this.setupAutoExtend(resource, token, duration, extendInterval, options.onLockLost)
-        }
-        return { token, fencingToken }
+    for (let tries = 0; ; tries++) {
+      const startedAt = Date.now()
+      const result = await attempt(duration)
+      if (result) {
+        this.logger.debug(`Acquired lock ${resource} with token ${token}`)
+        if (options.autoExtend !== false) this.setupAutoExtend(resource, token, duration, startedAt, options)
+        return result
       }
-
-      if (attempt < retries) {
-        const jitter = Math.floor(Math.random() * Math.max(10, Math.floor(retryDelay * 0.5)))
-        await new Promise(resolve => setTimeout(resolve, Math.max(1, retryDelay + jitter)))
-      }
+      if (tries >= retries) break
+      // Add jitter to avoid thundering herds across competing workers
+      const jitter = Math.floor(Math.random() * Math.max(10, Math.floor(retryDelay * 0.5)))
+      await new Promise(resolve => setTimeout(resolve, Math.max(1, retryDelay + jitter)))
     }
 
+    this.logger.debug(`Failed to acquire lock ${resource} after ${retries + 1} attempts`)
     return null
   }
 
@@ -243,36 +216,37 @@ export class DistributedLock {
     resource: string,
     token: string,
     duration: number,
-    interval: number,
-    onLockLost?: (resource: string, token: string) => void,
+    acquiredAt: number,
+    { extendInterval, onLockLost }: LockOptions,
   ): void {
     const timerKey = this.getTimerKey(resource, token)
-    let consecutiveErrors = 0
+    const interval = Math.max(10, Math.min(duration * 0.8, Math.floor(extendInterval ?? duration / 3)))
+    let expiresAt = acquiredAt + duration
     let inFlight = false
     const entry = { timer: null as unknown as ReturnType<typeof setInterval>, released: false }
 
+    const lose = (): void => {
+      if (entry.released) return
+      this.clearAutoExtend(resource, token)
+      this.logger.warn(`Lost lock ${resource}`)
+      onLockLost?.(resource, token)
+    }
+
     const autoExtendId = setInterval(async () => {
-      if (entry.released || inFlight) return
+      if (entry.released) return
+      if (Date.now() >= expiresAt) {
+        lose()
+        return
+      }
+      if (inFlight) return
       inFlight = true
       try {
-        const extended = await this.extend(resource, token, duration)
-        consecutiveErrors = 0
-
-        if (!extended && !entry.released) {
-          this.clearAutoExtend(resource, token)
-          this.logger.debug(`Stopped auto-extension for lock ${resource}`)
-          onLockLost?.(resource, token)
-        }
+        const startedAt = Date.now()
+        if (await this.extend(resource, token, duration)) expiresAt = startedAt + duration
+        else lose()
       }
       catch (error) {
-        if (entry.released) return
-        consecutiveErrors += 1
-        this.logger.error(`Error extending lock ${resource}: ${(error as Error).message}`)
-        // Tolerate 1 transient network blip; stop after 2 consecutive failures
-        if (consecutiveErrors >= 2) {
-          this.clearAutoExtend(resource, token)
-          onLockLost?.(resource, token)
-        }
+        if (!entry.released) this.logger.error(`Error extending lock ${resource}: ${toError(error).message}`)
       }
       finally {
         inFlight = false
@@ -303,26 +277,31 @@ export class DistributedLock {
   }
 
   /**
-   * Execute a function while holding a distributed lock.
-   * Preserves any error thrown by `fn` even if `release()` also fails.
+   * Execute a function while holding a distributed lock. The signal is aborted if the lock is
+   * lost, at which point someone else may hold it: stop the work then.
    */
-  async withLock<T>(resource: string, fn: () => Promise<T>, options: LockOptions = {}): Promise<T> {
-    const token = await this.acquire(resource, options)
+  async withLock<T>(resource: string, fn: (signal: AbortSignal) => Promise<T>, options: LockOptions = {}): Promise<T> {
+    const lost = new AbortController()
+    const token = await this.acquire(resource, {
+      ...options,
+      onLockLost: (...args) => {
+        lost.abort(new LockLostError(resource))
+        options.onLockLost?.(...args)
+      },
+    })
 
     if (!token) {
       throw new Error(`Failed to acquire lock for resource ${resource}`)
     }
 
     try {
-      return await fn()
+      return await fn(lost.signal)
     }
     finally {
-      try {
-        await this.release(resource, token)
-      }
-      catch (releaseErr) {
-        this.logger.warn(`Error releasing lock ${resource}: ${(releaseErr as Error).message}`)
-      }
+      // An error here must not hide one thrown by `fn`; the lock runs out by itself
+      await this.release(resource, token).catch((err) => {
+        this.logger.warn(`Error releasing lock ${resource}: ${toError(err).message}`)
+      })
     }
   }
 }

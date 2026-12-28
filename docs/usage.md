@@ -75,8 +75,8 @@ const { limited, resetIn } = await queue.isRateLimited()
 ## Distributed Locks
 
 ```typescript
-const queue = new Queue('tasks', { distributedLock: true })
-const lock = queue.getLock()
+const queue = new Queue('tasks')
+const lock = queue.getLock()!
 
 // Manual lock usage
 const token = await lock.acquire('my-resource', { duration: 5000 })
@@ -89,8 +89,8 @@ if (token) {
 }
 
 // Or use the helper
-await lock.withLock('my-resource', async () => {
-  // ... automatically locked and released ...
+await lock.withLock('my-resource', async (signal) => {
+  // ... automatically locked and released; `signal` is aborted if the lock is lost ...
 })
 ```
 

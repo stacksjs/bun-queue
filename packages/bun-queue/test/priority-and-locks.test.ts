@@ -103,17 +103,9 @@ describe('DistributedLock', () => {
     expect(DistributedLock.activeTimerCount()).toBe(beforeTimers)
   })
 
-  it('issues monotonic fencing tokens and releases lock even when withLock fn throws', async () => {
+  it('releases the lock even when withLock fn throws', async () => {
     const client = new MemoryRedisClient(new MemoryStore()) as any
     const lock = new DistributedLock(client, 'fence-lock')
-
-    const r1 = await lock.acquireWithFence('res', { duration: 1000, autoExtend: false })
-    expect(r1?.fencingToken).toBe(1)
-    await lock.release('res', r1!.token)
-
-    const r2 = await lock.acquireWithFence('res', { duration: 1000, autoExtend: false })
-    expect(r2?.fencingToken).toBe(2)
-    await lock.release('res', r2!.token)
 
     await expect(lock.withLock('err-res', async () => {
       throw new Error('boom')

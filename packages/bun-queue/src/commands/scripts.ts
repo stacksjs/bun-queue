@@ -1593,11 +1593,9 @@ local acquired = redis.call('SET', KEYS[1], ARGV[1], 'NX', 'PX', ttl)
 if not acquired then
   return 0
 end
-local fence = redis.call('INCR', KEYS[2])
-local fenceTtl = math.floor(tonumber(ARGV[3]) or 0)
-if fenceTtl > 0 then
-  redis.call('PEXPIRE', KEYS[2], fenceTtl)
-end
+local last = tonumber(redis.call('GET', KEYS[2])) or 0
+local fence = math.max(last + 1, tonumber(ARGV[4]))
+redis.call('SET', KEYS[2], string.format('%.0f', fence), 'PX', tonumber(ARGV[3]))
 return fence
 `.trim(),
   },

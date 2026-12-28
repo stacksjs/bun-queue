@@ -163,23 +163,21 @@ export class LeaderElection {
   }
 
   /**
-   * Read the current leader ID from Redis (authoritative via Redis key TTL).
+   * The ID of the current leader, or null if there is none or it could not be read.
    */
   async getCurrentLeader(): Promise<string | null> {
-    const parsed = await this.getCurrentLeaderEntry()
-    return parsed?.instanceId ?? null
-  }
-
-  private async getCurrentLeaderEntry(): Promise<ParsedLeaderValue | null> {
     try {
-      const leaderKey = this.getLeaderKey()
-      const leaderInfo = await this.redisClient.get(leaderKey)
-      return parseLeaderValue(leaderInfo)
+      return (await this.readLeader())?.instanceId ?? null
     }
     catch (err) {
       this.logger.error(`Error getting current leader: ${toError(err).message}`)
       return null
     }
+  }
+
+  /** Throws if Redis cannot be reached, which says nothing about who leads. */
+  private async readLeader(): Promise<ParsedLeaderValue | null> {
+    return parseLeaderValue(await this.redisClient.get(this.getLeaderKey()))
   }
 
   private invokeSafe(label: string, fn: (() => void | Promise<void>) | undefined): void {
@@ -205,7 +203,7 @@ export class LeaderElection {
 
     try {
       const leaderKey = this.getLeaderKey()
-      const existing = await this.getCurrentLeaderEntry()
+      const existing = await this.readLeader()
 
       if (existing && existing.instanceId === this.instanceId) {
         if (existing.term > this.currentTerm) {
@@ -375,7 +373,7 @@ export class LeaderElection {
 
   private async checkLeadership(): Promise<void> {
     try {
-      const current = await this.getCurrentLeaderEntry()
+      const current = await this.readLeader()
 
       if (!current) {
         if (this.isLeader) {
