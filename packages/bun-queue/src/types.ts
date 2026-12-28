@@ -89,7 +89,7 @@ export interface QueueConfig {
   defaultJobOptions?: JobOptions
   limiter?: RateLimiter
   metrics?: {
-    /** Sample counts and latencies of this process, see `getMetrics()`. Default false. */
+    /** Sample counts and latencies of this process, see `getMetrics()`. Default true. */
     enabled?: boolean
     collectInterval?: number
     /**

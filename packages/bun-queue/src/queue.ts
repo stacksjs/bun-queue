@@ -200,7 +200,6 @@ export class Queue<T = any> {
     this.history = new MetricsHistory(this)
     this.recordsHistory = options.metrics?.persistToRedis ?? true
 
-    // Initialize metrics only when explicitly enabled (respecting `enabled: false`)
     const metricsEnabled = options.metrics?.enabled ?? false
     if (metricsEnabled) {
       const collectInterval = options.metrics?.collectInterval ?? 30000
