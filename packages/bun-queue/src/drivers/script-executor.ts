@@ -868,13 +868,13 @@ export function executeBundledScriptSync(
       const ttl = Number(args[1])
       const current = Number(ops.get(keys[0]) ?? 0)
       if (current >= max) {
-        return [0, current]
+        return [0, current, Math.max(0, ops.pttl(keys[0]))]
       }
       const nextVal = ops.incr(keys[0])
       if (nextVal === 1 && ttl > 0) {
         ops.expire(keys[0], Math.ceil(ttl))
       }
-      return [1, nextVal]
+      return [1, nextVal, Math.max(0, ops.pttl(keys[0]))]
     }
 
     case 'batchClaim': {

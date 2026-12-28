@@ -1332,7 +1332,7 @@ return 0
    * KEYS[1] = counter key
    * ARGV[1] = max allowed
    * ARGV[2] = ttlSeconds
-   * Returns: { allowed (0|1), currentCount }
+   * Returns: { allowed (0|1), currentCount, ms until the window ends }
    */
   middlewareRateLimit: {
     name: 'middlewareRateLimit',
@@ -1342,13 +1342,13 @@ local max = tonumber(ARGV[1])
 local ttl = tonumber(ARGV[2])
 local current = tonumber(redis.call('GET', KEYS[1])) or 0
 if current >= max then
-  return { 0, current }
+  return { 0, current, math.max(0, redis.call('PTTL', KEYS[1])) }
 end
 local nextVal = redis.call('INCR', KEYS[1])
 if nextVal == 1 and ttl > 0 then
   redis.call('EXPIRE', KEYS[1], math.ceil(ttl))
 end
-return { 1, nextVal }
+return { 1, nextVal, math.max(0, redis.call('PTTL', KEYS[1])) }
 `.trim(),
   },
 

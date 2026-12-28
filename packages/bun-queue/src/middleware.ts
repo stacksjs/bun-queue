@@ -109,12 +109,15 @@ function resolveMiddlewareKey(resolver: MiddlewareKeyResolver | undefined, job: 
 /**
  * Atomic Redis-backed fixed-window rate limiter middleware.
  * Supports static keys OR dynamic per-job key resolvers `(job) => string`.
+ *
+ * A job over the limit goes back to the queue until the window ends, without using up an attempt.
  */
 export class RateLimitMiddleware implements JobMiddleware {
   private readonly key: MiddlewareKeyResolver
   private readonly maxAttempts: number
   private readonly decaySeconds: number
-  private releaseSeconds?: number
+  /** null: don't release */
+  private releaseSeconds?: number | null
 
   constructor(keyOrMax: MiddlewareKeyResolver | number, maxOrDecay: number, decaySeconds: number = 60) {
     if (typeof keyOrMax === 'string' || typeof keyOrMax === 'function') {
@@ -134,8 +137,9 @@ export class RateLimitMiddleware implements JobMiddleware {
     return this
   }
 
+  /** Let a job over the limit fail its attempt instead. */
   dontRelease(): this {
-    this.releaseSeconds = undefined
+    this.releaseSeconds = null
     return this
   }
 
@@ -150,15 +154,16 @@ export class RateLimitMiddleware implements JobMiddleware {
     const resolvedKey = resolveMiddlewareKey(this.key, job, 'default')
     const key = `${ctx.prefix}:mw:ratelimit:${resolvedKey}:${getJobClassName(job)}`
 
-    const [allowed] = await scriptLoader.execCommand(
+    const [allowed, , resetMs] = await scriptLoader.execCommand(
       ctx.client,
       'middlewareRateLimit',
       [key],
       [Math.max(1, Math.floor(this.maxAttempts)).toString(), ttl.toString()],
-    ) as [number, number]
+    ) as [number, number, number]
 
     if (Number(allowed) !== 1) {
-      throw new RateLimitExceededError(resolvedKey, this.maxAttempts, ttl, this.releaseSeconds)
+      const release = this.releaseSeconds === undefined ? Number(resetMs) / 1000 : this.releaseSeconds ?? undefined
+      throw new RateLimitExceededError(resolvedKey, this.maxAttempts, ttl, release)
     }
 
     return next()
@@ -227,13 +232,14 @@ export class ThrottleMiddleware extends RateLimitMiddleware {
 }
 
 /**
- * Atomic Redis-backed non-overlapping execution middleware.
+ * Atomic Redis-backed non-overlapping execution middleware. A job that has to wait for another
+ * goes back to the queue for a second, or `releaseAfter()`, without using up an attempt.
  * Supports dynamic `(job) => string` keys, optional lock auto-extension for long jobs,
  * and immediate Lua compare-and-delete release in `finally`.
  */
 export class WithoutOverlappingMiddleware implements JobMiddleware {
   private keyName?: MiddlewareKeyResolver
-  private releaseAfterSeconds?: number
+  private releaseAfterSeconds?: number | null = 1
   private expireAfterSeconds = 3600
   private autoExtendEnabled = false
 
@@ -254,8 +260,9 @@ export class WithoutOverlappingMiddleware implements JobMiddleware {
     return this
   }
 
+  /** Let a job that would have to wait fail its attempt instead. */
   dontRelease(): this {
-    this.releaseAfterSeconds = undefined
+    this.releaseAfterSeconds = null
     return this
   }
 
@@ -284,7 +291,7 @@ export class WithoutOverlappingMiddleware implements JobMiddleware {
 
     const acquired = await ctx.client.send('SET', [key, token, 'NX', 'PX', lockTtlMs.toString()])
     if (acquired !== 'OK') {
-      throw new OverlappingJobError(key, this.releaseAfterSeconds)
+      throw new OverlappingJobError(key, this.releaseAfterSeconds ?? undefined)
     }
 
     let extendTimer: ReturnType<typeof setInterval> | null = null
@@ -352,7 +359,8 @@ export class SkipIfBatchCancelledMiddleware implements JobMiddleware {
 }
 
 /**
- * Throttle repeated exceptions for a job class within a sliding decay window.
+ * Pause a job class after `maxAttempts` exceptions within `decaySeconds`: its jobs go back to the
+ * queue until the window ends, or for `backoff()` seconds, without using up an attempt.
  */
 export class ThrottlesExceptionsMiddleware implements JobMiddleware {
   private releaseSeconds?: number
@@ -377,7 +385,8 @@ export class ThrottlesExceptionsMiddleware implements JobMiddleware {
     const key = `${ctx.prefix}:mw:exceptions:${getJobClassName(job)}`
     const current = Number(await ctx.client.get(key) ?? 0)
     if (current >= this.maxAttempts) {
-      throw new RateLimitExceededError(key, this.maxAttempts, ttl, this.releaseSeconds)
+      const resetMs = Number(await ctx.client.send('PTTL', [key]))
+      throw new RateLimitExceededError(key, this.maxAttempts, ttl, this.releaseSeconds ?? Math.max(0, resetMs) / 1000)
     }
 
     try {
