@@ -31,6 +31,9 @@ await queue.add(
 )
 ```
 
+This registers a schedule, just like `scheduleCron()`, and returns its first run. A `cron`
+schedule waits for its first matching time; an `every` schedule starts right away.
+
 ## Cron Expression Syntax
 
 Cron expressions have 5 fields:
@@ -97,7 +100,7 @@ import { Queue, CronScheduler } from '@stacksjs/bun-queue'
 const queue = new Queue('tasks')
 const scheduler = new CronScheduler(queue)
 
-const jobId = await scheduler.schedule({
+const scheduleId = await scheduler.schedule({
   // Required: cron expression
   cronExpression: '0 */2 * * *', // Every 2 hours
 
@@ -109,6 +112,9 @@ const jobId = await scheduler.schedule({
 
   // Optional: timezone
   timezone: 'America/New_York',
+
+  // Optional: a stable ID, so scheduling again updates this schedule
+  jobId: 'sync-data',
 
   // Optional: start date
   startDate: new Date('2024-01-01'),
@@ -124,13 +130,19 @@ const jobId = await scheduler.schedule({
   attempts: 3,
 })
 
-console.log(`Scheduled job: ${jobId}`)
+console.log(`Scheduled job: ${scheduleId}`)
 ```
+
+It is safe to call `schedule()` with the same `jobId` on every startup. If the timing has not
+changed, the planned run and the run count are kept, and only the data and options are updated.
+
+An unknown timezone is rejected, and so are `dependsOn`, `deduplication` and `expiresAt`, which
+only make sense for a single job. A `ttl` counts from the time each run is due.
 
 ### Unschedule a Job
 
 ```typescript
-const success = await scheduler.unschedule(jobId)
+const success = await scheduler.unschedule(scheduleId)
 console.log(success ? 'Unscheduled' : 'Job not found')
 ```
 
@@ -197,10 +209,7 @@ await queue.add(
   { task: 'recurring' },
   {
     repeat: {
-      // Interval-based (ms)
-      every: 60000, // Every minute
-
-      // Or cron-based
+      // Cron-based, or `every: 60000` for a fixed interval in ms
       cron: '0 * * * *',
 
       // Timezone
@@ -306,38 +315,30 @@ await scheduler.schedule({
 ### List All Scheduled Jobs
 
 ```typescript
-// Get delayed jobs (includes scheduled)
-const scheduledJobs = await queue.getJobs('delayed')
-
-for (const job of scheduledJobs) {
-  if (job.opts.repeat) {
-    console.log(`Scheduled: ${job.id}`)
-    console.log(`  Cron: ${job.opts.repeat.cron}`)
-    console.log(`  Next run: ${new Date(job.timestamp + job.delay)}`)
-  }
+for (const schedule of await scheduler.listSchedules()) {
+  console.log(`Scheduled: ${schedule.id}`)
+  console.log(`  Cron: ${schedule.cronExpression}`)
+  console.log(`  Next run: ${new Date(schedule.nextRunAt)}`)
 }
 ```
+
+Each run is a normal job with the ID `<schedule ID>:run:<time in ms>`.
 
 ### Cancel a Scheduled Job
 
 ```typescript
-// Using scheduler
-await scheduler.unschedule(jobId)
-
-// Or directly
-const job = await queue.getJob(jobId)
-if (job) {
-  await job.remove()
-}
+await scheduler.unschedule(scheduleId)
 ```
+
+Removing a single run, or calling `queue.drain()`, does not end its schedule: the planned run
+is put back by `drain()` itself, or by the stalled job checker of a running worker.
 
 ### Update a Schedule
 
 ```typescript
-// Remove old schedule and create new one
-await scheduler.unschedule(oldJobId)
-
-const newJobId = await scheduler.schedule({
+// Schedule the same ID again
+await scheduler.schedule({
+  jobId: scheduleId,
   cronExpression: '0 */4 * * *', // Changed to every 4 hours
   data: { task: 'sync-data' },
 })
@@ -452,28 +453,15 @@ await scheduler.schedule({
 ### 3. Handle Overlapping Executions
 
 ```typescript
-const queue = new Queue('scheduled', { distributedLock: true })
-
-queue.process(1, async (job) => {
-  const lock = queue.getLock()!
-  const resource = `task:${job.data.task}`
-
-  const token = await lock.acquire(resource, {
-    duration: 300000, // 5 minutes
-  })
-
-  if (!token) {
-    console.log('Previous execution still running, skipping')
-    return { skipped: true }
-  }
-
-  try {
-    return await performTask(job.data)
-  } finally {
-    await lock.release(resource, token)
-  }
+await scheduler.schedule({
+  cronExpression: '*/5 * * * *',
+  data: { task: 'sync' },
+  allowOverlap: false, // Plan the next run only once this one has finished
 })
 ```
+
+By default a run starts on time even if the previous one is still going, as long as a worker
+slot is free.
 
 ### 4. Log Scheduled Executions
 
