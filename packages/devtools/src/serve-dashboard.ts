@@ -1,9 +1,6 @@
 import type { Server, ServerWebSocket } from 'bun'
 import type { AuthConfig, DashboardConfig } from './types'
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
-import { existsSync, readdirSync, realpathSync, statSync } from 'node:fs'
-import { dirname, join, relative, resolve, sep } from 'node:path'
-import stxConfig from '../config/stx'
 import {
   addJobToQueue,
   bulkDeleteJobs,
@@ -38,6 +35,7 @@ import {
   triggerCronSchedule,
   updateJobData,
 } from './api'
+import { createPageLoader } from './pages'
 
 export type RequestHandler = (req: Request) => Response | Promise<Response>
 
@@ -61,54 +59,6 @@ export interface WsSocketData {
   authenticated: boolean
   authTimer?: ReturnType<typeof setTimeout>
   msgTimestamps: number[]
-}
-
-const packageRoot = resolve(import.meta.dir, '..')
-const pagesDir = resolve(packageRoot, 'pages')
-const componentsDir = resolve(packageRoot, 'components')
-const partialsDir = resolve(packageRoot, 'partials')
-const layoutsDir = resolve(pagesDir, 'layouts')
-const storesDir = resolve(packageRoot, 'stores')
-const functionsDir = resolve(packageRoot, 'functions')
-
-function safeRealpath(p: string): string | null {
-  try {
-    return existsSync(p) ? realpathSync(p) : null
-  }
-  catch {
-    return null
-  }
-}
-
-const ALLOWED_BROWSER_ASSET_REAL_DIRS = [functionsDir, storesDir]
-  .map(safeRealpath)
-  .filter((dir): dir is string => dir !== null)
-
-interface CachedBrowserBundle {
-  mtimeMs: number
-  body: string
-  contentType: string
-  etag: string
-}
-
-const browserBundleCache = new Map<string, CachedBrowserBundle>()
-const MAX_BROWSER_BUNDLE_CACHE = 64
-
-interface CachedStxPage {
-  mtimeMs: number
-  html: string
-  etag: string
-}
-
-const stxPageCache = new Map<string, CachedStxPage>()
-const MAX_STX_PAGE_CACHE = 64
-
-let cachedStxModulePromise: Promise<any> | null = null
-function getStxModule(): Promise<any> {
-  if (!cachedStxModulePromise) {
-    cachedStxModulePromise = import('@stacksjs/stx')
-  }
-  return cachedStxModulePromise
 }
 
 const DEFAULT_MAX_REQUEST_BODY_SIZE = 1024 * 1024 // 1 MiB
@@ -1181,176 +1131,8 @@ export function relayQueueEvents(broadcast: BroadcastTarget, queues: any[]): () 
 }
 
 // ---------------------------------------------------------------------------
-// STX Page Resolution & Non-Blocking Server Rendering
+// Request Helpers
 // ---------------------------------------------------------------------------
-
-interface DiscoveredPageRoute {
-  filePath: string
-  routeBase: string
-  isDynamic: boolean
-  regexes: RegExp[]
-  paramNames: string[]
-  specificity: number
-}
-
-function discoverPageRoutes(): DiscoveredPageRoute[] {
-  const routes: DiscoveredPageRoute[] = []
-  const walk = (dir: string): void => {
-    if (!existsSync(dir)) return
-    for (const entry of readdirSync(dir, { withFileTypes: true })) {
-      const full = join(dir, entry.name)
-      if (entry.isDirectory()) {
-        if (entry.name === 'layouts') continue
-        walk(full)
-        continue
-      }
-      if (!entry.name.endsWith('.stx')) continue
-
-      const rel = relative(pagesDir, full).replace(/\\/g, '/')
-      const routeBase = rel.replace(/\.stx$/, '')
-      const paramNames = Array.from(routeBase.matchAll(/\[([^\]]+)\]/g)).map(m => m[1])
-      const isDynamic = paramNames.length > 0
-
-      let specificity = 0
-      for (const seg of routeBase.split('/')) {
-        if (seg.startsWith('[...')) specificity -= 10000
-        else if (seg.startsWith('[')) specificity += 1
-        else specificity += 100
-      }
-
-      const regexes: RegExp[] = []
-      if (isDynamic) {
-        const pattern = routeBase.replace(/\[([^\]]+)\]/g, '([^/]+)')
-        regexes.push(new RegExp(`^/${pattern}$`))
-      }
-      else {
-        const staticPath = routeBase === 'index'
-          ? '/'
-          : routeBase.endsWith('/index')
-            ? `/${routeBase.slice(0, -'/index'.length)}`
-            : `/${routeBase}`
-        regexes.push(new RegExp(`^${staticPath.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`))
-      }
-
-      routes.push({ filePath: full, routeBase, isDynamic, regexes, paramNames, specificity })
-    }
-  }
-
-  walk(pagesDir)
-  routes.sort((a, b) => b.specificity - a.specificity)
-  return routes
-}
-
-function matchPageRoute(
-  pathname: string,
-  routes: DiscoveredPageRoute[],
-): { filePath: string, params: Record<string, string> } | null {
-  const normalized = pathname.length > 1 ? pathname.replace(/\/+$/, '') : pathname
-  for (const route of routes) {
-    for (const regex of route.regexes) {
-      const match = normalized.match(regex)
-      if (!match) continue
-      const params: Record<string, string> = {}
-      for (let i = 0; i < route.paramNames.length; i++) {
-        const decoded = safeDecodeParam(match[i + 1] || '')
-        params[route.paramNames[i]] = decoded ?? match[i + 1] ?? ''
-      }
-      return { filePath: route.filePath, params }
-    }
-  }
-  return null
-}
-
-function extractServerScripts(rawTemplate: string): { serverScripts: string[], templateContent: string } {
-  const serverScripts: string[] = []
-  const templateContent = rawTemplate.replace(
-    /<script\b[^>]*\bserver\b[^>]*>([\s\S]*?)<\/script>/gi,
-    (_match, body: string) => {
-      if (body && body.trim()) serverScripts.push(body)
-      return ''
-    },
-  )
-  return { serverScripts, templateContent }
-}
-
-async function bundleSafeBrowserModule(realPath: string): Promise<{ body: string, contentType: string }> {
-  const result = await Bun.build({
-    entrypoints: [realPath],
-    target: 'browser',
-    format: 'esm',
-    sourcemap: 'none',
-    minify: false,
-  })
-  if (!result.success || result.outputs.length === 0) {
-    throw new Error('Browser module build failed')
-  }
-  const body = await result.outputs[0].text()
-  return { body, contentType: 'application/javascript; charset=utf-8' }
-}
-
-async function renderStxPageCached(
-  filePath: string,
-  params: Record<string, string>,
-  req: Request,
-): Promise<{ html: string, etag: string }> {
-  const url = new URL(req.url)
-  const cacheKey = `${filePath}:${url.pathname}`
-  const mtimeMs = statSync(filePath).mtimeMs
-  const existing = stxPageCache.get(cacheKey)
-  if (existing && existing.mtimeMs === mtimeMs) {
-    return { html: existing.html, etag: existing.etag }
-  }
-
-  const stx: any = await getStxModule()
-  const rawTemplate = await Bun.file(filePath).text()
-  const { serverScripts, templateContent } = extractServerScripts(rawTemplate)
-
-  const context: Record<string, any> = {
-    __filename: filePath,
-    __dirname: dirname(filePath),
-    __stx_runtime_head: {},
-    __stx_head_preset: true,
-    params,
-    request: {
-      url: req.url,
-      path: url.pathname,
-      search: url.search,
-      method: req.method,
-      params,
-    },
-  }
-
-  for (const scriptBody of serverScripts) {
-    await stx.extractVariables(scriptBody, context, filePath)
-  }
-
-  const options = {
-    ...stx.defaultConfig,
-    root: packageRoot,
-    componentsDir,
-    layoutsDir,
-    partialsDir,
-    storesDir,
-    autoShell: true,
-    buildMode: 'serve',
-    ssr: true,
-    app: stxConfig.app || {},
-    router: stxConfig.router,
-  }
-
-  let output = await stx.processDirectives(templateContent, context, filePath, options, new Set<string>())
-  output = await stx.injectRouterScript(output, {
-    container: stxConfig.router?.container || 'main',
-  })
-
-  const etag = `"${createHash('sha256').update(output).digest('hex').slice(0, 16)}"`
-  if (stxPageCache.size >= MAX_STX_PAGE_CACHE) {
-    const oldest = stxPageCache.keys().next().value
-    if (oldest) stxPageCache.delete(oldest)
-  }
-  stxPageCache.set(cacheKey, { mtimeMs, html: output, etag })
-  return { html: output, etag }
-}
 
 function getPeerIp(req: Request, server?: Server<any>): string {
   try {
@@ -1374,26 +1156,6 @@ function getClientIp(req: Request, server?: Server<any>, trustProxy?: boolean | 
     }
   }
   return { ip: normalizeIp(peerIp), trustedProxy }
-}
-
-function resolveAllowedBrowserAsset(pathname: string): string | null {
-  if (pathname.includes('\0')) return null
-  const candidate = resolve(packageRoot, pathname.replace(/^\/+/, ''))
-  if (!existsSync(candidate)) return null
-  let realPath: string
-  try {
-    if (!statSync(candidate).isFile()) return null
-    realPath = realpathSync(candidate)
-  }
-  catch {
-    return null
-  }
-  for (const allowedDir of ALLOWED_BROWSER_ASSET_REAL_DIRS) {
-    if (realPath.startsWith(`${allowedDir}${sep}`)) {
-      return realPath
-    }
-  }
-  return null
 }
 
 function rateLimitResponse(message: string, retryAfterSeconds: number): Response {
@@ -1488,7 +1250,7 @@ export async function serveDashboard(options: DashboardConfig = {}): Promise<Das
       return wsTokens.mint(ip)
     },
   })
-  const pageRoutes = discoverPageRoutes()
+  const loadPage = createPageLoader()
 
   const authorizeWsUpgrade = (
     req: Request,
@@ -1629,7 +1391,7 @@ export async function serveDashboard(options: DashboardConfig = {}): Promise<Das
         return withSecurityHeaders(new Response('WebSocket upgrade failed', { status: 400 }), true)
       }
 
-      // 2. Outermost auth gate BEFORE every route (pages, /_stx/*, /api/*)
+      // 2. Outermost auth gate BEFORE every route (pages and /api/*)
       // Check rate limiter BEFORE hashing credentials!
       if (config.auth?.enabled) {
         const blocked = authRateLimiter.isBlocked(ip)
@@ -1675,121 +1437,30 @@ export async function serveDashboard(options: DashboardConfig = {}): Promise<Das
         return withSecurityHeaders(Response.json({ error: 'API route not found' }, { status: 404 }), true)
       }
 
-      // 6. STX internal runtime/router/stores/crosswind assets (authenticated above!)
-      if (pathname === '/_stx/runtime.js' || pathname === '/_stx/router.js') {
-        const stx: any = await getStxModule()
-        const content = pathname === '/_stx/runtime.js'
-          ? await stx.getCachedSignalsRuntime(false)
-          : await stx.getCachedRouterScript()
-        return withSecurityHeaders(new Response(content, {
-          headers: {
-            'Content-Type': 'application/javascript; charset=utf-8',
-            'Cache-Control': `${assetCacheScope}, max-age=3600`,
-          },
-        }), false)
-      }
-
-      if (pathname === '/_stx/stores.js') {
-        const stx: any = await getStxModule()
-        const code = typeof stx.getStoreScript === 'function' ? await stx.getStoreScript(storesDir) : null
-        return withSecurityHeaders(new Response(code ?? '', {
-          status: code === null ? 404 : 200,
-          headers: {
-            'Content-Type': 'application/javascript; charset=utf-8',
-            'Cache-Control': 'no-store',
-          },
-        }), false)
-      }
-
-      const crosswindAsset = pathname.match(/^\/_stx\/crosswind\.([a-f0-9]{16})\.css$/)
-      if (crosswindAsset) {
-        const stx: any = await getStxModule()
-        const css = typeof stx.getCrosswindServeAsset === 'function'
-          ? stx.getCrosswindServeAsset(crosswindAsset[1])
-          : undefined
-        if (css === undefined) {
-          return withSecurityHeaders(new Response('Not found', { status: 404 }), false)
-        }
-        return withSecurityHeaders(new Response(css, {
-          headers: {
-            'Content-Type': 'text/css; charset=utf-8',
-            'Cache-Control': `${assetCacheScope}, max-age=31536000, immutable`,
-          },
-        }), false)
-      }
-
-      // 7. Allowlisted browser TypeScript/JS modules ONLY (/functions/*, /stores/*), with realpath + mtime cache
-      if (pathname.endsWith('.ts') || pathname.endsWith('.js')) {
-        const realPath = resolveAllowedBrowserAsset(pathname)
-        if (!realPath) {
-          return withSecurityHeaders(new Response('Not found', { status: 404 }), false)
-        }
-        try {
-          const mtimeMs = statSync(realPath).mtimeMs
-          let cached = browserBundleCache.get(realPath)
-          if (!cached || cached.mtimeMs !== mtimeMs) {
-            const { body, contentType } = await bundleSafeBrowserModule(realPath)
-            const etag = `"${createHash('sha256').update(body).digest('hex').slice(0, 16)}"`
-            cached = { mtimeMs, body, contentType, etag }
-            if (browserBundleCache.size >= MAX_BROWSER_BUNDLE_CACHE) {
-              const oldest = browserBundleCache.keys().next().value
-              if (oldest) browserBundleCache.delete(oldest)
-            }
-            browserBundleCache.set(realPath, cached)
-          }
-          if (req.headers.get('if-none-match') === cached.etag) {
-            return withSecurityHeaders(new Response(null, {
-              status: 304,
-              headers: {
-                'ETag': cached.etag,
-                'Cache-Control': `${assetCacheScope}, no-cache`,
-              },
-            }), false)
-          }
-          return withSecurityHeaders(new Response(cached.body, {
-            headers: {
-              'Content-Type': cached.contentType,
-              'ETag': cached.etag,
-              'Cache-Control': `${assetCacheScope}, no-cache`,
-            },
-          }), false)
-        }
-        catch {
-          return withSecurityHeaders(new Response('Internal Server Error', { status: 500 }), false)
-        }
-      }
-
-      // 8. STX page routes (cached HTML shell + ETag / 304)
-      const matchedPage = matchPageRoute(pathname, pageRoutes)
-      if (matchedPage) {
-        try {
-          const { html, etag } = await renderStxPageCached(matchedPage.filePath, matchedPage.params, req)
-          if (req.headers.get('if-none-match') === etag) {
-            return withSecurityHeaders(new Response(null, {
-              status: 304,
-              headers: {
-                'ETag': etag,
-                'Cache-Control': `${assetCacheScope}, no-cache`,
-              },
-            }), false)
-          }
-          return withSecurityHeaders(new Response(html, {
+      // 6. Dashboard pages
+      try {
+        const page = await loadPage(pathname)
+        if (page) {
+          const fresh = req.headers.get('if-none-match') === page.etag
+          return withSecurityHeaders(new Response(fresh ? null : page.html, {
+            status: fresh ? 304 : 200,
             headers: {
               'Content-Type': 'text/html; charset=utf-8',
-              'ETag': etag,
+              'ETag': page.etag,
               'Cache-Control': `${assetCacheScope}, no-cache`,
             },
           }), false)
         }
-        catch {
-          return withSecurityHeaders(
-            new Response('<h1>Internal Server Error</h1>', {
-              status: 500,
-              headers: { 'Content-Type': 'text/html; charset=utf-8' },
-            }),
-            false,
-          )
-        }
+      }
+      catch (err) {
+        console.error(`[bun-queue/devtools] Could not render ${pathname}:`, err)
+        return withSecurityHeaders(
+          new Response('<h1>Internal Server Error</h1>', {
+            status: 500,
+            headers: { 'Content-Type': 'text/html; charset=utf-8' },
+          }),
+          false,
+        )
       }
 
       return withSecurityHeaders(

@@ -192,32 +192,23 @@ describe('Live single-port Dashboard HTTP + WebSocket Server', () => {
       '/build.ts',
       '/config/stx.ts',
       '/functions/../src/api.ts',
+      '/functions/formatting.ts',
+      '/pages/index.stx',
     ]) {
       const res = await fetch(`${baseUrl}${forbidden}`, { headers: { Authorization: authHeader } })
       expect(res.status).toBe(404)
     }
 
-    // 2. Allowlisted browser asset (/functions/formatting.ts) returns 200 + ETag + 304 on revalidation
-    const assetRes = await fetch(`${baseUrl}/functions/formatting.ts`, { headers: { Authorization: authHeader } })
-    expect(assetRes.status).toBe(200)
-    const etag = assetRes.headers.get('etag')
-    expect(etag).toBeTruthy()
-    const csp = assetRes.headers.get('content-security-policy') || ''
+    // 2. Pages carry the security headers and stay out of shared caches when auth is on
+    const pageRes = await fetch(baseUrl, { headers: { Authorization: authHeader } })
+    expect(pageRes.status).toBe(200)
+    expect(pageRes.headers.get('cache-control')).toContain('private')
+    const csp = pageRes.headers.get('content-security-policy') || ''
     expect(csp).toContain('object-src \'none\'')
     expect(csp).toContain('base-uri \'self\'')
     expect(csp).toContain('form-action \'self\'')
 
-    const cachedRes = await fetch(`${baseUrl}/functions/formatting.ts`, {
-      headers: { Authorization: authHeader, 'If-None-Match': etag! },
-    })
-    expect(cachedRes.status).toBe(304)
-
-    // 3. Authenticated /_stx/runtime.js uses private Cache-Control
-    const rtRes = await fetch(`${baseUrl}/_stx/runtime.js`, { headers: { Authorization: authHeader } })
-    expect(rtRes.status).toBe(200)
-    expect(rtRes.headers.get('cache-control')).toContain('private')
-
-    // 4. Oversized JSON body is rejected with 413
+    // 3. Oversized JSON body is rejected with 413
     const bigRes = await fetch(`${baseUrl}/api/queues/sec-queue/jobs`, {
       method: 'POST',
       headers: { Authorization: authHeader, Origin: baseUrl, 'Content-Type': 'application/json' },
@@ -225,7 +216,7 @@ describe('Live single-port Dashboard HTTP + WebSocket Server', () => {
     })
     expect(bigRes.status).toBe(413)
 
-    // 5. Malformed bulk payload ({ jobs: [null] }) returns 400, not 500
+    // 4. Malformed bulk payload ({ jobs: [null] }) returns 400, not 500
     const badBulk = await fetch(`${baseUrl}/api/jobs/bulk-delete`, {
       method: 'POST',
       headers: { Authorization: authHeader, Origin: baseUrl, 'Content-Type': 'application/json' },

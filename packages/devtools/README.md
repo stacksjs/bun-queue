@@ -1,6 +1,6 @@
 # @stacksjs/bun-queue-dashboard
 
-A real-time monitoring and operations dashboard for [`@stacksjs/bun-queue`](https://github.com/stacksjs/bun-queue), built with `stx` over a single non-blocking HTTP + WebSocket port.
+A real-time monitoring and operations dashboard for [`@stacksjs/bun-queue`](https://github.com/stacksjs/bun-queue), served over a single non-blocking HTTP + WebSocket port.
 
 ## CLI Usage
 

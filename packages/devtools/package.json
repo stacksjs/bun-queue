@@ -31,9 +31,6 @@
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
-    },
-    "./*": {
-      "import": "./dist/*"
     }
   },
   "module": "./dist/index.js",
@@ -41,14 +38,7 @@
   "files": [
     "LICENSE.md",
     "README.md",
-    "dist",
-    "src",
-    "pages",
-    "components",
-    "partials",
-    "stores",
-    "functions",
-    "config"
+    "dist"
   ],
   "scripts": {
     "build": "bun --bun build.ts",
@@ -60,8 +50,10 @@
     "typecheck": "bun tsc --noEmit"
   },
   "dependencies": {
+    "@stacksjs/bun-queue": "workspace:*"
+  },
+  "devDependencies": {
     "@cwcss/crosswind": "^0.2.6",
-    "@stacksjs/bun-queue": "workspace:*",
     "@stacksjs/stx": "^0.2.82"
   }
 }

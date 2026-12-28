@@ -29,8 +29,10 @@
         "bun-queue-dashboard": "./dist/cli.js",
       },
       "dependencies": {
-        "@cwcss/crosswind": "^0.2.6",
         "@stacksjs/bun-queue": "workspace:*",
+      },
+      "devDependencies": {
+        "@cwcss/crosswind": "^0.2.6",
         "@stacksjs/stx": "^0.2.82",
       },
     },
