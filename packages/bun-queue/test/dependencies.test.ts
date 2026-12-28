@@ -92,7 +92,11 @@ describeBackends('dependencies', ({ config, queue }) => {
     const fails = await b.add('fails', { dependsOn, onDependencyFail: 'fail', delay: 60_000 })
     const ignores = await b.add('ignores', { dependsOn, onDependencyFail: 'ignore' })
     const waits = await b.add('waits', { dependsOn })
-    await finish(a, 'no luck')
+    let broken = true
+    a.process(1, async () => {
+      if (broken) throw new Error('no luck')
+    })
+    await waitFor(async () => (await parent.getState()) === 'failed')
     const late = await b.add('late', { dependsOn, onDependencyFail: 'fail' })
 
     const ran: string[] = []
@@ -107,8 +111,8 @@ describeBackends('dependencies', ({ config, queue }) => {
     expect(await waits.getState()).toBe('blocked')
 
     // The parent succeeds on another try
+    broken = false
     await a.retryJob(parent.id)
-    a.process(1, async () => {})
     await waitFor(() => ran.includes('waits'))
   })
 

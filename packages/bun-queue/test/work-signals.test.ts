@@ -1,6 +1,8 @@
+import type { AddressInfo, Socket } from 'node:net'
 import type { QueueConfig } from '../src'
 import { RedisClient } from 'bun'
 import { afterAll, describe, expect, it } from 'bun:test'
+import { connect, createServer } from 'node:net'
 import process from 'node:process'
 import { Queue, QueueManager, QueueWorker } from '../src'
 import { waitFor } from './backends'
@@ -91,22 +93,33 @@ describe.skipIf(!url)('workers waiting for jobs from other processes', () => {
   })
 
   it('listens again after its connection was lost', async () => {
-    const { there, ran } = await idleWorker('lost')
-    const admin = new RedisClient(url!)
-    const listening = async (): Promise<string[]> => String(await admin.send('CLIENT', ['LIST', 'TYPE', 'pubsub']))
-      .split('\n')
-      .filter(line => /\bsub=3\b/.test(line))
-      .map(line => /\bid=(\d+)/.exec(line)![1])
-    const lost = await listening()
+    const { hostname, port } = new URL(url!)
+    const subscribers = new Set<Socket>()
+    const proxy = createServer((client) => {
+      const server = connect(Number(port) || 6379, hostname)
+      client.on('data', (sent) => { if (sent.includes('SUBSCRIBE')) subscribers.add(client) })
+      for (const [socket, other] of [[client, server], [server, client]]) {
+        socket.pipe(other)
+        socket.on('error', () => {})
+        socket.on('close', () => other.destroy())
+      }
+    })
+    await new Promise<void>(resolve => proxy.listen(0, '127.0.0.1', resolve))
+    const proxied = new URL(url!)
+    proxied.host = `127.0.0.1:${(proxy.address() as AddressInfo).port}`
+    const { there, ran } = await idleWorker('lost', { redis: { url: proxied.href } })
+
+    const lost = [...subscribers]
     expect(lost).not.toBeEmpty()
-    for (const id of lost) await admin.send('CLIENT', ['KILL', 'ID', id])
-    await waitFor(async () => (await listening()).length >= lost.length && there.noticesWork)
-    expect(await listening()).not.toContain(lost[0])
-    admin.close()
+    subscribers.clear()
+    for (const socket of lost) socket.destroy()
+    await waitFor(() => subscribers.size > 0 && there.noticesWork)
     await queue('lost').add({})
     const start = Date.now()
     await waitFor(() => ran.length === 1)
     expect(ran[0] - start).toBeLessThan(400)
+    await there.close()
+    proxy.close()
   })
 
   it('polls when it may not listen', async () => {
