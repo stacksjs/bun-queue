@@ -303,6 +303,10 @@
         Delayed
       </div>
       <div class='flex gap-1.5 items-center text-xs text-zinc-300'>
+        <span class='shrink-0 h-2.5 w-2.5 bg-violet-400 rounded-full'></span>
+        Blocked
+      </div>
+      <div class='flex gap-1.5 items-center text-xs text-zinc-300'>
         <span class='shrink-0 h-2.5 w-2.5 bg-red-500 rounded-full'></span>
         Failed
       </div>
