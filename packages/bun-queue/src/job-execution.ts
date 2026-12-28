@@ -4,6 +4,7 @@ import type { DeadLetterQueueOptions } from './types'
 import { scriptLoader } from './commands'
 import {
   JobCancelledError,
+  JobDependencyError,
   JobExpiredError,
   JobLeaseLostError,
   JobManualFailError,
@@ -187,11 +188,15 @@ export async function executeJob<T>(queue: Queue<T>, jobId: string, options: Job
       return SKIPPED
     }
 
-    if (raw === 'EXPIRED' || raw === 'CANCELLED') {
+    if (raw === 'EXPIRED' || raw === 'CANCELLED' || raw === 'DEPENDENCY_FAILED') {
       job = await queue.getJob(jobId)
       if (!job) return SKIPPED
       job.leaseToken = leaseToken
-      const error = raw === 'EXPIRED' ? new JobExpiredError(jobId) : new JobCancelledError(await job.getCancelReason())
+      const error = raw === 'EXPIRED'
+        ? new JobExpiredError(jobId)
+        : raw === 'CANCELLED'
+          ? new JobCancelledError(await job.getCancelReason())
+          : new JobDependencyError(await queue.redisClient.send('HGET', [queue.getJobKey(jobId), 'dependencyFailed']))
       return await settleFailure(job, error, options)
     }
 
@@ -355,19 +360,27 @@ async function settleFailure<T>(job: Job<T>, error: Error, options: JobExecution
     return SKIPPED
   }
   logger.error(`Job ${job.id} failed: ${error.message}`)
+  await afterFailure(job, error, logger)
+  return { status: 'failed', job, error }
+}
+
+/**
+ * What follows once a job is among the failed ones: its schedule goes on, and it is
+ * dead-lettered if that is on.
+ */
+export async function afterFailure(job: Job<any>, error: Error, logger: Logger): Promise<void> {
+  const { queue } = job
   await queue.onJobFailed(job).catch((err) => {
     logger.error(`Error after failing job ${job.id}: ${toError(err).message}`)
   })
 
   const deadLetter = deadLetterSettings(job)
   // Cancelled and expired jobs were dropped on purpose
-  if (deadLetter.enabled && !(error instanceof JobCancelledError || error instanceof JobExpiredError)) {
-    // Uses the in-memory job, so this works even when `removeOnFail` already deleted its hash
-    await queue.moveJobToDeadLetter(job, `Failed after ${job.attemptsMade} attempts: ${error.message}`, deadLetter.perJob).catch((err) => {
-      logger.error(`Could not dead-letter job ${job.id}: ${toError(err).message}`)
-    })
-  }
-  return { status: 'failed', job, error }
+  if (!deadLetter.enabled || error instanceof JobCancelledError || error instanceof JobExpiredError) return
+  // Uses the in-memory job, so this works even when `removeOnFail` already deleted its hash
+  await queue.moveJobToDeadLetter(job, `Failed after ${job.attemptsMade} attempts: ${error.message}`, deadLetter.perJob).catch((err) => {
+    logger.error(`Could not dead-letter job ${job.id}: ${toError(err).message}`)
+  })
 }
 
 /**

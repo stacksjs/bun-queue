@@ -1,7 +1,9 @@
 import type { Queue } from './queue'
-import type { DeadLetterQueueOptions, LogLevel } from './types'
+import type { LogLevel } from './types'
 import { scriptLoader } from './commands'
+import { reconcileDependencies, releaseDependents } from './dependencies'
 import { encodeRemoveMode } from './job'
+import { afterFailure } from './job-execution'
 import { createLogger } from './logger'
 import { priorityArg } from './priority'
 import { normalizeHash, toError } from './utils'
@@ -39,7 +41,7 @@ class StalledJobChecker {
 
     this.timer = setInterval(() => {
       if (!this.running || this.inFlight) return
-      const run = Promise.all([this.checkStalledJobs(true), this.restoreSchedules()]).then(() => {
+      const run = Promise.all([this.checkStalledJobs(true), this.restoreSchedules(), this.releaseReadyJobs()]).then(() => {
         if (this.inFlight === run) {
           this.inFlight = null
         }
@@ -81,6 +83,14 @@ class StalledJobChecker {
     if (!this.queue.isLeader()) return
     await this.queue.getCronScheduler().reconcile().catch((err) => {
       this.logger.error(`Error restoring schedules: ${toError(err).message}`)
+    })
+  }
+
+  /** Release jobs that missed the end of a dependency, see `reconcileDependencies`. */
+  private async releaseReadyJobs(): Promise<void> {
+    if (!this.queue.isLeader()) return
+    await reconcileDependencies(this.queue).catch((err) => {
+      this.logger.error(`Error checking dependencies: ${toError(err).message}`)
     })
   }
 
@@ -137,6 +147,7 @@ class StalledJobChecker {
                 this.queue.getKey('prioritized'),
                 `${this.queue.getJobKey(jobId)}:logs`,
                 this.queue.getKey('priority-seq'),
+                this.queue.getKey('finished'),
               ],
               [jobId, now.toString(), this.maxRetries.toString(), now.toString(), failReason, '0', '', '1'],
             )
@@ -178,6 +189,7 @@ class StalledJobChecker {
               this.queue.getKey('prioritized'),
               `${this.queue.getJobKey(job.id)}:logs`,
               this.queue.getKey('priority-seq'),
+              this.queue.getKey('finished'),
             ],
             [
               job.id,
@@ -218,19 +230,8 @@ class StalledJobChecker {
             job.stalledCount += 1
             await this.queue.releaseHeldIds(job)
             this.queue.events?.emitJobFailed(job.id, new Error(failReason))
-            await this.queue.onJobFailed(job).catch(() => {})
-            await job.cascadeDependentsOnFailure(failReason).catch(() => {})
-
-            const perJobDlq = typeof job.opts.deadLetter === 'object' && job.opts.deadLetter !== null
-              ? job.opts.deadLetter as DeadLetterQueueOptions
-              : undefined
-            const useDeadLetter = job.opts.deadLetter !== undefined
-              ? (perJobDlq ? perJobDlq.enabled !== false : Boolean(job.opts.deadLetter))
-              : Boolean(this.queue.getDefaultDeadLetterOptions()?.enabled)
-
-            if (useDeadLetter) {
-              await this.queue.moveJobToDeadLetter(job, failReason, perJobDlq).catch(() => {})
-            }
+            await releaseDependents(job, failReason)
+            await afterFailure(job, new Error(failReason), this.logger)
           }
         }
       }

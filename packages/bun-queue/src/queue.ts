@@ -26,6 +26,7 @@ import { registerQueue, unregisterQueue } from './queue-registry'
 import { RateLimiter } from './rate-limiter'
 import { encodeEvent, eventsChannel } from './remote-events'
 import { StalledJobChecker } from './stalled-checker'
+import { linkDependencies, pendingMembers, resolveDependsOn, unlinkDependencies } from './dependencies'
 import { NEGATIVE_PRIORITY_SCORE, priorityArg } from './priority'
 import {
   generateId,
@@ -77,6 +78,7 @@ const QUEUE_KEYS = new Set([
   'dependency-wait',
   'dlq',
   'failed',
+  'finished',
   'job',
   'leader',
   'limit',
@@ -470,9 +472,8 @@ export class Queue<T = any> {
         }
       }
 
-      const dependencies = opts.dependsOn
-        ? (Array.isArray(opts.dependsOn) ? opts.dependsOn : [opts.dependsOn])
-        : undefined
+      const { refs, dependsOn } = opts.dependsOn ? await resolveDependsOn(this, opts.dependsOn) : { refs: [], dependsOn: [] }
+      if (opts.dependsOn) opts.dependsOn = dependsOn
 
       const serializedOpts = JSON.stringify(opts)
       const priority = priorityArg(opts.priority)
@@ -500,8 +501,13 @@ export class Queue<T = any> {
       if (priority) {
         fields.push('priority', priority)
       }
-      if (dependencies && dependencies.length > 0) {
+      const dependencies = refs.map(ref => ref.id)
+      const dependencyQueues = refs.some(ref => ref.keyPrefix !== this.keyPrefix) ? refs.map(ref => ref.keyPrefix) : undefined
+      if (dependencies.length > 0) {
         fields.push('dependencies', JSON.stringify(dependencies))
+      }
+      if (dependencyQueues) {
+        fields.push('dependencyQueues', JSON.stringify(dependencyQueues))
       }
       if (expiresAt !== undefined) {
         fields.push('expiresAt', String(expiresAt))
@@ -520,7 +526,7 @@ export class Queue<T = any> {
         fields.push('uniqueKey', uniqueKey)
       }
 
-      const hasDeps = Boolean(enqueue && dependencies && dependencies.length > 0)
+      const hasDeps = enqueue && refs.length > 0
       let mode: 'wait' | 'lifo' | 'delay' | 'priority' | 'dep' = 'dep'
       let processAt = 0
 
@@ -551,6 +557,8 @@ export class Queue<T = any> {
           this.getKey('delayed-priorities'),
           dedupKey,
           this.getKey('priority-seq'),
+          this.getKey('dependency-wait'),
+          `${jobKey}:pending-deps`,
         ],
         [
           jobId,
@@ -561,6 +569,7 @@ export class Queue<T = any> {
           dedup?.extend ? '1' : '0',
           enqueue ? String(this.maxQueueSize) : '0',
           this.overflowPolicy,
+          ...(hasDeps ? [String(refs.length), ...pendingMembers(this, refs)] : ['0']),
           ...fields,
         ],
       )
@@ -594,70 +603,7 @@ export class Queue<T = any> {
         await this.discardPoppedJob(String(relatedId))
       }
 
-      // Register pending-deps & dependents BEFORE checking completion to eliminate lost-wakeup races
-      let hasPendingDependency = false
-      let failedDep: { id: string, reason: string } | null = null
-      const onDepFail = opts.onDependencyFail ?? 'wait'
-
-      if (hasDeps && dependencies) {
-        const uniqueDeps = Array.from(new Set(dependencies))
-        const pendingKey = `${jobKey}:pending-deps`
-        await this.redisClient.send('SADD', [this.getKey('dependency-wait'), jobId])
-        await this.redisClient.send('SADD', [pendingKey, ...uniqueDeps])
-
-        for (const depId of uniqueDeps) {
-          const dependentKey = `${this.getJobKey(depId)}:dependents`
-          await this.redisClient.send('SADD', [dependentKey, jobId])
-        }
-
-        const resolvedDeps: string[] = []
-        for (const depId of uniqueDeps) {
-          const depJob = await this.getJob(depId)
-          if (!depJob) {
-            // Missing/removed prerequisite stays unresolved (never falsely unblocks dependents)
-            this.logger.warn(`Dependency job ${depId} does not exist for job ${jobId}`)
-          }
-          else if (depJob.finishedOn && depJob.failedReason) {
-            if (onDepFail === 'ignore') {
-              resolvedDeps.push(depId)
-            }
-            else if (onDepFail === 'fail') {
-              failedDep = { id: depId, reason: depJob.failedReason }
-              break
-            }
-          }
-          else if (depJob.finishedOn) {
-            resolvedDeps.push(depId)
-          }
-        }
-
-        if (resolvedDeps.length > 0 && !failedDep) {
-          await this.redisClient.send('SREM', [pendingKey, ...resolvedDeps])
-          for (const depId of resolvedDeps) {
-            await this.redisClient.send('SREM', [`${this.getJobKey(depId)}:dependents`, jobId]).catch(() => {})
-          }
-        }
-
-        const remainingPending = failedDep ? 1 : Number(await this.redisClient.send('SCARD', [pendingKey]))
-        hasPendingDependency = remainingPending > 0
-        if (!hasPendingDependency && !failedDep) {
-          // All dependencies already resolved — unblock atomically (preserving priority)
-          processAt = delayMs > 0 ? timestamp + delayMs : 0
-          await scriptLoader.execCommand(
-            this.redisClient,
-            'unblockDependent',
-            [
-              this.getKey('dependency-wait'),
-              this.getKey('waiting'),
-              this.getKey('delayed'),
-              this.getKey('prioritized'),
-              this.getKey('delayed-priorities'),
-              this.getKey('priority-seq'),
-            ],
-            [jobId, processAt.toString(), opts.lifo ? '1' : '0', priority],
-          )
-        }
-      }
+      const ready = !hasDeps || await linkDependencies(this, jobId, refs)
 
       // Construct Job in memory without an extra HGETALL round-trip
       const job = new Job<T>(this, jobId)
@@ -667,7 +613,8 @@ export class Queue<T = any> {
       job.delay = delayMs
       job.timestamp = timestamp
       job.attemptsMade = initialAttemptsMade
-      job.dependencies = dependencies ? [...dependencies] : []
+      job.dependencies = dependencies
+      job.dependencyQueues = dependencyQueues
       job.expiresAt = expiresAt
       job.traceparent = opts.traceparent
       job.tracestate = opts.tracestate
@@ -678,20 +625,9 @@ export class Queue<T = any> {
         this.metrics.trackJobAdded()
       }
 
-      // Immediately cascade-fail if a dependency had already failed and onDependencyFail === 'fail'
-      if (failedDep) {
-        const removed = Number(await this.redisClient.send('SREM', [this.getKey('dependency-wait'), jobId]))
-        if (removed > 0) {
-          await job.moveToFailed(new Error(`Dependency ${failedDep.id} failed: ${failedDep.reason}`))
-        }
-      }
-      else {
-        if (enqueue && delayMs > 0 && !hasPendingDependency) {
-          this.events.emitJobDelayed(jobId, delayMs)
-        }
-        if (shouldWake && enqueue && delayMs === 0 && !hasPendingDependency) {
-          this.wakeWorker()
-        }
+      if (enqueue && ready) {
+        if (delayMs > 0) this.events.emitJobDelayed(jobId, delayMs)
+        else if (shouldWake) this.wakeWorker()
       }
 
       return job
@@ -1274,10 +1210,7 @@ export class Queue<T = any> {
     const logsKey = `${jobKey}:logs`
     const pendingDepsKey = `${jobKey}:pending-deps`
 
-    const [heldKeys, rawDeps] = await Promise.all([
-      this.getHeldKeys(jobId),
-      this.redisClient.send('HGET', [jobKey, 'dependencies']),
-    ])
+    const [heldKeys, job] = await Promise.all([this.getHeldKeys(jobId), this.getJob(jobId)])
 
     const removed = await scriptLoader.execCommand(
       this.redisClient,
@@ -1303,22 +1236,7 @@ export class Queue<T = any> {
     )
     if (!Array.isArray(removed)) return false
 
-    // Clean this job out of its prerequisites' :dependents sets so they never leak
-    try {
-      if (typeof rawDeps === 'string' && rawDeps.length > 2) {
-        const parsedDeps = JSON.parse(rawDeps)
-        if (Array.isArray(parsedDeps)) {
-          await Promise.all(
-            parsedDeps.map(depId =>
-              this.redisClient.send('SREM', [`${this.getJobKey(String(depId))}:dependents`, jobId]).catch(() => {}),
-            ),
-          )
-        }
-      }
-    }
-    catch {
-      // ignore malformed dependencies JSON during removal
-    }
+    if (job) await unlinkDependencies(this, jobId, job.dependencyRefs)
 
     this.events.emitJobRemoved(jobId)
     this.logger.debug(`Job ${jobId} removed from queue ${this.name}`)

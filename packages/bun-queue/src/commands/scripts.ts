@@ -31,7 +31,7 @@ export type ScriptName =
   | 'advanceSchedule'
   | 'bulkPauseJob'
   | 'bulkResumeJob'
-  | 'unblockDependent'
+  | 'resolveDependency'
   | 'stalledRecover'
   | 'lockRelease'
   | 'lockExtend'
@@ -68,6 +68,9 @@ const LEAVE_IDLE_STATE = `
     redis.call('LREM', KEYS[11], 0, jobId)
 `.trim()
 
+/** How many finished and removed jobs a queue remembers. */
+export const REMEMBERED_OUTCOMES = 10_000
+
 /**
  * Scores in the prioritized zset: the highest priority first, and jobs of the same priority in
  * the order they became ready. Redis hands out the order, so it holds across processes.
@@ -75,6 +78,22 @@ const LEAVE_IDLE_STATE = `
 const RANK = `
 local function rank(seqKey, priority)
   return (1000000 - tonumber(priority)) * 1000000000 + redis.call('INCR', seqKey) % 1000000000
+end
+`.trim()
+
+/**
+ * Remember the outcome of jobs whose hash is deleted as they finish: 'c:' completed, 'f:' failed.
+ * A job that is added later and depends on one of them can tell that it is done.
+ */
+const REMEMBER = `
+local function remember(key, now, outcome, ids)
+  if #ids == 0 then
+    return
+  end
+  for i = 1, #ids do
+    redis.call('ZADD', key, tonumber(now), outcome .. ids[i])
+  end
+  redis.call('ZREMRANGEBYRANK', key, 0, -${REMEMBERED_OUTCOMES + 1})
 end
 `.trim()
 
@@ -196,6 +215,8 @@ return startAt
    * KEYS[5] = delayed-priorities hash
    * KEYS[6] = dedup key (only touched when ARGV[5] is non-empty)
    * KEYS[7] = priority sequence
+   * KEYS[8] = dependency-wait set
+   * KEYS[9] = set of jobs that this one waits for
    * ARGV[1] = jobId
    * ARGV[2] = mode ('wait' | 'lifo' | 'delay' | 'priority' | 'dep')
    * ARGV[3] = processAt of a delayed job (ms)
@@ -204,13 +225,14 @@ return startAt
    * ARGV[6] = extend the dedup TTL on a duplicate ('1' or '0')
    * ARGV[7] = maxQueueSize (0 = unbounded)
    * ARGV[8] = overflow policy ('reject' | 'dropOldest')
-   * ARGV[9..n] = field, value pairs for HSET
+   * ARGV[9] = number of jobs that this one waits for, followed by those
+   * ARGV[..n] = field, value pairs for HSET
    * Returns: { 1 } created, { 1, droppedJobId } created after evicting a job,
    *          { 0 } jobId taken, { 2, existingJobId } duplicate dedup id, { 3 } queue full
    */
   addJob: {
     name: 'addJob',
-    numberOfKeys: 7,
+    numberOfKeys: 9,
     lua: `
 ${RANK}
 if redis.call('EXISTS', KEYS[1]) == 1 then
@@ -260,7 +282,8 @@ if dedupTtl then
   end
 end
 
-redis.call('HSET', KEYS[1], unpack(ARGV, 9))
+local dependencies = tonumber(ARGV[9])
+redis.call('HSET', KEYS[1], unpack(ARGV, 10 + dependencies))
 
 if mode == 'delay' then
   if ARGV[4] ~= '' then
@@ -273,6 +296,9 @@ elseif mode == 'lifo' then
   redis.call('LPUSH', KEYS[2], jobId)
 elseif mode == 'wait' then
   redis.call('RPUSH', KEYS[2], jobId)
+elseif dependencies > 0 then
+  redis.call('SADD', KEYS[8], jobId)
+  redis.call('SADD', KEYS[9], unpack(ARGV, 10, 9 + dependencies))
 end
 
 if dropped then
@@ -436,6 +462,7 @@ return 1
    * KEYS[3] = job hash
    * KEYS[4] = active-leases hash
    * KEYS[5..11] = waiting, prioritized, delayed, paused, delayed-priorities, dependency-wait, failed
+   * KEYS[12] = outcomes of removed jobs
    * ARGV[1] = jobId
    * ARGV[2] = now (ms)
    * ARGV[3] = returnvalue JSON
@@ -446,8 +473,9 @@ return 1
    */
   moveToCompleted: {
     name: 'moveToCompleted',
-    numberOfKeys: 11,
+    numberOfKeys: 12,
     lua: `
+${REMEMBER}
 local jobId = ARGV[1]
 local expectedToken = ARGV[4]
 local wantEvicted = ARGV[6] == '1'
@@ -497,9 +525,11 @@ end
 
 if removeMode == '1' or isCapZero then
   redis.call('DEL', KEYS[3])
+  remember(KEYS[12], ARGV[2], 'c:', { jobId })
   if isCapZero then
     local existing = redis.call('LRANGE', KEYS[2], 0, -1)
     redis.call('DEL', KEYS[2])
+    remember(KEYS[12], ARGV[2], 'c:', existing)
     if wantEvicted then
       local out = { 1 }
       for i = 1, #existing do out[#out + 1] = existing[i] end
@@ -517,6 +547,7 @@ if cap and cap > 0 then
   evicted = redis.call('LRANGE', KEYS[2], cap, -1)
   if #evicted > 0 then
     redis.call('LTRIM', KEYS[2], 0, cap - 1)
+    remember(KEYS[12], ARGV[2], 'c:', evicted)
   end
 end
 
@@ -536,6 +567,7 @@ return 1
    * KEYS[3] = job hash
    * KEYS[4] = active-leases hash
    * KEYS[5..11] = waiting, prioritized, delayed, paused, delayed-priorities, dependency-wait, completed
+   * KEYS[12] = outcomes of removed jobs
    * ARGV[1] = jobId
    * ARGV[2] = now (ms)
    * ARGV[3] = failedReason
@@ -547,8 +579,9 @@ return 1
    */
   moveToFailed: {
     name: 'moveToFailed',
-    numberOfKeys: 11,
+    numberOfKeys: 12,
     lua: `
+${REMEMBER}
 local jobId = ARGV[1]
 local expectedToken = ARGV[5]
 local wantEvicted = ARGV[7] == '1'
@@ -599,9 +632,11 @@ end
 
 if removeMode == '1' or isCapZero then
   redis.call('DEL', KEYS[3])
+  remember(KEYS[12], ARGV[2], 'f:', { jobId })
   if isCapZero then
     local existing = redis.call('LRANGE', KEYS[2], 0, -1)
     redis.call('DEL', KEYS[2])
+    remember(KEYS[12], ARGV[2], 'f:', existing)
     if wantEvicted then
       local out = { attemptsMade }
       for i = 1, #existing do out[#out + 1] = existing[i] end
@@ -619,6 +654,7 @@ if cap and cap > 0 then
   evicted = redis.call('LRANGE', KEYS[2], cap, -1)
   if #evicted > 0 then
     redis.call('LTRIM', KEYS[2], 0, cap - 1)
+    remember(KEYS[12], ARGV[2], 'f:', evicted)
   end
 end
 
@@ -794,7 +830,7 @@ end
 if redis.call('EXISTS', KEYS[3]) == 0 then
   return 0
 end
-redis.call('HDEL', KEYS[3], 'finishedOn', 'failedReason', 'processedOn', 'heartbeatAt', 'leaseToken', 'cancelled', 'cancelReason', 'expiresAt')
+redis.call('HDEL', KEYS[3], 'finishedOn', 'failedReason', 'processedOn', 'heartbeatAt', 'leaseToken', 'cancelled', 'cancelReason', 'dependencyFailed', 'expiresAt')
 if ARGV[3] and ARGV[3] ~= '' then
   redis.call('HSET', KEYS[3], 'data', ARGV[3])
 end
@@ -1006,42 +1042,67 @@ return 1
   },
 
   /**
-   * Atomically unblock a dependent job only once (preserving priority for immediate & delayed jobs).
-   * KEYS[1] = dependency-wait set
-   * KEYS[2] = waiting list
-   * KEYS[3] = delayed zset
-   * KEYS[4] = prioritized zset
-   * KEYS[5] = delayed-priorities hash
-   * KEYS[6] = priority sequence
-   * ARGV[1] = depJobId
-   * ARGV[2] = processAt (ms, 0 for immediate)
-   * ARGV[3] = lifo ('1' or '0')
-   * ARGV[4] = optional priority
-   * Returns: 1 if unblocked, 0 if already unblocked
+   * Take a finished job off the list of jobs that another one waits for, and let that one into
+   * the queue once nothing is left. A job that must not run because the dependency failed goes
+   * into the queue at once: the worker that picks it up fails it.
+   * KEYS[1] = hash of the waiting job
+   * KEYS[2] = set of jobs it waits for
+   * KEYS[3] = dependency-wait set
+   * KEYS[4] = waiting list
+   * KEYS[5] = delayed zset
+   * KEYS[6] = prioritized zset
+   * KEYS[7] = delayed-priorities hash
+   * KEYS[8] = priority sequence
+   * ARGV[1] = id of the waiting job
+   * ARGV[2] = the finished job, as it is in KEYS[2]
+   * ARGV[3] = why the waiting job must fail ('' = it can run)
+   * ARGV[4] = processAt (ms, 0 for immediate)
+   * ARGV[5] = lifo ('1' or '0')
+   * ARGV[6] = priority ('' = none)
+   * Returns: how many jobs it still waits for, or -1 if it does not wait (any more)
    */
-  unblockDependent: {
-    name: 'unblockDependent',
-    numberOfKeys: 6,
+  resolveDependency: {
+    name: 'resolveDependency',
+    numberOfKeys: 8,
     lua: `
 ${RANK}
-if redis.call('SREM', KEYS[1], ARGV[1]) == 0 then
-  return 0
+local jobId = ARGV[1]
+if redis.call('SISMEMBER', KEYS[3], jobId) == 0 then
+  return -1
 end
-local processAt = tonumber(ARGV[2]) or 0
-local priority = ARGV[4]
-if processAt > 0 then
-  if priority and priority ~= '' then
-    redis.call('HSET', KEYS[5], ARGV[1], priority)
-  end
-  redis.call('ZADD', KEYS[3], processAt, ARGV[1])
-elseif priority and priority ~= '' then
-  redis.call('ZADD', KEYS[4], rank(KEYS[6], priority), ARGV[1])
-elseif ARGV[3] == '1' then
-  redis.call('LPUSH', KEYS[2], ARGV[1])
+if redis.call('EXISTS', KEYS[1]) == 0 then
+  redis.call('SREM', KEYS[3], jobId)
+  redis.call('DEL', KEYS[2])
+  return -1
+end
+
+local processAt = tonumber(ARGV[4])
+if ARGV[3] ~= '' then
+  redis.call('HSET', KEYS[1], 'dependencyFailed', ARGV[3])
+  redis.call('DEL', KEYS[2])
+  processAt = 0
 else
-  redis.call('RPUSH', KEYS[2], ARGV[1])
+  redis.call('SREM', KEYS[2], ARGV[2])
+  local remaining = redis.call('SCARD', KEYS[2])
+  if remaining > 0 then
+    return remaining
+  end
 end
-return 1
+
+redis.call('SREM', KEYS[3], jobId)
+if processAt > 0 then
+  if ARGV[6] ~= '' then
+    redis.call('HSET', KEYS[7], jobId, ARGV[6])
+  end
+  redis.call('ZADD', KEYS[5], processAt, jobId)
+elseif ARGV[6] ~= '' then
+  redis.call('ZADD', KEYS[6], rank(KEYS[8], ARGV[6]), jobId)
+elseif ARGV[5] == '1' then
+  redis.call('LPUSH', KEYS[4], jobId)
+else
+  redis.call('RPUSH', KEYS[4], jobId)
+end
+return 0
 `.trim(),
   },
 
@@ -1056,6 +1117,7 @@ return 1
    * KEYS[6] = prioritized zset
    * KEYS[7] = job logs list
    * KEYS[8] = priority sequence
+   * KEYS[9] = outcomes of removed jobs
    * ARGV[1] = jobId
    * ARGV[2] = cutoffTs (now - lease)
    * ARGV[3] = maxStalledRetries
@@ -1068,9 +1130,10 @@ return 1
    */
   stalledRecover: {
     name: 'stalledRecover',
-    numberOfKeys: 8,
+    numberOfKeys: 9,
     lua: `
 ${RANK}
+${REMEMBER}
 local jobId = ARGV[1]
 local cutoff = tonumber(ARGV[2])
 local maxStalled = tonumber(ARGV[3])
@@ -1140,9 +1203,11 @@ end
 
 if removeMode == '1' or isCapZero then
   redis.call('DEL', KEYS[4], KEYS[7])
+  remember(KEYS[9], ARGV[4], 'f:', { jobId })
   if isCapZero then
     local existing = redis.call('LRANGE', KEYS[3], 0, -1)
     redis.call('DEL', KEYS[3])
+    remember(KEYS[9], ARGV[4], 'f:', existing)
     if wantEvicted then
       local out = { 2 }
       for i = 1, #existing do out[#out + 1] = existing[i] end
@@ -1161,6 +1226,7 @@ if cap and cap > 0 then
   evicted = redis.call('LRANGE', KEYS[3], cap, -1)
   if #evicted > 0 then
     redis.call('LTRIM', KEYS[3], 0, cap - 1)
+    remember(KEYS[9], ARGV[4], 'f:', evicted)
   end
 end
 
@@ -1392,6 +1458,10 @@ end
 
 if redis.call('HGET', KEYS[1], 'cancelled') == '1' then
   return 'CANCELLED'
+end
+
+if redis.call('HEXISTS', KEYS[1], 'dependencyFailed') == 1 then
+  return 'DEPENDENCY_FAILED'
 end
 
 local expiresAt = tonumber(redis.call('HGET', KEYS[1], 'expiresAt'))

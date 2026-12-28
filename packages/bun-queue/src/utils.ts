@@ -239,6 +239,7 @@ export interface ParsedJobHash {
   heartbeatAt?: number
   failedReason?: string
   dependencies: string[]
+  dependencyQueues?: string[]
   expiresAt?: number
   traceparent?: string
   tracestate?: string
@@ -288,6 +289,7 @@ export function parseJob(hash: Record<string, string> | null | undefined): Parse
     heartbeatAt: toOptNum(hash.heartbeatAt),
     failedReason: hash.failedReason || undefined,
     dependencies: safeJsonParse<string[]>(hash.dependencies, []),
+    dependencyQueues: safeJsonParse<string[] | undefined>(hash.dependencyQueues, undefined),
     expiresAt: toOptNum(hash.expiresAt),
     traceparent: hash.traceparent || undefined,
     tracestate: hash.tracestate || undefined,

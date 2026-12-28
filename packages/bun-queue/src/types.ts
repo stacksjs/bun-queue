@@ -1,5 +1,6 @@
 import type { RedisClient } from 'bun'
 import type { MemoryStore } from './drivers/memory-client'
+import type { Queue } from './queue'
 
 export type LogLevel = 'debug' | 'info' | 'warn' | 'error' | 'silent'
 export type LogFormat = 'text' | 'json'
@@ -14,6 +15,12 @@ export interface LogEntry {
 }
 
 export type LogSink = (entry: LogEntry) => void
+
+/**
+ * A job in the same queue by its id, or a job in another queue. A queue given by name has the
+ * same prefix unless `prefix` says otherwise.
+ */
+export type JobDependency = string | { id: string, queue: Queue<any> | string, prefix?: string }
 
 export type QueueOverflowPolicy = 'reject' | 'dropOldest'
 
@@ -207,12 +214,16 @@ export interface JobOptions {
     /** Internal schedule registry key linking repeatable runs to a registered CronScheduler schedule. */
     key?: string
   }
-  dependsOn?: string | string[]
+  /**
+   * Jobs that have to complete before this one runs. A job in another queue is given with its
+   * queue, which must be on the same server.
+   */
+  dependsOn?: JobDependency | JobDependency[]
   /**
    * Behavior when a prerequisite in `dependsOn` permanently fails:
-   * - `'wait'` (default): keep dependent blocked in `dependency-wait`
-   * - `'fail'`: fail the dependent job automatically
-   * - `'ignore'`: unblock the dependent job as if prerequisite completed
+   * - `'wait'` (default): keep waiting, in case the prerequisite is retried
+   * - `'fail'`: fail this job too, once a worker gets to it
+   * - `'ignore'`: go on as if the prerequisite had completed
    */
   onDependencyFail?: 'wait' | 'fail' | 'ignore'
   keepJobs?: boolean

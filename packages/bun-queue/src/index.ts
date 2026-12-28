@@ -41,6 +41,7 @@ export { type FlowJobNode, type FlowJobResult, FlowProducer, type FlowProducerOp
 export { QueueGroup } from './group'
 export {
   JobCancelledError,
+  JobDependencyError,
   JobExpiredError,
   JobLeaseLostError,
   JobTimeoutError,
@@ -140,6 +141,7 @@ export {
   type Job as JobRecord,
   type JobDeduplicationOptions,
   type JobOptions,
+  type JobDependency,
   type JobState,
   type JobStatus,
   type LogEntry,

@@ -84,8 +84,8 @@ await queue.close(): Promise<void>
 | `ttl` | `number` | Relative expiration deadline in ms from enqueue |
 | `expiresAt` | `number` | Absolute epoch ms deadline; expired jobs fail with `JobExpiredError` before execution |
 | `deduplication` | `JobDeduplicationOptions` | `{ id: string, ttl?: number, extend?: boolean, replace?: boolean }` |
-| `dependsOn` | `string \| string[]` | Job ID(s) that must complete before this job runs |
-| `onDependencyFail` | `'wait' \| 'fail' \| 'ignore'` | Behavior when an upstream dependency fails |
+| `dependsOn` | `JobDependency \| JobDependency[]` | Jobs that must complete before this one runs: ids, or `{ id, queue }` for a job in another queue |
+| `onDependencyFail` | `'wait' \| 'fail' \| 'ignore'` | What to do when a dependency fails (default: `'wait'`) |
 | `removeOnComplete` | `boolean \| number` | Delete on completion or retain last N jobs |
 | `removeOnFail` | `boolean \| number` | Delete on failure or retain last N jobs |
 | `deadLetter` | `boolean \| DeadLetterQueueOptions` | Per-job DLQ routing override |
@@ -100,7 +100,7 @@ Create and inspect parent-child dependency job trees across one or more queues. 
 ```typescript
 import { FlowProducer } from '@stacksjs/bun-queue'
 
-await using flow = new FlowProducer({ driver: 'memory' })
+await using flow = new FlowProducer({ queueConfig: { driver: 'memory' } })
 
 const tree = await flow.add({
   name: 'publish-report',

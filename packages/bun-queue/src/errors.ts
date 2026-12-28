@@ -13,6 +13,15 @@ export class JobExpiredError extends Error {
   }
 }
 
+/** A job was not run because a job it depends on failed (`onDependencyFail: 'fail'`). */
+export class JobDependencyError extends Error {
+  readonly isTerminal = true
+  constructor(reason: string) {
+    super(reason)
+    this.name = 'JobDependencyError'
+  }
+}
+
 export class JobCancelledError extends Error {
   readonly isTerminal = true
   constructor(reason = 'Job cancelled') {

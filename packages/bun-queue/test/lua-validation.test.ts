@@ -68,6 +68,8 @@ describe('Lua script static validation & executor parity', () => {
           `${prefix}:delayed-priorities`,
           `${prefix}:dedup:`,
           `${prefix}:priority-seq`,
+          `${prefix}:dependency-wait`,
+          `${prefix}:job:j1:pending-deps`,
         ],
         [
           'j1',
@@ -78,6 +80,7 @@ describe('Lua script static validation & executor parity', () => {
           '0',
           '0',
           'reject',
+          '0',
           'id',
           'j1',
           'name',

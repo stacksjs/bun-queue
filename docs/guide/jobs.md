@@ -273,6 +273,25 @@ await queue.add(
 )
 ```
 
+The dependency may be in another queue on the same server:
+
+```typescript
+await reports.add(
+  { task: 'summarize' },
+  { dependsOn: { id: importJob.id, queue: imports } } // or the name: queue: 'imports'
+)
+```
+
+A job runs once all of its dependencies have completed. `onDependencyFail` says what happens when one fails for good:
+
+| Value | What happens |
+|-------|--------------|
+| `'wait'` (default) | The job keeps waiting, and runs if the dependency succeeds after a retry |
+| `'fail'` | The job fails with a `JobDependencyError` |
+| `'ignore'` | The job runs as if the dependency had completed |
+
+Dependencies may be removed as they finish (`removeOnComplete`): each queue remembers the last 10,000 jobs it removed that way. A job that depends on an id the queue has never seen waits until a job with that id is added and completes.
+
 ## Next Steps
 
 - Learn about [job prioritization](./priority.md)

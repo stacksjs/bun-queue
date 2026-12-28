@@ -1,6 +1,6 @@
 import type { Job } from './job'
 import type { QueueManager } from './queue-manager'
-import type { JobOptions, QueueConfig } from './types'
+import type { JobDependency, JobOptions, QueueConfig } from './types'
 import { Queue } from './queue'
 
 export interface FlowJobNode<T = any> {
@@ -35,7 +35,8 @@ export interface FlowProducerOptions {
 /**
  * BullMQ-inspired parent-child DAG flow producer built on `bun-queue` dependencies.
  * Enqueues leaf children first and links each parent via `dependsOn`, propagating
- * optional W3C `traceparent`/`tracestate` headers automatically down the tree.
+ * optional W3C `traceparent`/`tracestate` headers automatically down the tree. Parents and
+ * children may be in different queues, as long as those are on the same server.
  */
 export class FlowProducer {
   private readonly queueManager?: QueueManager
@@ -77,9 +78,17 @@ export class FlowProducer {
     return created
   }
 
+  /** The queue whose keys start with `keyPrefix`, known from or next to the queue of a job in the flow. */
+  private findQueue(keyPrefix: string, related: Queue<any>): Queue<any> {
+    if (related.keyPrefix === keyPrefix) return related
+    for (const queue of [...this.externalQueues.values(), ...this.ownedQueues.values()]) {
+      if (queue.keyPrefix === keyPrefix) return queue
+    }
+    return this.getQueue(keyPrefix.slice(related.prefix.length + 1).replace(/^\{(.*)\}$/, '$1'))
+  }
+
   /**
-   * Add a parent-child job tree atomically bottom-up (children enqueued first so
-   * parent `dependsOn` references always exist before the parent is created).
+   * Add a tree of jobs from the bottom up, so that a job exists before the jobs that wait for it.
    */
   async add<T = any>(flow: FlowJobNode<T>): Promise<FlowJobResult<T>> {
     return this.addNode(flow, flow.opts?.traceparent, flow.opts?.tracestate)
@@ -109,7 +118,7 @@ export class FlowProducer {
       if (remainingDepth <= 0 || !job.dependencies || job.dependencies.length === 0) {
         return { job }
       }
-      const childJobs = await queue.getJobsBatch(job.dependencies)
+      const childJobs = await Promise.all(job.dependencyRefs.map(ref => this.findQueue(ref.keyPrefix, job.queue).getJob(ref.id)))
       const children: FlowJobResult<any>[] = []
       for (const child of childJobs) {
         if (child) {
@@ -131,20 +140,20 @@ export class FlowProducer {
     const tracestate = node.opts?.tracestate ?? inheritedTracestate
 
     const childResults: FlowJobResult<any>[] = []
-    const childIds: string[] = []
+    const childRefs: JobDependency[] = []
 
     if (node.children && node.children.length > 0) {
       for (const child of node.children) {
         const res = await this.addNode(child, traceparent, tracestate)
         childResults.push(res)
-        childIds.push(res.job.id)
+        childRefs.push({ id: res.job.id, queue: res.job.queue })
       }
     }
 
     const existingDeps = node.opts?.dependsOn
       ? (Array.isArray(node.opts.dependsOn) ? node.opts.dependsOn : [node.opts.dependsOn])
       : []
-    const mergedDeps = Array.from(new Set([...existingDeps, ...childIds]))
+    const mergedDeps = [...existingDeps, ...childRefs]
 
     const queue = this.getQueue(node.queueName)
     const jobOpts: JobOptions = {
