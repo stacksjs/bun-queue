@@ -29,9 +29,15 @@ export interface DashboardConfig {
   rateLimit?: DashboardRateLimitConfig
   /**
    * Trust reverse proxy headers (`X-Forwarded-For`, `X-Forwarded-Proto`, `X-Forwarded-Host`).
-   * Pass `true` to trust any proxy, or an allowlist of proxy IP addresses. Default: `false`.
+   * Pass `true` behind a single proxy, or the addresses of all proxies in between. Default: `false`.
    */
   trustProxy?: boolean | string[]
+  /**
+   * Domains the dashboard may be opened under; `.example.com` includes subdomains and `*` allows any.
+   * Addresses, `localhost` and `host` always work. Without a login, other domains are refused, since
+   * a website could point its domain at the dashboard to read it. With one, this is only checked if set.
+   */
+  allowedHosts?: string[]
   /** Maximum HTTP request body size in bytes (default: 1 MiB) */
   maxRequestBodySize?: number
 }

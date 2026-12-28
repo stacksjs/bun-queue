@@ -56,6 +56,12 @@ await serveDashboard({ redis: { url: process.env.REDIS_URL, prefix: 'queue' } })
 
 Live updates arrive from every process that uses the queues, unless it sets `publishEvents: false`.
 
+## Access
+
+Without a login, the dashboard answers only to IP addresses, `localhost` and the configured `host`. Otherwise a website could point its own domain at the dashboard and read it through your browser. To open it under a domain without a login, list the domain in `allowedHosts` (`'.example.com'` includes subdomains).
+
+Behind a reverse proxy, set `trustProxy` to the addresses of your proxies, or to `true` if there is exactly one. The client address used for rate limits is the last one in `X-Forwarded-For` that is not one of them.
+
 ## Features
 
 - **Single-port HTTP + WebSocket (`/ws`)** with automatic `ws:` / `wss:` protocol detection and short-lived WS auth tokens.

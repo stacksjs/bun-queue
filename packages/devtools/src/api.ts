@@ -13,6 +13,7 @@ import type {
   WorkerClusterInfo,
 } from './types'
 import { normalizeHash } from '@stacksjs/bun-queue'
+import { getClientUrl } from './request-origin'
 import { JobStatus } from './types'
 
 export type ApiRouteHandler = (req: Request) => Response | Promise<Response>
@@ -1391,8 +1392,6 @@ export function errorResponse(err: unknown): Response {
   return Response.json({ error: 'Internal server error' }, { status: 500 })
 }
 
-const SAFE_FORWARDED_HOST_RE = /^[a-zA-Z0-9._:-]{1,255}$/
-
 export function resolveWsUrl(
   req: Request | undefined,
   config: DashboardConfig & typeof defaultConfig,
@@ -1400,38 +1399,12 @@ export function resolveWsUrl(
 ): string | null {
   if (config.broadcastPort === false) return null
 
-  const trustProxy = opts.trustedProxy ?? (config.trustProxy === true)
-  const forwardedProto = trustProxy && req
-    ? (req.headers.get('x-forwarded-proto') || '').split(',')[0].trim().toLowerCase()
-    : ''
-  const forwardedHost = trustProxy && req
-    ? (req.headers.get('x-forwarded-host') || '').split(',')[0].trim()
-    : ''
-  const effectiveProto = forwardedProto === 'https' || forwardedProto === 'http'
-    ? `${forwardedProto}:`
-    : (req ? new URL(req.url).protocol : 'http:')
-  const scheme = effectiveProto === 'https:' ? 'wss' : 'ws'
-
-  if (typeof config.broadcastPort === 'number') {
-    const wsHost = config.host === '0.0.0.0' ? 'localhost' : config.host
-    return `${scheme}://${wsHost}:${config.broadcastPort}/ws`
-  }
-
-  if (req) {
-    try {
-      const reqUrl = new URL(req.url)
-      const host = forwardedHost && SAFE_FORWARDED_HOST_RE.test(forwardedHost)
-        ? forwardedHost
-        : reqUrl.host
-      return `${scheme}://${host}/ws`
-    }
-    catch {
-      // fall through
-    }
-  }
-
-  const wsHost = config.host === '0.0.0.0' ? 'localhost' : config.host
-  return `ws://${wsHost}:${config.port}/ws`
+  // Listening on every address is not an address a browser can connect to
+  const ownHost = ['0.0.0.0', '::', '[::]'].includes(config.host) ? 'localhost' : config.host
+  const ownUrl = `http://${ownHost.includes(':') && !ownHost.startsWith('[') ? `[${ownHost}]` : ownHost}:${config.port}`
+  const url = req ? getClientUrl(req, opts.trustedProxy ?? (config.trustProxy === true)) : new URL(ownUrl)
+  if (typeof config.broadcastPort === 'number') url.port = String(config.broadcastPort)
+  return `${url.protocol === 'https:' ? 'wss' : 'ws'}://${url.host}/ws`
 }
 
 export interface ApiRoutesOptions {

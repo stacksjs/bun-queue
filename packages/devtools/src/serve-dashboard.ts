@@ -39,6 +39,7 @@ import {
 } from './api'
 import { openDemoSource } from './demo'
 import { createPageLoader } from './pages'
+import { getClientUrl, getForwardedIp, isAllowedHost, isLoopbackHost, normalizeIp } from './request-origin'
 import { openRedisSource } from './source'
 
 export type RequestHandler = (req: Request) => Response | Promise<Response>
@@ -76,7 +77,6 @@ const WS_TOKEN_TTL_MS = 30_000
 const MAX_WS_TOKENS = 1000
 const MAX_WS_TOKENS_PER_IP = 20
 const VALID_CHANNEL_RE = /^[a-zA-Z0-9._:-]{1,128}$/
-const SAFE_FORWARDED_HOST_RE = /^[a-zA-Z0-9._:-]{1,255}$/
 const WS_TOKEN_SUBPROTOCOL_PREFIX = 'bun-queue-token.'
 const WS_AUTH_SUBPROTOCOL = 'bun-queue-auth'
 
@@ -157,15 +157,6 @@ export function checkRequestAuth(req: Request, auth?: AuthConfig): Response | nu
   }
 }
 
-function normalizeIp(ip: string): string {
-  const trimmed = ip.trim()
-  if (trimmed.startsWith('::ffff:')) {
-    return trimmed.slice(7)
-  }
-  if (trimmed === '::1') return '127.0.0.1'
-  return trimmed
-}
-
 function isTrustedProxyPeer(peerIp: string, trustProxy?: boolean | string[]): boolean {
   if (!trustProxy) return false
   if (trustProxy === true) return true
@@ -173,26 +164,11 @@ function isTrustedProxyPeer(peerIp: string, trustProxy?: boolean | string[]): bo
   return trustProxy.some(allowed => normalizeIp(allowed) === normalizedPeer)
 }
 
-function getEffectiveOrigin(req: Request, trustedProxy: boolean): string {
-  const reqUrl = new URL(req.url)
-  if (!trustedProxy) return reqUrl.origin
-
-  const forwardedProto = (req.headers.get('x-forwarded-proto') || '').split(',')[0].trim().toLowerCase()
-  const forwardedHost = (req.headers.get('x-forwarded-host') || '').split(',')[0].trim()
-  const proto = forwardedProto === 'https' || forwardedProto === 'http'
-    ? `${forwardedProto}:`
-    : reqUrl.protocol
-  const host = forwardedHost && SAFE_FORWARDED_HOST_RE.test(forwardedHost)
-    ? forwardedHost
-    : reqUrl.host
-  return `${proto}//${host}`
-}
-
 /**
  * Guard mutating HTTP requests against cross-origin CSRF.
  */
 export function checkSameOrigin(req: Request, opts: { trustedProxy?: boolean } = {}): Response | null {
-  const expectedOrigin = getEffectiveOrigin(req, opts.trustedProxy ?? false)
+  const expectedOrigin = getClientUrl(req, opts.trustedProxy ?? false).origin
   const secFetchSite = req.headers.get('sec-fetch-site')
   if (secFetchSite && secFetchSite !== 'same-origin' && secFetchSite !== 'none') {
     return Response.json({ error: 'Cross-site mutation rejected' }, { status: 403 })
@@ -1168,15 +1144,20 @@ function getPeerIp(req: Request, server?: Server<any>): string {
 
 function getClientIp(req: Request, server?: Server<any>, trustProxy?: boolean | string[]): { ip: string, trustedProxy: boolean } {
   const peerIp = getPeerIp(req, server)
-  const trustedProxy = isTrustedProxyPeer(peerIp, trustProxy)
-  if (trustedProxy) {
-    const xff = req.headers.get('x-forwarded-for')
-    if (xff) {
-      const first = xff.split(',')[0].trim()
-      if (first) return { ip: normalizeIp(first), trustedProxy: true }
-    }
-  }
-  return { ip: normalizeIp(peerIp), trustedProxy }
+  if (!trustProxy || !isTrustedProxyPeer(peerIp, trustProxy)) return { ip: normalizeIp(peerIp), trustedProxy: false }
+  return { ip: getForwardedIp(req.headers.get('x-forwarded-for'), trustProxy) ?? normalizeIp(peerIp), trustedProxy: true }
+}
+
+/** Refuse a host name that was not configured, see `DashboardConfig.allowedHosts`. */
+function checkHost(req: Request, config: DashboardConfig, trustedProxy: boolean): Response | null {
+  // A browser does not send the login of the dashboard to a page of another domain
+  if (config.auth?.enabled && !config.allowedHosts) return null
+  const hosts = [new URL(req.url).hostname, getClientUrl(req, trustedProxy).hostname]
+  const allowed = [...config.allowedHosts ?? [], ...config.host ? [config.host] : []]
+  const refused = hosts.find(host => !isAllowedHost(host, allowed))
+  return refused === undefined
+    ? null
+    : Response.json({ error: `Host ${refused} is not allowed. Add it to allowedHosts, or enable auth.` }, { status: 403 })
 }
 
 function rateLimitResponse(message: string, retryAfterSeconds: number): Response {
@@ -1219,7 +1200,7 @@ export async function serveDashboard(options: DashboardConfig = {}): Promise<Das
   const source = await openSource(config)
   if (source) config.queues = source.queues
 
-  if ((config.host === '0.0.0.0' || config.host === '::') && !config.auth?.enabled) {
+  if (!isLoopbackHost(config.host) && !config.auth?.enabled) {
     console.warn(
       `[bun-queue/devtools] WARNING: Dashboard is listening on ${config.host}:${config.port} with authentication disabled. Enable auth or bind to 127.0.0.1 in production.`,
     )
@@ -1300,7 +1281,7 @@ export async function serveDashboard(options: DashboardConfig = {}): Promise<Das
     }
 
     const reqUrl = new URL(req.url)
-    const expectedOrigin = getEffectiveOrigin(req, trustedProxy)
+    const expectedOrigin = getClientUrl(req, trustedProxy).origin
     const origin = req.headers.get('origin')
     if (origin) {
       try {
@@ -1406,6 +1387,9 @@ export async function serveDashboard(options: DashboardConfig = {}): Promise<Das
           true,
         )
       }
+
+      const hostErr = checkHost(req, config, trustedProxy)
+      if (hostErr) return withSecurityHeaders(hostErr, true)
 
       // 1. WebSocket upgrade at /ws (enforces rate-limit + origin + auth/token + per-IP limit)
       if (pathname === '/ws' && wsHub) {
@@ -1518,6 +1502,8 @@ export async function serveDashboard(options: DashboardConfig = {}): Promise<Das
           return withSecurityHeaders(new Response('Not found', { status: 404 }), true)
         }
         const { ip, trustedProxy } = getClientIp(req, srv, config.trustProxy)
+        const hostErr = checkHost(req, config, trustedProxy)
+        if (hostErr) return withSecurityHeaders(hostErr, true)
         const wsAuth = authorizeWsUpgrade(req, ip, trustedProxy)
         if (wsAuth.error) return withSecurityHeaders(wsAuth.error, true)
         const upgradeOpts: { data: WsSocketData, headers?: Record<string, string> } = {
