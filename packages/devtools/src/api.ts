@@ -843,11 +843,9 @@ export async function deleteJobById(config: DashboardConfig, id: string, queueNa
   )
   const owner = matches.find(Boolean)
   if (!owner) return false
-  const state = await (await owner.getJob(id))?.getState()
-  if (state === 'active') {
+  if (!(await owner.removeJob(id, { unlessActive: true }))) {
     throw new InvalidRequestError(`Job ${id} is running, so it cannot be deleted`, 409)
   }
-  await owner.removeJob(id)
   return true
 }
 
