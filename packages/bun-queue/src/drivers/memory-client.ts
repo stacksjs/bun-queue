@@ -34,12 +34,6 @@ function parseScoreBoundArg(raw: string): ScoreBound {
   return { value, exclusive: false }
 }
 
-function scoreInRange(score: number, min: ScoreBound, max: ScoreBound): boolean {
-  if (min.exclusive ? score <= min.value : score < min.value) return false
-  if (max.exclusive ? score >= max.value : score > max.value) return false
-  return true
-}
-
 /**
  * Circular-buffer deque providing O(1) pushFront/pushBack/popFront/popBack
  * for Redis list operations.
@@ -217,7 +211,8 @@ class CircularDeque {
  */
 class SortedSet {
   private readonly map = new Map<string, number>()
-  private sortedCache: Array<[string, number]> | null = null
+  /** Members in order, from the first time that it matters. From then on, kept up to date. */
+  private sorted: Array<[string, number]> | null = null
 
   get size(): number {
     return this.map.size
@@ -225,31 +220,58 @@ class SortedSet {
 
   set(member: string, score: number): boolean {
     const existing = this.map.get(member)
-    const isNew = existing === undefined
-    if (existing !== score) {
-      this.map.set(member, score)
-      this.sortedCache = null
+    if (existing === score) return false
+    if (this.sorted) {
+      if (existing !== undefined) this.sorted.splice(this.locate(this.sorted, member, existing), 1)
+      this.sorted.splice(this.locate(this.sorted, member, score), 0, [member, score])
     }
-    return isNew
+    this.map.set(member, score)
+    return existing === undefined
   }
 
   delete(member: string): boolean {
-    const deleted = this.map.delete(member)
-    if (deleted) this.sortedCache = null
-    return deleted
+    const existing = this.map.get(member)
+    if (existing === undefined) return false
+    this.sorted?.splice(this.locate(this.sorted, member, existing), 1)
+    return this.map.delete(member)
   }
 
   get(member: string): number | undefined {
     return this.map.get(member)
   }
 
-  getSorted(): Array<[string, number]> {
-    if (this.sortedCache === null) {
-      this.sortedCache = Array.from(this.map.entries()).sort(
-        (a, b) => (a[1] - b[1]) || compareBinary(a[0], b[0]),
-      )
+  getSorted(): ReadonlyArray<[string, number]> {
+    return this.sorted ??= Array.from(this.map.entries()).sort(
+      (a, b) => (a[1] - b[1]) || compareBinary(a[0], b[0]),
+    )
+  }
+
+  /** How many members come before the first one for which `isBefore` is false. */
+  private countWhile(sorted: ReadonlyArray<[string, number]>, isBefore: (_member: string, _score: number) => boolean): number {
+    let lo = 0
+    let hi = sorted.length
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1
+      if (isBefore(...sorted[mid])) lo = mid + 1
+      else hi = mid
     }
-    return this.sortedCache
+    return lo
+  }
+
+  /** Where a member with that score is, or belongs. */
+  private locate(sorted: ReadonlyArray<[string, number]>, member: string, score: number): number {
+    return this.countWhile(sorted, (other, otherScore) =>
+      otherScore < score || (otherScore === score && compareBinary(other, member) < 0))
+  }
+
+  /** The positions of the members with scores from `min` to `max`, the second one exclusive. */
+  private positions(min: number | ScoreBound, max: number | ScoreBound): [start: number, end: number] {
+    const from: ScoreBound = typeof min === 'number' ? { value: min, exclusive: false } : min
+    const to: ScoreBound = typeof max === 'number' ? { value: max, exclusive: false } : max
+    const sorted = this.getSorted()
+    const start = this.countWhile(sorted, (_member, score) => from.exclusive ? score <= from.value : score < from.value)
+    const end = this.countWhile(sorted, (_member, score) => to.exclusive ? score < to.value : score <= to.value)
+    return [start, Math.max(start, end)]
   }
 
   rangeByScore(
@@ -257,64 +279,23 @@ class SortedSet {
     max: number | ScoreBound,
     limit?: { offset: number, count: number },
   ): string[] {
-    const minBound: ScoreBound = typeof min === 'number' ? { value: min, exclusive: false } : min
-    const maxBound: ScoreBound = typeof max === 'number' ? { value: max, exclusive: false } : max
-    const sorted = this.getSorted()
-    const len = sorted.length
-    if (len === 0) return []
-
-    // Binary search lower bound for min
-    let lo = 0
-    let hi = len
-    while (lo < hi) {
-      const mid = (lo + hi) >>> 1
-      const s = sorted[mid][1]
-      if (minBound.exclusive ? s <= minBound.value : s < minBound.value) lo = mid + 1
-      else hi = mid
-    }
-
-    const offset = limit ? Math.max(0, limit.offset) : 0
+    const [start, end] = this.positions(min, max)
+    const from = start + (limit ? Math.max(0, limit.offset) : 0)
     // Redis: LIMIT offset count where count < 0 returns all matching elements from offset
-    const maxItems = limit
-      ? (limit.count < 0 ? len : Math.max(0, limit.count))
-      : len
-    if (limit && limit.count === 0) return []
-
-    const out: string[] = []
-    let skipped = 0
-    for (let i = lo; i < len; i++) {
-      const [member, score] = sorted[i]
-      if (maxBound.exclusive ? score >= maxBound.value : score > maxBound.value) break
-      if (skipped < offset) {
-        skipped += 1
-        continue
-      }
-      out.push(member)
-      if (out.length >= maxItems) break
-    }
-    return out
+    const to = limit && limit.count >= 0 ? Math.min(end, from + limit.count) : end
+    return from < to ? this.getSorted().slice(from, to).map(([member]) => member) : []
   }
 
   countByScore(min: ScoreBound, max: ScoreBound): number {
-    let count = 0
-    for (const score of this.map.values()) {
-      if (scoreInRange(score, min, max)) count += 1
-    }
-    return count
+    const [start, end] = this.positions(min, max)
+    return end - start
   }
 
   remRangeByScore(min: number | ScoreBound, max: number | ScoreBound): number {
-    const minBound: ScoreBound = typeof min === 'number' ? { value: min, exclusive: false } : min
-    const maxBound: ScoreBound = typeof max === 'number' ? { value: max, exclusive: false } : max
-    let removed = 0
-    for (const [member, score] of this.map.entries()) {
-      if (scoreInRange(score, minBound, maxBound)) {
-        this.map.delete(member)
-        removed += 1
-      }
-    }
-    if (removed > 0) this.sortedCache = null
-    return removed
+    const [start, end] = this.positions(min, max)
+    const removed = this.sorted!.splice(start, end - start)
+    for (const [member] of removed) this.map.delete(member)
+    return removed.length
   }
 }
 
