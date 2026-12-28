@@ -21,10 +21,12 @@ export interface WorkerOptions {
   name?: string
   concurrency?: number
   queueStrategy?: QueueSchedulingStrategy
+  /** Time in ms between the attempts of a job that has no backoff of its own. */
   delay?: number
   memory?: number // Memory limit in MB
   timeout?: number // Job timeout in ms
   sleep?: number // Sleep time when no jobs in ms
+  /** Attempts for a job that sets none (default: 3). */
   maxTries?: number
   force?: boolean
   stopWhenEmpty?: boolean
@@ -96,7 +98,7 @@ export class QueueWorker {
   private readonly emitter = new EventEmitter()
   private readonly weightedQueues: WeightedQueueEntry[]
   private readonly expandedWeightedOrder: string[]
-  private readonly options: Required<Omit<WorkerOptions, 'queue' | 'middleware' | 'logLevel'>> & {
+  private readonly options: Required<Omit<WorkerOptions, 'queue' | 'middleware' | 'logLevel' | 'delay' | 'maxTries'>> & Pick<WorkerOptions, 'delay' | 'maxTries'> & {
     queues: string[]
     middleware: JobMiddleware[]
     logLevel?: LogLevel
@@ -159,11 +161,11 @@ export class QueueWorker {
       name: options.name || `worker_${generateId()}`,
       concurrency: Math.max(1, Math.floor(options.concurrency ?? 1)),
       queueStrategy: options.queueStrategy ?? (this.weightedQueues.some(q => q.weight > 1) ? 'weighted' : 'priority'),
-      delay: options.delay ?? 0,
+      delay: options.delay,
       memory: options.memory ?? 128,
       timeout: options.timeout ?? 60000,
       sleep: options.sleep ?? 50,
-      maxTries: options.maxTries ?? 3,
+      maxTries: options.maxTries,
       force: options.force ?? false,
       stopWhenEmpty: options.stopWhenEmpty ?? false,
       maxJobs: options.maxJobs ?? 0,

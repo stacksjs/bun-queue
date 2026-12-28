@@ -1,6 +1,6 @@
 import type { Logger } from './logger'
 import type { Queue } from './queue'
-import type { DeadLetterQueueOptions } from './types'
+import type { BackoffOptions, DeadLetterQueueOptions } from './types'
 import { scriptLoader } from './commands'
 import {
   JobCancelledError,
@@ -15,6 +15,12 @@ import {
 import { Job } from './job'
 import { backoffDelay, generateId, normalizeHash, toError } from './utils'
 
+/** Attempts of a job when neither it, its queue nor the worker sets a number. */
+export const DEFAULT_ATTEMPTS = 3
+
+/** Time between the attempts of a job when neither it, its queue nor the worker sets one. */
+export const DEFAULT_BACKOFF: BackoffOptions = { type: 'exponential', delay: 1000 }
+
 export interface JobExecutionOptions<T = any> {
   leaseToken: string
   claimedAt: number
@@ -23,11 +29,11 @@ export interface JobExecutionOptions<T = any> {
   logger: Logger
   /** Where the worker finds the controllers of the jobs it is running, to stop them. */
   controllers: Set<AbortController>
-  /** Attempts for a job that sets none (default: 1). */
+  /** Attempts for a job that sets none (default: `DEFAULT_ATTEMPTS`). */
   defaultAttempts?: number
   /** Timeout in ms for a job that sets none. */
   defaultTimeout?: number | ((job: Job<T>) => number | undefined)
-  /** Delay in ms between the attempts of a job without a backoff. */
+  /** Delay in ms between the attempts of a job without a backoff (default: `DEFAULT_BACKOFF`). */
   defaultRetryDelay?: number
   onStart?: (job: Job<T>) => void
 }
@@ -155,7 +161,7 @@ function releaseDelay(error: Error): number | undefined {
 /**
  * Whether the job will not be tried again after failing with `error`.
  */
-export function isFinalFailure(job: Job<any>, error: Error, defaultAttempts = 1): boolean {
+export function isFinalFailure(job: Job<any>, error: Error, defaultAttempts: number = DEFAULT_ATTEMPTS): boolean {
   if (releaseDelay(error) !== undefined || error instanceof JobLeaseLostError) return false
   if (error instanceof JobManualFailError || (error as { isTerminal?: boolean }).isTerminal) return true
 
@@ -350,7 +356,9 @@ async function settleFailure<T>(job: Job<T>, error: Error, options: JobExecution
     if (error instanceof JobManualReleaseError) return retryAfter(error.releaseDelayMs, false)
     logger.warn(`Job ${job.id} failed and will be retried: ${error.message}`)
     return retryAfter(
-      job.opts.backoff ? backoffDelay(job.opts.backoff, job.attemptsMade + 1) : options.defaultRetryDelay ?? 0,
+      job.opts.backoff === undefined && options.defaultRetryDelay !== undefined
+        ? options.defaultRetryDelay
+        : backoffDelay(job.opts.backoff ?? DEFAULT_BACKOFF, job.attemptsMade + 1),
       false,
     )
   }

@@ -14,7 +14,7 @@ import type {
   QueueMetrics,
   WorkerClusterInfo,
 } from './types'
-import { findBusBatch, listBusBatches, normalizeHash } from '@stacksjs/bun-queue'
+import { DEFAULT_ATTEMPTS, findBusBatch, listBusBatches, normalizeHash } from '@stacksjs/bun-queue'
 import { getClientUrl } from './request-origin'
 import { JobStatus } from './types'
 
@@ -250,7 +250,7 @@ function mapJobToJobData(job: any, queueName: string, knownStatus?: string, incl
     result: includeData ? job.returnvalue : undefined,
     error: job.failedReason,
     attempts: Number(job.attemptsMade || 0),
-    maxAttempts: Number(job.opts?.attempts || 1),
+    maxAttempts: Number(job.opts?.attempts ?? DEFAULT_ATTEMPTS),
     createdAt: formatTimestamp(job.timestamp),
     processedAt: formatTimestamp(job.processedOn),
     completedAt: status === JobStatus.COMPLETED ? formatTimestamp(job.finishedOn) : undefined,

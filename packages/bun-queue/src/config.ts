@@ -5,14 +5,10 @@ const defaultConfig: QueueConfig = {
   verbose: true,
   logLevel: 'info',
   prefix: 'queue',
+  // Attempts and backoff are not among them, as a worker may have its own: see `job-execution.ts`
   defaultJobOptions: {
-    attempts: 3,
     removeOnComplete: false,
     removeOnFail: false,
-    backoff: {
-      type: 'exponential',
-      delay: 1000,
-    },
     keepJobs: false,
   },
   metrics: {
@@ -24,19 +20,11 @@ const defaultConfig: QueueConfig = {
   stalledThreshold: 30000,
 }
 
-function cloneDefaultJobOptions(): QueueConfig['defaultJobOptions'] {
-  const base = defaultConfig.defaultJobOptions!
-  return {
-    ...base,
-    backoff: base.backoff && !Array.isArray(base.backoff) ? { ...base.backoff } : base.backoff,
-  }
-}
-
 // Active config object shared across synchronous readers; updated when `getConfig()`
 // loads a user `queue.config.ts` file or when `setConfig()` is called.
 export const config: QueueConfig = {
   ...defaultConfig,
-  defaultJobOptions: cloneDefaultJobOptions(),
+  defaultJobOptions: { ...defaultConfig.defaultJobOptions },
   metrics: defaultConfig.metrics ? { ...defaultConfig.metrics } : undefined,
 }
 
@@ -153,7 +141,7 @@ export function resetConfig(): QueueConfig {
   }
   Object.assign(config, {
     ...defaultConfig,
-    defaultJobOptions: cloneDefaultJobOptions(),
+    defaultJobOptions: { ...defaultConfig.defaultJobOptions },
     metrics: defaultConfig.metrics ? { ...defaultConfig.metrics } : undefined,
   })
   return config

@@ -33,7 +33,7 @@ class TestUniqueJob extends JobBase {
 describe('JobBase', () => {
   test('should create job instance with default properties', () => {
     const job = new TestJob()
-    expect(job.tries).toBe(3)
+    expect(job.tries).toBeUndefined()
     expect(job.deleteWhenMissingModels).toBe(false)
     expect(job.failOnTimeout).toBe(false)
     expect(job.middleware).toEqual([])

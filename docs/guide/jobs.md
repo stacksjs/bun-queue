@@ -95,7 +95,7 @@ await queue.add(
 
 ## Job Retries
 
-Configure automatic retries with backoff:
+A job is tried 3 times, after 1 and 2 seconds, unless the job, the `defaultJobOptions` of its queue or the `maxTries` and `delay` of a `QueueWorker` say otherwise, in this order. Configure automatic retries with backoff:
 
 ```typescript
 // Fixed backoff: retry every 5 seconds

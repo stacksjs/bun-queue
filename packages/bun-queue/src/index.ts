@@ -62,6 +62,7 @@ export {
   type ShouldBeUnique,
   type ShouldQueue,
 } from './job-base'
+export { DEFAULT_ATTEMPTS, DEFAULT_BACKOFF } from './job-execution'
 export { registerMiddleware } from './job-middleware'
 export {
   createJobProcessor,

@@ -58,7 +58,8 @@ interface WorkerOptions {
   timeout?: number
   // Sleep time in milliseconds when queues are empty
   sleep?: number
-  // Default max attempts per job
+  // Attempts for jobs that set none, neither themselves nor in their queue's
+  // defaultJobOptions (default: 3)
   maxTries?: number
   // Stop automatically once queues are empty
   stopWhenEmpty?: boolean

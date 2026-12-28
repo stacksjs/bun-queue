@@ -131,7 +131,8 @@ cli
   .option('--concurrency <count>', 'Concurrent jobs per worker', { default: 1 })
   .option('--timeout <ms>', 'Job timeout in milliseconds (0 = no timeout)', { default: 60000 })
   .option('--sleep <ms>', 'Sleep interval in ms when idle', { default: 50 })
-  .option('--tries <count>', 'Max retry attempts per job', { default: 3 })
+  .option('--tries <count>', 'Attempts for jobs that set none (default: 3)')
+  .option('--retry-delay <ms>', 'Time between attempts for jobs without a backoff (default: 1000, doubling)')
   .option('--memory <mb>', 'Memory limit in MB (0 = unlimited)', { default: 256 })
   .option('--max-jobs <count>', 'Stop after processing N jobs (0 = unlimited)', { default: 0 })
   .option('--max-time <seconds>', 'Stop after running N seconds (0 = unlimited)', { default: 0 })
@@ -180,7 +181,8 @@ cli
       concurrency: parseFiniteNumber(options.concurrency, 1, 1),
       timeout: parseFiniteNumber(options.timeout, 60000, 0),
       sleep: parseFiniteNumber(options.sleep, 50, 0),
-      maxTries: parseFiniteNumber(options.tries, 3, 1),
+      delay: options.retryDelay === undefined ? undefined : parseFiniteNumber(options.retryDelay, 0, 0),
+      maxTries: options.tries === undefined ? undefined : parseFiniteNumber(options.tries, 1, 1),
       memory: parseFiniteNumber(options.memory, 256, 0),
       maxJobs: parseFiniteNumber(options.maxJobs, 0, 0),
       maxTime: parseFiniteNumber(options.maxTime, 0, 0),
@@ -224,7 +226,7 @@ cli
   .command('enqueue <queue> [data]', 'Enqueue a JSON job payload onto a queue')
   .option('--data <json>', 'JSON payload string (alternative to positional [data])')
   .option('--delay <ms>', 'Delay before processing in ms')
-  .option('--priority <n>', 'Job priority (lower number = higher priority)')
+  .option('--priority <n>', 'Job priority (higher number = higher priority)')
   .option('--attempts <count>', 'Max attempts for this job')
   .option('--job-id <id>', 'Explicit deduplicated job ID')
   .option('--json', 'Output JSON', { default: false })

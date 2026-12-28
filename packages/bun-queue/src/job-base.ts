@@ -102,7 +102,8 @@ implements JobContract<TArgs, TResult>, InteractsWithQueue, Dispatchable<TArgs, 
   queue?: string
   connection?: string
   delay?: number
-  tries?: number = 3
+  /** Attempts (default: those of the queue, else of the worker, else 3). */
+  tries?: number
   timeout?: number
   backoff?: BackoffOptions
   maxExceptions?: number
