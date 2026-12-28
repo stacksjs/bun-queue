@@ -14,7 +14,7 @@
   useHead({ title: 'Jobs — bun-queue' })
   import { useQueues } from '@/stores/queues'
 
-  const { connectDashboardSocket } = stx.helpers
+  const { connectDashboardSocket, responseError } = stx.helpers
 
   interface Job {
     id: string
@@ -197,8 +197,8 @@
       method: 'POST',
       headers: { 'X-Requested-With': 'fetch' },
     })
-      .then((res: Response) => {
-        if (!res.ok) throw new Error('Retry failed (HTTP ' + res.status + ')')
+      .then(async (res: Response) => {
+        if (!res.ok) throw await responseError(res, 'Retry failed')
         actionMessage.set('Retried job ' + job.id)
         fetchPage()
       })
@@ -220,9 +220,9 @@
         if (!res.ok) throw new Error('Bulk retry failed (HTTP ' + res.status + ')')
         return res.json()
       })
-      .then((r: { retried: string[] }) => {
+      .then((r: { retried: string[], skipped: string[] }) => {
         selectedKeys.set([])
-        actionMessage.set('Retried ' + r.retried.length + ' job(s)')
+        actionMessage.set('Retried ' + r.retried.length + ' job(s)' + (r.skipped.length > 0 ? ', skipped ' + r.skipped.length + ' that did not fail' : ''))
         fetchPage()
       })
       .catch((err: unknown) => {
@@ -243,10 +243,10 @@
         if (!res.ok) throw new Error('Bulk delete failed (HTTP ' + res.status + ')')
         return res.json()
       })
-      .then((r: { deleted: string[] }) => {
+      .then((r: { deleted: string[], skipped: string[] }) => {
         selectedKeys.set([])
         confirmingBulkDelete.set(false)
-        actionMessage.set('Deleted ' + r.deleted.length + ' job(s)')
+        actionMessage.set('Deleted ' + r.deleted.length + ' job(s)' + (r.skipped.length > 0 ? ', skipped ' + r.skipped.length + ' still running' : ''))
         fetchPage()
       })
       .catch((err: unknown) => {

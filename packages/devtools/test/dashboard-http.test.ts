@@ -453,4 +453,54 @@ describe('Live single-port Dashboard HTTP + WebSocket Server', () => {
     })
     expect(page2.status).toBe(304)
   })
+
+  it('refuses to retry a job that has not failed or delete one that is running', async () => {
+    const q = new Queue<any>('guarded', {
+      driver: 'memory',
+      memory: { store: new MemoryStore() },
+      logLevel: 'silent',
+      stalledJobCheckInterval: 0,
+      metrics: { enabled: false },
+    })
+    openQueues.push(q)
+    const handle = await serveDashboard({ port: 0, host: '127.0.0.1', queues: [q] })
+    openHandles.push(handle)
+    const baseUrl = `http://${handle.host}:${handle.port}`
+    const send = (path: string, method: string, body?: unknown): Promise<Response> => fetch(`${baseUrl}${path}`, {
+      method,
+      headers: { 'Origin': baseUrl, 'Content-Type': 'application/json' },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    })
+
+    const failing = await q.add('fail', { attempts: 1 })
+    const running = await q.add('run')
+    const waiting = await q.add('wait')
+    let finish = (): void => {}
+    const held = new Promise<void>((resolve) => { finish = resolve })
+    q.process(1, async (job) => {
+      if (job.data === 'fail') throw new Error('failed')
+      await held
+    })
+    while (await running.getState() !== 'active') await Bun.sleep(5)
+
+    for (const job of [running, waiting]) {
+      const res = await send(`/api/jobs/${job.id}/retry?queue=guarded`, 'POST')
+      expect(res.status).toBe(409)
+      expect(await res.json()).toEqual({ error: `Job ${job.id} is not failed, so it cannot be retried` })
+    }
+    expect((await send(`/api/jobs/${running.id}?queue=guarded`, 'DELETE')).status).toBe(409)
+    expect((await send('/api/jobs/missing/retry', 'POST')).status).toBe(404)
+
+    await q.pause()
+    const jobs = [failing, running, waiting].map(j => ({ id: j.id, queue: 'guarded' }))
+    const retried = await (await send('/api/jobs/bulk-retry', 'POST', { jobs })).json() as Record<string, string[]>
+    expect(retried.retried).toEqual([failing.id])
+    expect(retried.skipped.sort()).toEqual([running.id, waiting.id].sort())
+    expect(retried.failed).toEqual([])
+
+    const deleted = await (await send('/api/jobs/bulk-delete', 'POST', { jobs })).json() as Record<string, string[]>
+    expect(deleted.skipped).toEqual([running.id])
+    expect(deleted.deleted.sort()).toEqual([failing.id, waiting.id].sort())
+    finish()
+  })
 })

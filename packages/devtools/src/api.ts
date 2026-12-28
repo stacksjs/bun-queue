@@ -790,6 +790,7 @@ async function fetchMetricsReal(config: DashboardConfig, timeRange: string, queu
 // Operational Actions (Queue, Job, Bulk, DLQ, Cron, Workers)
 // ---------------------------------------------------------------------------
 
+/** Retry a failed job. Throws a 409 `InvalidRequestError` when the job is not failed. */
 export async function retryJobById(config: DashboardConfig, id: string, queueName?: string): Promise<boolean> {
   if (!hasRealQueues(config)) {
     return mockJobs.some(j => j.id === id && (!queueName || j.queue === queueName))
@@ -813,9 +814,13 @@ export async function retryJobById(config: DashboardConfig, id: string, queueNam
   )
   const owner = matches.find(Boolean)
   if (!owner) return false
-  return Boolean(await owner.retryJob(id))
+  if (!(await owner.retryJob(id))) {
+    throw new InvalidRequestError(`Job ${id} is not failed, so it cannot be retried`, 409)
+  }
+  return true
 }
 
+/** Delete a job. Throws a 409 `InvalidRequestError` while the job is running. */
 export async function deleteJobById(config: DashboardConfig, id: string, queueName?: string): Promise<boolean> {
   if (!hasRealQueues(config)) {
     return mockJobs.some(j => j.id === id && (!queueName || j.queue === queueName))
@@ -838,6 +843,10 @@ export async function deleteJobById(config: DashboardConfig, id: string, queueNa
   )
   const owner = matches.find(Boolean)
   if (!owner) return false
+  const state = await (await owner.getJob(id))?.getState()
+  if (state === 'active') {
+    throw new InvalidRequestError(`Job ${id} is running, so it cannot be deleted`, 409)
+  }
   await owner.removeJob(id)
   return true
 }
@@ -924,11 +933,13 @@ export async function updateJobData(
   return mapJobToJobData(refreshed, String(found.q.name), knownStatus, true)
 }
 
+/** Retry many jobs. Jobs that exist but are not failed are reported as `skipped`. */
 export async function bulkRetryJobs(
   config: DashboardConfig,
   items: Array<{ id: string, queue?: string }>,
-): Promise<{ retried: string[], failed: string[] }> {
+): Promise<{ retried: string[], skipped: string[], failed: string[] }> {
   const retried: string[] = []
+  const skipped: string[] = []
   const failed: string[] = []
   const bounded = items.slice(0, MAX_PAGE_LIMIT)
 
@@ -938,19 +949,22 @@ export async function bulkRetryJobs(
       if (ok) retried.push(String(item.id))
       else failed.push(String(item.id))
     }
-    catch {
-      failed.push(String(item.id))
+    catch (err) {
+      if (err instanceof InvalidRequestError) skipped.push(String(item.id))
+      else failed.push(String(item.id))
     }
   }))
 
-  return { retried, failed }
+  return { retried, skipped, failed }
 }
 
+/** Delete many jobs. Jobs that are running are reported as `skipped`. */
 export async function bulkDeleteJobs(
   config: DashboardConfig,
   items: Array<{ id: string, queue?: string }>,
-): Promise<{ deleted: string[], failed: string[] }> {
+): Promise<{ deleted: string[], skipped: string[], failed: string[] }> {
   const deleted: string[] = []
+  const skipped: string[] = []
   const failed: string[] = []
   const bounded = items.slice(0, MAX_PAGE_LIMIT)
 
@@ -960,12 +974,13 @@ export async function bulkDeleteJobs(
       if (ok) deleted.push(String(item.id))
       else failed.push(String(item.id))
     }
-    catch {
-      failed.push(String(item.id))
+    catch (err) {
+      if (err instanceof InvalidRequestError) skipped.push(String(item.id))
+      else failed.push(String(item.id))
     }
   }))
 
-  return { deleted, failed }
+  return { deleted, skipped, failed }
 }
 
 export async function pauseQueueById(config: DashboardConfig, id: string): Promise<boolean> {

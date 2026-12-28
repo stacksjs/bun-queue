@@ -5,7 +5,7 @@
 @section('content')
 <script client>
   useHead({ title: 'Job Details — bun-queue' })
-  const { formatTime, formatDuration, safeDecodeParam, connectDashboardSocket } = stx.helpers
+  const { formatTime, formatDuration, safeDecodeParam, connectDashboardSocket, responseError } = stx.helpers
 
   interface JobDetail {
     id: string
@@ -216,8 +216,8 @@
       method: 'POST',
       headers: { 'X-Requested-With': 'fetch' },
     })
-      .then((res: Response) => {
-        if (!res.ok) throw new Error('Retry failed (HTTP ' + res.status + ')')
+      .then(async (res: Response) => {
+        if (!res.ok) throw await responseError(res, 'Retry failed')
         actionMessage.set('Job queued for retry')
         loadJob(id, true)
       })
@@ -236,8 +236,8 @@
       method: 'DELETE',
       headers: { 'X-Requested-With': 'fetch' },
     })
-      .then((res: Response) => {
-        if (!res.ok) throw new Error('Delete failed (HTTP ' + res.status + ')')
+      .then(async (res: Response) => {
+        if (!res.ok) throw await responseError(res, 'Delete failed')
         navigate('/jobs')
       })
       .catch((e: unknown) => {
