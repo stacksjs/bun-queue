@@ -1,6 +1,9 @@
 /**
  * Chart.js dark theme defaults, dataset factories, and in-place update helpers.
  */
+import { ArcElement, CategoryScale, Chart, DoughnutController, Filler, Legend, LinearScale, LineController, LineElement, PointElement, Tooltip } from 'chart.js'
+
+Chart.register(ArcElement, CategoryScale, DoughnutController, Filler, Legend, LinearScale, LineController, LineElement, PointElement, Tooltip)
 
 const HOUR = 3_600_000
 const DAY = 24 * HOUR
@@ -83,9 +86,7 @@ export function upsertChart(
   if (existing && typeof existing.destroy === 'function') {
     existing.destroy()
   }
-  const ChartCtor = (globalThis as any).Chart
-  if (!ChartCtor) return null
   const ctx = canvas.getContext('2d')
   if (!ctx) return null
-  return new ChartCtor(ctx, config)
+  return new Chart(ctx, config as any)
 }

@@ -57,7 +57,7 @@ function toPage(html: string): DashboardPage {
  * Render one page to a self-contained document: styles, runtime, router and scripts are inlined.
  * Pages read the route and their data in the browser, so one document serves every request.
  */
-async function renderPage(file: string): Promise<string> {
+async function renderPage(file: string, minifyClient = false): Promise<string> {
   const stx = await import('@stacksjs/stx') as any
   const context = { __filename: file, __dirname: dirname(file), __stx_runtime_head: {}, __stx_head_preset: true }
   const html = await stx.processDirectives(await Bun.file(file).text(), context, file, {
@@ -69,19 +69,20 @@ async function renderPage(file: string): Promise<string> {
     layoutsDir,
     autoShell: true,
     ssr: true,
+    minifyClient,
     app: stxConfig.app,
     router: stxConfig.router,
   }, new Set<string>())
-  // stx only logs a failed bundle and leaves the imports in, which no browser can run
-  const unbundled = html.match(/import\s*\{[\w$\s,]*\}\s*from\s*['"][^'"]+['"]/)
-  if (unbundled) throw new Error(`Could not bundle the scripts of ${file}: ${unbundled[0]}`)
+  // stx only logs a failed bundle, and leaves a script that throws in the browser
+  const failure = html.match(/\[stx\] [^\n]*? cannot load \(#\d+\): ([^\n]*?)"\);/)
+  if (failure) throw new Error(`Could not bundle the scripts of ${file}: ${failure[1]}`)
   return stx.injectRouterScript(html, { container: stxConfig.router.container })
 }
 
 /** Render every page to `dist/pages`, which is what the published package serves. */
 export async function buildPages(): Promise<void> {
   for (const { name, file } of discoverRoutes(pagesDir, '.stx')) {
-    await Bun.write(resolve(builtPagesDir, `${name}.html`), await renderPage(file))
+    await Bun.write(resolve(builtPagesDir, `${name}.html`), await renderPage(file, true))
   }
 }
 

@@ -83,7 +83,7 @@ const WS_AUTH_SUBPROTOCOL = 'bun-queue-auth'
 
 const CSP_HEADER = [
   'default-src \'self\'',
-  'script-src \'self\' \'unsafe-inline\' \'unsafe-eval\' https://cdn.jsdelivr.net',
+  'script-src \'self\' \'unsafe-inline\' \'unsafe-eval\'',
   'style-src \'self\' \'unsafe-inline\'',
   'img-src \'self\' data:',
   'connect-src \'self\' ws: wss:',

@@ -15,6 +15,7 @@
 
 @section('content')
 <script client>
+  import { drag, forceCenter, forceCollide, forceLink, forceManyBody, forceSimulation, select, zoom, zoomIdentity } from '../functions/d3'
   import { connectDashboardSocket } from '../functions/realtime'
   import { useDependencies } from '../stores/dependencies'
 
@@ -82,7 +83,7 @@
       simulation = null
     }
     if (graphContainer.current) {
-      d3.select(graphContainer.current).selectAll('svg').remove()
+      select(graphContainer.current).selectAll('svg').remove()
     }
   }
 
@@ -102,7 +103,7 @@
     const width: number = container.clientWidth || 800
     const height: number = container.clientHeight || 500
 
-    const svg = d3.select(container)
+    const svg = select(container)
       .append('svg')
       .attr('width', width)
       .attr('height', height)
@@ -123,14 +124,14 @@
 
     const g = svg.append('g')
 
-    const zoom = d3.zoom()
+    const zoomBehavior = zoom()
       .scaleExtent([0.1, 4])
       .on('zoom', (event: any) => {
         g.attr('transform', event.transform.toString())
       })
 
-    svg.call(zoom as any)
-    svg.call(zoom.transform as any, d3.zoomIdentity.translate(width / 2, height / 2).scale(0.8).translate(-width / 2, -height / 2))
+    svg.call(zoomBehavior as any)
+    svg.call(zoomBehavior.transform as any, zoomIdentity.translate(width / 2, height / 2).scale(0.8).translate(-width / 2, -height / 2))
 
     // Jobs that were shown before stay where they are
     const nodes: GraphNode[] = data.nodes.map((d: GraphNode) => {
@@ -140,11 +141,11 @@
     shownNodes = new Map(nodes.map(d => [d.id, d]))
     const links: GraphLink[] = data.links.map((d: GraphLink) => Object.assign({}, d))
 
-    simulation = d3.forceSimulation(nodes)
-      .force('link', d3.forceLink(links).id((d: any) => d.id).distance(120))
-      .force('charge', d3.forceManyBody().strength(-300))
-      .force('center', d3.forceCenter(width / 2, height / 2))
-      .force('collision', d3.forceCollide().radius(30))
+    simulation = forceSimulation(nodes)
+      .force('link', forceLink(links).id((d: any) => d.id).distance(120))
+      .force('charge', forceManyBody().strength(-300))
+      .force('center', forceCenter(width / 2, height / 2))
+      .force('collision', forceCollide().radius(30))
 
     const link = g.append('g')
       .selectAll('line')
@@ -174,7 +175,7 @@
         }
       })
       .on('mouseover', function(event: MouseEvent, d: GraphNode) {
-        d3.select(this).attr('r', 16).attr('stroke-width', 3)
+        select(this).attr('r', 16).attr('stroke-width', 3)
         tooltipName.set(d.name)
         tooltipId.set('ID: ' + d.id)
         tooltipStatus.set(d.status || 'waiting')
@@ -185,7 +186,7 @@
         positionTooltip(event)
       })
       .on('mouseout', function() {
-        d3.select(this).attr('r', 12).attr('stroke-width', 2)
+        select(this).attr('r', 12).attr('stroke-width', 2)
         tooltipVisible.set(false)
       })
       .on('click', function(_event: MouseEvent, d: GraphNode) {
@@ -193,7 +194,7 @@
           openJob(d)
         }
       })
-      .call(d3.drag()
+      .call(drag()
         .on('start', (event: any, d: GraphNode) => {
           dragged = false
           if (!event.active) simulation!.alphaTarget(0.3).restart()

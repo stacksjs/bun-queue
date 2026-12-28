@@ -54,6 +54,15 @@
   },
   "devDependencies": {
     "@cwcss/crosswind": "^0.2.6",
-    "@stacksjs/stx": "^0.2.1094"
+    "@stacksjs/stx": "^0.2.1094",
+    "@types/d3-drag": "^3",
+    "@types/d3-force": "^3",
+    "@types/d3-selection": "^3",
+    "@types/d3-zoom": "^3",
+    "chart.js": "^4.4.8",
+    "d3-drag": "^3",
+    "d3-force": "^3",
+    "d3-selection": "^3",
+    "d3-zoom": "^3"
   }
 }
