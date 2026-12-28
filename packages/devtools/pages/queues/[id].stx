@@ -237,8 +237,7 @@
       .then((res: Response) => {
         if (res.status === 409) throw new Error('This queue still has running jobs. Pause it and wait for them to finish.')
         if (!res.ok) throw new Error('HTTP ' + res.status)
-        actionMessage.set('Queue data deleted')
-        refreshAll()
+        navigate('/queues')
       })
       .catch((e: unknown) => {
         errorMessage.set(e instanceof Error ? e.message : 'Delete failed')

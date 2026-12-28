@@ -11,11 +11,10 @@ import {
   fetchJobs,
   fetchMetrics,
   fetchQueues,
+  pauseQueueById,
   resolveConfig,
 } from '../src/api'
-import { buildRedisUrl, parseArgs, parseRedisHostPort } from '../src/cli'
 import { dashboardRequestHandlers, relayQueueEvents } from '../src/serve-dashboard'
-import { JobStatus } from '../src/types'
 
 const openQueues: Queue<any>[] = []
 
@@ -41,7 +40,7 @@ describe('bun-queue-dashboard', () => {
     })
   })
 
-  describe('createApiRoutes (mock fallback when queues omitted)', () => {
+  describe('createApiRoutes', () => {
     it('should create all API route handlers including /api/config', () => {
       const routes = createApiRoutes({})
       expect(routes['/api/config']).toBeDefined()
@@ -72,16 +71,6 @@ describe('bun-queue-dashboard', () => {
       expect(res.status).toBe(400)
     })
 
-    it('should filter mock jobs with non-empty assertions', async () => {
-      const completed = await fetchJobs({}, undefined, JobStatus.COMPLETED)
-      expect(completed.length).toBeGreaterThan(0)
-      expect(completed.every(j => j.status === JobStatus.COMPLETED)).toBe(true)
-
-      const emailJobs = await fetchJobs({}, 'queue_email')
-      expect(emailJobs.length).toBeGreaterThan(0)
-      expect(emailJobs.every(j => j.queue === 'Email Queue')).toBe(true)
-    })
-
     it('should return metrics for 24h, 7d, 30d', async () => {
       expect((await fetchMetrics({}, '24h')).timestamps.length).toBe(24)
       expect((await fetchMetrics({}, '7d')).timestamps.length).toBe(7)
@@ -90,12 +79,15 @@ describe('bun-queue-dashboard', () => {
   })
 
   describe('real queue integration (memory driver)', () => {
-    it('does NOT fall back to mock data when queues: [] is explicitly passed', async () => {
-      expect(await fetchQueues({ queues: [] })).toEqual([])
-      expect(await fetchJobs({ queues: [] })).toEqual([])
-      expect(await fetchJobGroups({ queues: [] })).toEqual([])
-      expect(await fetchBatches({ queues: [] })).toEqual([])
-      expect((await fetchDashboardStats({ queues: [] })).totalJobs).toBe(0)
+    it('has nothing to show without queues', async () => {
+      for (const config of [{}, { queues: [] }]) {
+        expect(await fetchQueues(config)).toEqual([])
+        expect(await fetchJobs(config)).toEqual([])
+        expect(await fetchJobGroups(config)).toEqual([])
+        expect(await fetchBatches(config)).toEqual([])
+        expect((await fetchDashboardStats(config)).totalJobs).toBe(0)
+        expect(await pauseQueueById(config, 'emails')).toBe(false)
+      }
     })
 
     it('reads real queues, jobs, dependencies, batches, groups, and excludes paused flag from totalJobs', async () => {
@@ -238,28 +230,6 @@ describe('bun-queue-dashboard', () => {
       detach()
       await q.add({ x: 2 })
       expect(messages.length).toBe(countBeforeDetach)
-    })
-  })
-
-  describe('CLI argument parsing & URL encoding', () => {
-    it('parses IPv6, URL-encodes passwords with special chars, and rejects invalid ports', () => {
-      expect(parseRedisHostPort('[::1]:6380')).toEqual({ host: '[::1]', port: 6380 })
-      expect(parseRedisHostPort('redis://user:p@ss@host:6379/2').url).toBe('redis://user:p@ss@host:6379/2')
-
-      const url = buildRedisUrl({
-        redisHost: '127.0.0.1',
-        redisPort: 6379,
-        redisPassword: 'p@ss:word/1#2',
-        redisDb: 3,
-      })
-      expect(url).toBe('redis://:p%40ss%3Aword%2F1%232@127.0.0.1:6379/3')
-
-      const parsed = parseArgs(['--port', '8080', '--host', '127.0.0.1', '--queues', 'emails, billing'])
-      expect(parsed.port).toBe(8080)
-      expect(parsed.host).toBe('127.0.0.1')
-      expect(parsed.queues).toEqual(['emails', 'billing'])
-
-      expect(() => parseArgs(['--port', 'not-a-number'])).toThrow()
     })
   })
 

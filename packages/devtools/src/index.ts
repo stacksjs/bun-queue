@@ -68,6 +68,7 @@ export {
   triggerCronSchedule,
   updateJobData,
 } from './api'
+export { openRedisSource, type QueueSource } from './source'
 export {
   type BroadcastTarget,
   checkRequestAuth,

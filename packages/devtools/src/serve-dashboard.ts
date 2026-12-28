@@ -1,4 +1,5 @@
 import type { Server, ServerWebSocket } from 'bun'
+import type { QueueSource } from './source'
 import type { AuthConfig, DashboardConfig } from './types'
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
 import {
@@ -36,7 +37,9 @@ import {
   triggerCronSchedule,
   updateJobData,
 } from './api'
+import { openDemoSource } from './demo'
 import { createPageLoader } from './pages'
+import { openRedisSource } from './source'
 
 export type RequestHandler = (req: Request) => Response | Promise<Response>
 
@@ -1198,6 +1201,13 @@ function parseWsSubprotocols(req: Request): string[] {
 // Main Non-Blocking Dashboard Server
 // ---------------------------------------------------------------------------
 
+function openSource(config: DashboardConfig): Promise<QueueSource> | null {
+  if (config.queues || config.queueManager) return null
+  if (config.redis) return openRedisSource(config.redis)
+  if (config.demo) return openDemoSource()
+  throw new Error('The dashboard has nothing to show: pass queues, queueManager, redis or demo')
+}
+
 /**
  * Serve the dashboard: its STX pages, JSON API, and live WebSocket hub on a
  * single non-blocking `Bun.serve` instance bound to `config.host` (default `127.0.0.1`).
@@ -1205,6 +1215,9 @@ function parseWsSubprotocols(req: Request): string[] {
 export async function serveDashboard(options: DashboardConfig = {}): Promise<DashboardServerHandle> {
   const config = resolveConfig(options)
   validateAuthConfig(config.auth)
+
+  const source = await openSource(config)
+  if (source) config.queues = source.queues
 
   if ((config.host === '0.0.0.0' || config.host === '::') && !config.auth?.enabled) {
     console.warn(
@@ -1237,7 +1250,7 @@ export async function serveDashboard(options: DashboardConfig = {}): Promise<Das
   const attachCurrentQueues = (): void => {
     if (!wsHub) return
     const freshQueues: any[] = []
-    for (const q of getQueuesFromConfig(config)) {
+    for (const q of source?.feeds ?? getQueuesFromConfig(config)) {
       if (q && typeof q === 'object' && !attachedQueues.has(q)) {
         attachedQueues.add(q)
         freshQueues.push(q)
@@ -1249,7 +1262,7 @@ export async function serveDashboard(options: DashboardConfig = {}): Promise<Das
   }
 
   attachCurrentQueues()
-  const queueWatcher = config.queueManager && wsHub
+  const queueWatcher = (config.queueManager || source) && wsHub
     ? setInterval(attachCurrentQueues, 5000)
     : null
   if (queueWatcher && typeof (queueWatcher as any).unref === 'function') {
@@ -1539,6 +1552,7 @@ export async function serveDashboard(options: DashboardConfig = {}): Promise<Das
       separateWsServer = null
     }
     server.stop(true)
+    await source?.close()
   }
 
   return {

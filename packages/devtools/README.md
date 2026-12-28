@@ -14,13 +14,14 @@ bunx @stacksjs/bun-queue-dashboard
 | `--host <host>` | `127.0.0.1` | Bind host |
 | `--broadcast-port <number>` | same port (`/ws`) | Optional separate WebSocket port |
 | `--no-ws` | `false` | Disable WebSocket live updates |
-| `--redis <host:port\|url>` | `127.0.0.1:6379` | Redis / Valkey / Dragonfly URL or host:port |
-| `--redis-password <pass>` | `REDIS_PASSWORD` | Redis password (prefer env var) |
-| `--redis-db <number>` | `0` | Redis database index |
+| `--redis <host:port\|url>` | `REDIS_URL` or `127.0.0.1:6379` | Redis / Valkey / Dragonfly URL or host:port |
+| `--redis-password <pass>` | `REDIS_PASSWORD` | Redis password, instead of the one in the URL (prefer env var) |
+| `--redis-db <number>` | `0` | Redis database index, instead of the one in the URL |
 | `--prefix <string>` | `queue` | Queue key prefix |
-| `--queues <names>` | auto-discover | Comma-separated queue names |
-| `--auth-user <user>` | `DASHBOARD_AUTH_USER` | Enable HTTP Basic Auth username |
-| `--auth-pass <pass>` | `DASHBOARD_AUTH_PASS` | Enable HTTP Basic Auth password (prefer env var) |
+| `--queues <names>` | all | Comma-separated queue names. Without it, new queues show up by themselves |
+| `--auth-user <user>` | `DASHBOARD_AUTH_USER` or `admin` | HTTP Basic Auth username, needs a password |
+| `--auth-pass <pass>` | `DASHBOARD_AUTH_PASS` | Enable HTTP Basic Auth with this password (prefer env var) |
+| `--demo` | | Show made-up queues instead of connecting to Redis |
 
 ## Programmatic Usage
 
@@ -38,8 +39,17 @@ const handle = await serveDashboard({
 await handle.close()
 ```
 
+`serveDashboard` needs one of these to show:
+
+| Option | Shows |
+|---|---|
+| `queues: [emails]` | The given `Queue` instances |
+| `queueManager: manager` | The queues of a `QueueManager`, including ones created later |
+| `redis: { url, prefix, queues }` | The queues stored in Redis, whichever processes use them |
+| `demo: true` | Made-up queues with running workers, to try out the dashboard |
+
 - `serveDashboard(config)` starts a non-blocking `Bun.serve` serving all pages (`/`, `/monitoring`, `/metrics`, `/queues`, `/jobs`, `/dlq`, `/schedules`, `/groups`, `/batches`, `/dependencies`), JSON APIs, and the `/ws` WebSocket hub, returning `{ server, port, host, wsUrl, broadcast, close }`.
-- `dashboardRequestHandlers(config)` returns `{ routes, onRequest }` for mounting the dashboard JSON API in an existing server.
+- `dashboardRequestHandlers(config)` returns `{ routes, onRequest }` for mounting the dashboard JSON API in an existing server. It takes `queues` or `queueManager`; for Redis, pass the `queues` of `await openRedisSource({ url })`.
 
 ## License
 

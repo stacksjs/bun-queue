@@ -140,7 +140,7 @@ if (!dashCliCheck.success || !dashCliCheck.stdout.toString().includes('bun-queue
 const pageFiles = [...devtoolsFiles].filter(file => file.startsWith('dist/pages/'))
 if (pageFiles.length === 0) throw new Error('@stacksjs/bun-queue-dashboard tarball contains no pages')
 const dashboardDir = mkdtempSync(join(tmpdir(), 'bun-queue-dashboard-'))
-const dashboard = Bun.spawn(['bun', devtoolsDistCli, '--port', '0', '--redis', '127.0.0.1:1', '--queues', 'verify'], {
+const dashboard = Bun.spawn(['bun', devtoolsDistCli, '--port', '0', '--demo'], {
   cwd: dashboardDir,
   stdout: 'pipe',
   stderr: 'inherit',

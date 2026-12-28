@@ -95,10 +95,6 @@ export function getQueuesFromConfig(config: DashboardConfig): any[] {
   return []
 }
 
-function hasRealQueues(config: DashboardConfig): boolean {
-  return config.queues !== undefined || Boolean(config.queueManager)
-}
-
 function findQueue(config: DashboardConfig, queueName: string): any | undefined {
   return getQueuesFromConfig(config).find((q: any) => String(q.name) === queueName)
 }
@@ -266,10 +262,10 @@ function matchesSearchQuery(job: JobData, query: string): boolean {
 }
 
 // ---------------------------------------------------------------------------
-// Real Data Fetch Functions
+// Reading
 // ---------------------------------------------------------------------------
 
-async function fetchQueuesReal(config: DashboardConfig): Promise<Queue[]> {
+export async function fetchQueues(config: DashboardConfig): Promise<Queue[]> {
   const queues = getQueuesFromConfig(config)
   return Promise.all(queues.map(async (q: any): Promise<Queue> => {
     const counts = (await q.getJobCounts()) as Record<string, number>
@@ -289,7 +285,7 @@ async function fetchQueuesReal(config: DashboardConfig): Promise<Queue[]> {
   }))
 }
 
-async function fetchQueueMetricsReal(config: DashboardConfig): Promise<QueueMetrics[]> {
+export async function fetchQueueMetrics(config: DashboardConfig): Promise<QueueMetrics[]> {
   const queues = getQueuesFromConfig(config)
   return Promise.all(queues.map(async (q: any): Promise<QueueMetrics> => {
     const [counts, metrics] = await Promise.all([
@@ -319,7 +315,7 @@ async function fetchQueueMetricsReal(config: DashboardConfig): Promise<QueueMetr
   }))
 }
 
-async function fetchQueueByIdReal(config: DashboardConfig, id: string): Promise<Queue | undefined> {
+export async function fetchQueueById(config: DashboardConfig, id: string): Promise<Queue | undefined> {
   const q = findQueue(config, id)
   if (!q) return undefined
 
@@ -339,7 +335,7 @@ async function fetchQueueByIdReal(config: DashboardConfig, id: string): Promise<
   }
 }
 
-async function fetchJobsRealWithTotal(
+export async function fetchJobsWithTotal(
   config: DashboardConfig,
   queueFilter?: string,
   statusFilter?: string,
@@ -393,7 +389,17 @@ async function fetchJobsRealWithTotal(
   return { jobs: matches.slice(offset, offset + limit), total: matches.length }
 }
 
-async function fetchJobByIdReal(config: DashboardConfig, id: string, queueName?: string): Promise<JobData | undefined> {
+export async function fetchJobs(
+  config: DashboardConfig,
+  queue?: string,
+  status?: string,
+  options: JobQueryOptions = {},
+): Promise<JobData[]> {
+  const { jobs } = await fetchJobsWithTotal(config, queue, status, options)
+  return jobs
+}
+
+export async function fetchJobById(config: DashboardConfig, id: string, queueName?: string): Promise<JobData | undefined> {
   const queues = queueName
     ? getQueuesFromConfig(config).filter((q: any) => String(q.name) === queueName)
     : getQueuesFromConfig(config)
@@ -457,7 +463,7 @@ async function buildGroupSummary(
   }
 }
 
-async function fetchJobGroupsReal(config: DashboardConfig): Promise<JobGroup[]> {
+export async function fetchJobGroups(config: DashboardConfig): Promise<JobGroup[]> {
   const queues = getQueuesFromConfig(config)
   if (queues.length === 0) return []
 
@@ -480,7 +486,7 @@ async function fetchJobGroupsReal(config: DashboardConfig): Promise<JobGroup[]> 
   }
 }
 
-async function fetchJobGroupByIdReal(config: DashboardConfig, groupId: string): Promise<JobGroup | undefined> {
+export async function fetchJobGroupById(config: DashboardConfig, groupId: string): Promise<JobGroup | undefined> {
   validateIdentifier(groupId, 'group ID')
   const queues = getQueuesFromConfig(config)
   if (queues.length === 0) return undefined
@@ -502,7 +508,7 @@ async function fetchJobGroupByIdReal(config: DashboardConfig, groupId: string): 
   }
 }
 
-async function fetchGroupJobsReal(config: DashboardConfig, groupId: string, options: JobQueryOptions = {}): Promise<JobData[]> {
+export async function fetchJobGroupJobs(config: DashboardConfig, groupId: string, options: JobQueryOptions = {}): Promise<JobData[]> {
   validateIdentifier(groupId, 'group ID')
   const queues = getQueuesFromConfig(config)
   if (queues.length === 0) return []
@@ -565,7 +571,7 @@ async function parseBatchSummary(q: any, batchId: string): Promise<Batch | null>
   }
 }
 
-async function fetchBatchesReal(config: DashboardConfig): Promise<Batch[]> {
+export async function fetchBatches(config: DashboardConfig): Promise<Batch[]> {
   const queues = getQueuesFromConfig(config)
   const perQueue = await Promise.all(queues.map(async (q: any) => {
     try {
@@ -583,7 +589,7 @@ async function fetchBatchesReal(config: DashboardConfig): Promise<Batch[]> {
   return perQueue.flat()
 }
 
-async function fetchBatchByIdReal(config: DashboardConfig, batchId: string): Promise<Batch | undefined> {
+export async function fetchBatchById(config: DashboardConfig, batchId: string): Promise<Batch | undefined> {
   validateIdentifier(batchId, 'batch ID')
   const queues = getQueuesFromConfig(config)
   const results = await Promise.all(queues.map(async (q: any) => {
@@ -597,7 +603,7 @@ async function fetchBatchByIdReal(config: DashboardConfig, batchId: string): Pro
   return results.find((b): b is Batch => b !== null)
 }
 
-async function fetchBatchJobsReal(config: DashboardConfig, batchId: string, options: JobQueryOptions = {}): Promise<JobData[]> {
+export async function fetchBatchJobs(config: DashboardConfig, batchId: string, options: JobQueryOptions = {}): Promise<JobData[]> {
   validateIdentifier(batchId, 'batch ID')
   const queues = getQueuesFromConfig(config)
   const limit = Math.min(options.limit ?? MAX_PAGE_LIMIT, MAX_PAGE_LIMIT)
@@ -623,7 +629,7 @@ async function fetchBatchJobsReal(config: DashboardConfig, batchId: string, opti
   return []
 }
 
-async function fetchDashboardStatsReal(config: DashboardConfig): Promise<DashboardStats> {
+export async function fetchDashboardStats(config: DashboardConfig): Promise<DashboardStats> {
   const queues = getQueuesFromConfig(config)
   const perQueue = await Promise.all(queues.map(async (q: any) => {
     const [counts, metrics] = await Promise.all([
@@ -667,7 +673,7 @@ async function fetchDashboardStatsReal(config: DashboardConfig): Promise<Dashboa
   }
 }
 
-async function fetchMetricsReal(config: DashboardConfig, timeRange: string, queueFilter?: string): Promise<MetricsData> {
+export async function fetchMetrics(config: DashboardConfig, timeRange = '24h', queueFilter?: string): Promise<MetricsData> {
   if (!VALID_TIME_RANGES.has(timeRange)) {
     throw new InvalidRequestError(`Invalid timeRange "${timeRange}". Expected 24h, 7d, or 30d`, 400)
   }
@@ -758,10 +764,6 @@ async function fetchMetricsReal(config: DashboardConfig, timeRange: string, queu
 
 /** Retry a failed job. Throws a 409 `InvalidRequestError` when the job is not failed. */
 export async function retryJobById(config: DashboardConfig, id: string, queueName?: string): Promise<boolean> {
-  if (!hasRealQueues(config)) {
-    return mockJobs.some(j => j.id === id && (!queueName || j.queue === queueName))
-  }
-
   const queues = queueName
     ? getQueuesFromConfig(config).filter((q: any) => String(q.name) === queueName)
     : getQueuesFromConfig(config)
@@ -788,10 +790,6 @@ export async function retryJobById(config: DashboardConfig, id: string, queueNam
 
 /** Delete a job. Throws a 409 `InvalidRequestError` while the job is running. */
 export async function deleteJobById(config: DashboardConfig, id: string, queueName?: string): Promise<boolean> {
-  if (!hasRealQueues(config)) {
-    return mockJobs.some(j => j.id === id && (!queueName || j.queue === queueName))
-  }
-
   const queues = queueName
     ? getQueuesFromConfig(config).filter((q: any) => String(q.name) === queueName)
     : getQueuesFromConfig(config)
@@ -820,11 +818,6 @@ export async function fetchJobLogs(
   id: string,
   queueName?: string,
 ): Promise<{ id: string, queue: string, logs: string[] } | null> {
-  if (!hasRealQueues(config)) {
-    const found = mockJobs.find(j => j.id === id && (!queueName || j.queue === queueName))
-    return found ? { id: found.id, queue: found.queue, logs: [] } : null
-  }
-
   const queues = queueName
     ? getQueuesFromConfig(config).filter((q: any) => String(q.name) === queueName)
     : getQueuesFromConfig(config)
@@ -851,15 +844,6 @@ export async function updateJobData(
   data: unknown,
   queueName?: string,
 ): Promise<JobData | null> {
-  if (!hasRealQueues(config)) {
-    const found = mockJobs.find(j => j.id === id && (!queueName || j.queue === queueName))
-    if (!found) return null
-    return {
-      ...found,
-      data: data !== null && typeof data === 'object' ? (data as Record<string, unknown>) : { value: data },
-    }
-  }
-
   const queues = queueName
     ? getQueuesFromConfig(config).filter((q: any) => String(q.name) === queueName)
     : getQueuesFromConfig(config)
@@ -948,9 +932,6 @@ export async function bulkDeleteJobs(
 }
 
 export async function pauseQueueById(config: DashboardConfig, id: string): Promise<boolean> {
-  if (!hasRealQueues(config)) {
-    return mockQueues.some(q => q.id === id || q.name === id)
-  }
   const q = findQueue(config, id)
   if (!q) return false
   await q.pause()
@@ -958,9 +939,6 @@ export async function pauseQueueById(config: DashboardConfig, id: string): Promi
 }
 
 export async function resumeQueueById(config: DashboardConfig, id: string): Promise<boolean> {
-  if (!hasRealQueues(config)) {
-    return mockQueues.some(q => q.id === id || q.name === id)
-  }
   const q = findQueue(config, id)
   if (!q) return false
   await q.resume()
@@ -969,9 +947,6 @@ export async function resumeQueueById(config: DashboardConfig, id: string): Prom
 
 /** Drop every pending job. Running and finished jobs, dead letters and schedules stay. */
 export async function emptyQueueById(config: DashboardConfig, id: string): Promise<boolean> {
-  if (!hasRealQueues(config)) {
-    return mockQueues.some(q => q.id === id || q.name === id)
-  }
   const q = findQueue(config, id)
   if (!q) return false
   await q.drain()
@@ -983,9 +958,6 @@ export async function emptyQueueById(config: DashboardConfig, id: string): Promi
  * Throws a 409 `InvalidRequestError` while jobs are running.
  */
 export async function obliterateQueueById(config: DashboardConfig, id: string): Promise<boolean> {
-  if (!hasRealQueues(config)) {
-    return mockQueues.some(q => q.id === id || q.name === id)
-  }
   const q = findQueue(config, id)
   if (!q) return false
   const { active } = await q.getJobCounts()
@@ -1002,10 +974,6 @@ export async function cleanQueueById(
   graceMs = 0,
   status: 'completed' | 'failed' | 'delayed' | 'waiting' = 'completed',
 ): Promise<{ cleaned: number } | null> {
-  if (!hasRealQueues(config)) {
-    const exists = mockQueues.some(q => q.id === id || q.name === id)
-    return exists ? { cleaned: 0 } : null
-  }
   const q = findQueue(config, id)
   if (!q) return null
   return { cleaned: (await q.clean(Math.max(0, graceMs), status)).length }
@@ -1016,21 +984,6 @@ export async function addJobToQueue(
   id: string,
   payload: { name?: string, data: unknown, opts?: Record<string, any> },
 ): Promise<JobData | null> {
-  if (!hasRealQueues(config)) {
-    const target = mockQueues.find(q => q.id === id || q.name === id)
-    if (!target) return null
-    return {
-      id: `job_${Date.now()}`,
-      name: payload.name || target.name,
-      queue: target.name,
-      status: JobStatus.WAITING,
-      data: payload.data && typeof payload.data === 'object' ? (payload.data as Record<string, any>) : { value: payload.data },
-      attempts: 0,
-      maxAttempts: Number(payload.opts?.attempts || 3),
-      createdAt: formatTimestamp(Date.now()),
-    }
-  }
-
   const q = findQueue(config, id)
   if (!q) return null
 
@@ -1053,10 +1006,6 @@ export async function fetchDlqJobsWithTotal(
   limit: number = MAX_PAGE_LIMIT,
   offset: number = 0,
 ): Promise<{ jobs: DlqJobData[], total: number }> {
-  if (!hasRealQueues(config)) {
-    return { jobs: [], total: 0 }
-  }
-
   const queues = queueId
     ? getQueuesFromConfig(config).filter((q: any) => String(q.name) === queueId)
     : getQueuesFromConfig(config)
@@ -1100,7 +1049,6 @@ export async function fetchDlqJobs(
 }
 
 export async function republishDlqJob(config: DashboardConfig, queueId: string, jobId: string): Promise<boolean> {
-  if (!hasRealQueues(config)) return false
   const q = findQueue(config, queueId)
   if (!q || typeof q.republishDeadLetterJob !== 'function') return false
   const republished = await q.republishDeadLetterJob(jobId, { resetRetries: true })
@@ -1108,14 +1056,12 @@ export async function republishDlqJob(config: DashboardConfig, queueId: string, 
 }
 
 export async function removeDlqJob(config: DashboardConfig, queueId: string, jobId: string): Promise<boolean> {
-  if (!hasRealQueues(config)) return false
   const q = findQueue(config, queueId)
   if (!q || typeof q.removeDeadLetterJob !== 'function') return false
   return Boolean(await q.removeDeadLetterJob(jobId))
 }
 
 export async function clearDlq(config: DashboardConfig, queueId: string): Promise<boolean> {
-  if (!hasRealQueues(config)) return false
   const q = findQueue(config, queueId)
   if (!q || typeof q.clearDeadLetterQueue !== 'function') return false
   await q.clearDeadLetterQueue()
@@ -1130,10 +1076,6 @@ function resolveQueueCronScheduler(q: any): any {
 }
 
 export async function fetchCronSchedules(config: DashboardConfig): Promise<CronScheduleData[]> {
-  if (!hasRealQueues(config)) {
-    return []
-  }
-
   const queues = getQueuesFromConfig(config)
   const perQueue = await Promise.all(queues.map(async (q: any) => {
     try {
@@ -1194,7 +1136,6 @@ export async function fetchCronSchedules(config: DashboardConfig): Promise<CronS
 }
 
 export async function deleteCronSchedule(config: DashboardConfig, queueId: string, scheduleId: string): Promise<boolean> {
-  if (!hasRealQueues(config)) return false
   const q = findQueue(config, queueId)
   if (!q) return false
   if (typeof q.unscheduleCron === 'function') {
@@ -1208,7 +1149,6 @@ export async function deleteCronSchedule(config: DashboardConfig, queueId: strin
 }
 
 export async function pauseCronSchedule(config: DashboardConfig, queueId: string, scheduleId: string): Promise<boolean> {
-  if (!hasRealQueues(config)) return false
   const q = findQueue(config, queueId)
   const scheduler = q ? resolveQueueCronScheduler(q) : null
   if (!scheduler || typeof scheduler.pauseSchedule !== 'function') return false
@@ -1216,7 +1156,6 @@ export async function pauseCronSchedule(config: DashboardConfig, queueId: string
 }
 
 export async function resumeCronSchedule(config: DashboardConfig, queueId: string, scheduleId: string): Promise<boolean> {
-  if (!hasRealQueues(config)) return false
   const q = findQueue(config, queueId)
   const scheduler = q ? resolveQueueCronScheduler(q) : null
   if (!scheduler || typeof scheduler.resumeSchedule !== 'function') return false
@@ -1228,7 +1167,6 @@ export async function triggerCronSchedule(
   queueId: string,
   scheduleId: string,
 ): Promise<{ triggered: boolean, queue: string, id: string, jobId: string } | null> {
-  if (!hasRealQueues(config)) return null
   const q = findQueue(config, queueId)
   const scheduler = q ? resolveQueueCronScheduler(q) : null
   if (!scheduler || typeof scheduler.triggerNow !== 'function') return null
@@ -1238,14 +1176,6 @@ export async function triggerCronSchedule(
 }
 
 export async function fetchWorkersInfo(config: DashboardConfig): Promise<WorkerClusterInfo[]> {
-  if (!hasRealQueues(config)) {
-    return mockQueues.map(q => ({
-      queue: q.name,
-      enabled: false,
-      instanceCount: q.activeJobs > 0 ? 1 : 0,
-    }))
-  }
-
   const queues = getQueuesFromConfig(config)
   return Promise.all(queues.map(async (q: any): Promise<WorkerClusterInfo> => {
     try {
@@ -1310,7 +1240,7 @@ export interface HealthCheckResult {
 
 export async function fetchHealthCheck(config: DashboardConfig): Promise<HealthCheckResult> {
   const queues = getQueuesFromConfig(config)
-  if (!hasRealQueues(config) || queues.length === 0) {
+  if (queues.length === 0) {
     return {
       status: 'ok',
       uptime: Math.floor(process.uptime()),
@@ -1349,7 +1279,7 @@ function escapePromLabel(val: string): string {
 
 export async function fetchPrometheusMetrics(config: DashboardConfig, metricPrefix = 'bun_queue'): Promise<string> {
   const queues = getQueuesFromConfig(config)
-  if (!hasRealQueues(config) || queues.length === 0) {
+  if (queues.length === 0) {
     return `# HELP ${metricPrefix}_queues_total Total registered queues.\n# TYPE ${metricPrefix}_queues_total gauge\n${metricPrefix}_queues_total 0\n`
   }
 
@@ -1390,208 +1320,7 @@ export async function fetchPrometheusMetrics(config: DashboardConfig, metricPref
   return `${outputLines.join('\n')}\n`
 }
 
-// ---------------------------------------------------------------------------
-// Mock Data Fallback (only when neither `queues` nor `queueManager` is passed)
-// ---------------------------------------------------------------------------
-
-const mockQueues: Queue[] = [
-  { id: 'queue_email', name: 'Email Queue', status: 'active', jobCount: 254, pendingJobs: 48, activeJobs: 6, completedJobs: 197, failedJobs: 3 },
-  { id: 'queue_image', name: 'Image Processing', status: 'active', jobCount: 178, pendingJobs: 32, activeJobs: 8, completedJobs: 135, failedJobs: 3 },
-  { id: 'queue_data', name: 'Data Import', status: 'paused', jobCount: 87, pendingJobs: 42, activeJobs: 0, completedJobs: 43, failedJobs: 2 },
-  { id: 'queue_report', name: 'Report Generation', status: 'active', jobCount: 112, pendingJobs: 15, activeJobs: 2, completedJobs: 92, failedJobs: 3 },
-  { id: 'queue_notification', name: 'Push Notifications', status: 'active', jobCount: 329, pendingJobs: 24, activeJobs: 5, completedJobs: 300, failedJobs: 0 },
-  { id: 'queue_backup', name: 'Database Backup', status: 'active', jobCount: 42, pendingJobs: 0, activeJobs: 1, completedJobs: 41, failedJobs: 0 },
-  { id: 'queue_analytics', name: 'Analytics Processing', status: 'stopped', jobCount: 56, pendingJobs: 56, activeJobs: 0, completedJobs: 0, failedJobs: 0 },
-]
-
-const mockJobs: JobData[] = [
-  { id: 'job_1a2b3c', name: 'Send Welcome Email', status: JobStatus.COMPLETED, queue: 'Email Queue', createdAt: '2026-01-15T09:15:22.000Z', processedAt: '2026-01-15T09:15:30.000Z', completedAt: '2026-01-15T09:15:45.000Z', data: { recipient: 'john.doe@example.com', template: 'welcome_template' }, attempts: 1, maxAttempts: 3, duration: 23000 },
-  { id: 'job_2b3c4d', name: 'Send Password Reset', status: JobStatus.ACTIVE, queue: 'Email Queue', createdAt: '2026-01-15T11:42:10.000Z', processedAt: '2026-01-15T11:42:15.000Z', data: { recipient: 'sarah.smith@example.com', template: 'password_reset' }, attempts: 1, maxAttempts: 3 },
-  { id: 'job_3c4d5e', name: 'Process Profile Picture', status: JobStatus.ACTIVE, queue: 'Image Processing', createdAt: '2026-01-15T10:30:00.000Z', processedAt: '2026-01-15T10:30:12.000Z', data: { user_id: 'user_789', file_size: '2.4MB' }, attempts: 1, maxAttempts: 3 },
-  { id: 'job_4d5e6f', name: 'Process Product Images', status: JobStatus.WAITING, queue: 'Image Processing', createdAt: '2026-01-15T11:05:30.000Z', data: { product_id: 'prod_456', image_count: 5 }, attempts: 0, maxAttempts: 3 },
-  { id: 'job_5e6f7g', name: 'Import Customer Data', status: JobStatus.WAITING, queue: 'Data Import', createdAt: '2026-01-15T11:45:00.000Z', data: { source: 'CSV Upload', records: 1250 }, attempts: 0, maxAttempts: 3 },
-  { id: 'job_6f7g8h', name: 'Generate Monthly Report', status: JobStatus.FAILED, queue: 'Report Generation', createdAt: '2026-01-14T23:00:00.000Z', processedAt: '2026-01-14T23:00:05.000Z', failedAt: '2026-01-14T23:05:30.000Z', error: 'Database connection timeout', data: { report_type: 'financial' }, attempts: 3, maxAttempts: 3, duration: 330000 },
-  { id: 'job_7g8h9i', name: 'Send Push Notification', status: JobStatus.COMPLETED, queue: 'Push Notifications', createdAt: '2026-01-15T08:30:00.000Z', processedAt: '2026-01-15T08:30:01.000Z', completedAt: '2026-01-15T08:30:05.000Z', data: { user_ids: ['user_123', 'user_456'] }, attempts: 1, maxAttempts: 3, duration: 4000 },
-  { id: 'job_8h9i0j', name: 'Daily Database Backup', status: JobStatus.ACTIVE, queue: 'Database Backup', createdAt: '2026-01-15T02:00:00.000Z', processedAt: '2026-01-15T02:00:05.000Z', data: { database: 'production', size: '4.2GB' }, attempts: 1, maxAttempts: 3 },
-]
-
-const mockJobGroups: JobGroup[] = [
-  { id: 'group_email_campaigns', name: 'Email Campaigns', jobCount: 124, activeJobs: 3, waitingJobs: 21, completedJobs: 98, failedJobs: 2, createdAt: '2026-01-01T08:30:45.000Z', updatedAt: '2026-01-15T14:22:33.000Z' },
-  { id: 'group_data_imports', name: 'Data Imports', jobCount: 56, activeJobs: 1, waitingJobs: 12, completedJobs: 42, failedJobs: 1, createdAt: '2026-01-05T11:15:22.000Z', updatedAt: '2026-01-15T09:45:12.000Z' },
-  { id: 'group_media_processing', name: 'Media Processing', jobCount: 87, activeJobs: 5, waitingJobs: 18, completedJobs: 62, failedJobs: 2, createdAt: '2026-01-08T15:40:10.000Z', updatedAt: '2026-01-15T16:30:45.000Z' },
-]
-
-const mockBatches: Batch[] = [
-  { id: 'batch_1', name: 'Email Campaign', totalJobs: 500, pendingJobs: 45, processedJobs: 448, failedJobs: 7, progress: 91, status: 'processing', createdAt: '2026-01-15T08:00:00.000Z' },
-  { id: 'batch_2', name: 'Image Migration v2', totalJobs: 1200, pendingJobs: 0, processedJobs: 1195, failedJobs: 5, progress: 100, status: 'completed', createdAt: '2026-01-14T22:00:00.000Z', finishedAt: '2026-01-15T04:30:00.000Z' },
-  { id: 'batch_3', name: 'Report Generation', totalJobs: 12, pendingJobs: 0, processedJobs: 10, failedJobs: 2, progress: 100, status: 'completed_with_failures', createdAt: '2026-01-14T10:00:00.000Z', finishedAt: '2026-01-14T10:45:00.000Z' },
-]
-
-const mockDependencyGraph: JobDependencyGraph = {
-  nodes: [
-    { id: 'job_1', name: 'Data Extract', status: JobStatus.COMPLETED },
-    { id: 'job_2', name: 'Data Transform', status: JobStatus.COMPLETED },
-    { id: 'job_3', name: 'Data Load', status: JobStatus.ACTIVE },
-    { id: 'job_4', name: 'Generate Report', status: JobStatus.WAITING },
-    { id: 'job_5', name: 'Send Email', status: JobStatus.WAITING },
-    { id: 'job_6', name: 'Archive Data', status: JobStatus.WAITING },
-  ],
-  links: [
-    { source: 'job_1', target: 'job_2' },
-    { source: 'job_2', target: 'job_3' },
-    { source: 'job_3', target: 'job_4' },
-    { source: 'job_3', target: 'job_5' },
-    { source: 'job_3', target: 'job_6' },
-  ],
-}
-
-function generateMockMetrics(timeRange: string): MetricsData {
-  if (!VALID_TIME_RANGES.has(timeRange)) {
-    throw new InvalidRequestError(`Invalid timeRange "${timeRange}". Expected 24h, 7d, or 30d`, 400)
-  }
-
-  const dataPoints = timeRange === '24h' ? 24 : timeRange === '7d' ? 7 : 30
-  const timestamps: string[] = []
-  const throughput: number[] = []
-  const latency: number[] = []
-  const errorRate: number[] = []
-
-  const now = new Date()
-  for (let i = dataPoints - 1; i >= 0; i--) {
-    const date = new Date(now.getTime())
-    if (timeRange === '24h') {
-      date.setHours(now.getHours() - i)
-      timestamps.push(date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }))
-    }
-    else {
-      date.setDate(now.getDate() - i)
-      timestamps.push(date.toLocaleDateString([], { month: 'short', day: 'numeric' }))
-    }
-    throughput.push(Math.round(100 + (Math.random() * 100 - 50)))
-    latency.push(Math.round(200 + Math.random() * 300))
-    errorRate.push(Math.round(Math.random() * 500) / 100)
-  }
-
-  return { throughput, latency, errorRate, timestamps }
-}
-
-// ---------------------------------------------------------------------------
-// Public Fetch Functions (real data with mock fallback when no queues given)
-// ---------------------------------------------------------------------------
-
-export async function fetchQueues(config: DashboardConfig): Promise<Queue[]> {
-  if (hasRealQueues(config)) return fetchQueuesReal(config)
-  return mockQueues
-}
-
-export async function fetchQueueMetrics(config: DashboardConfig): Promise<QueueMetrics[]> {
-  if (hasRealQueues(config)) return fetchQueueMetricsReal(config)
-  return mockQueues.map(q => ({
-    name: q.name,
-    waiting: q.pendingJobs,
-    active: q.activeJobs,
-    completed: q.completedJobs,
-    failed: q.failedJobs,
-    delayed: 0,
-    paused: q.status === 'paused',
-    throughput: Math.round(Math.random() * 50 + 10),
-    errorRate: q.failedJobs / Math.max(q.jobCount, 1) * 100,
-    avgProcessingTime: Math.round(Math.random() * 2000 + 500),
-  }))
-}
-
-export async function fetchQueueById(config: DashboardConfig, id: string): Promise<Queue | undefined> {
-  if (hasRealQueues(config)) return fetchQueueByIdReal(config, id)
-  return mockQueues.find(q => q.id === id || q.name === id)
-}
-
-export async function fetchJobsWithTotal(
-  config: DashboardConfig,
-  queue?: string,
-  status?: string,
-  options: JobQueryOptions = {},
-): Promise<{ jobs: JobData[], total: number }> {
-  if (status && !VALID_JOB_STATUSES.has(status)) {
-    throw new InvalidRequestError(`Invalid job status filter: "${status}"`, 400)
-  }
-  if (hasRealQueues(config)) return fetchJobsRealWithTotal(config, queue, status, options)
-
-  let filtered = mockJobs
-  if (queue) {
-    const matchedQueue = mockQueues.find(q => q.id === queue || q.name === queue)
-    const targetName = matchedQueue ? matchedQueue.name : queue
-    filtered = filtered.filter(j => j.queue === targetName)
-  }
-  if (status && status !== 'all') {
-    filtered = filtered.filter(j => j.status === status)
-  }
-  if (options.q) {
-    filtered = filtered.filter(j => matchesSearchQuery(j, options.q!))
-  }
-  const total = filtered.length
-  const limit = Math.min(options.limit ?? MAX_PAGE_LIMIT, MAX_PAGE_LIMIT)
-  const offset = Math.max(0, options.offset ?? 0)
-  const sliced = filtered.slice(offset, offset + limit)
-  const jobs = options.includeData === false
-    ? sliced.map(j => ({ ...j, data: {}, result: undefined }))
-    : sliced
-  return { jobs, total }
-}
-
-export async function fetchJobs(
-  config: DashboardConfig,
-  queue?: string,
-  status?: string,
-  options: JobQueryOptions = {},
-): Promise<JobData[]> {
-  const { jobs } = await fetchJobsWithTotal(config, queue, status, options)
-  return jobs
-}
-
-export async function fetchJobById(config: DashboardConfig, id: string, queueName?: string): Promise<JobData | undefined> {
-  if (hasRealQueues(config)) return fetchJobByIdReal(config, id, queueName)
-  return mockJobs.find(j => j.id === id && (!queueName || j.queue === queueName))
-}
-
-export async function fetchJobGroups(config: DashboardConfig): Promise<JobGroup[]> {
-  if (hasRealQueues(config)) return fetchJobGroupsReal(config)
-  return mockJobGroups
-}
-
-export async function fetchJobGroupById(config: DashboardConfig, id: string): Promise<JobGroup | undefined> {
-  if (hasRealQueues(config)) return fetchJobGroupByIdReal(config, id)
-  return mockJobGroups.find(g => g.id === id)
-}
-
-export async function fetchJobGroupJobs(config: DashboardConfig, id: string, options: JobQueryOptions = {}): Promise<JobData[]> {
-  if (hasRealQueues(config)) return fetchGroupJobsReal(config, id, options)
-  const limit = Math.min(options.limit ?? MAX_PAGE_LIMIT, MAX_PAGE_LIMIT)
-  const offset = Math.max(0, options.offset ?? 0)
-  return mockJobs.slice(offset, offset + Math.min(limit, 3))
-}
-
-export async function fetchBatches(config: DashboardConfig): Promise<Batch[]> {
-  if (hasRealQueues(config)) return fetchBatchesReal(config)
-  return mockBatches
-}
-
-export async function fetchBatchById(config: DashboardConfig, id: string): Promise<Batch | undefined> {
-  if (hasRealQueues(config)) return fetchBatchByIdReal(config, id)
-  return mockBatches.find(b => b.id === id)
-}
-
-export async function fetchBatchJobs(config: DashboardConfig, id: string, options: JobQueryOptions = {}): Promise<JobData[]> {
-  if (hasRealQueues(config)) return fetchBatchJobsReal(config, id, options)
-  const limit = Math.min(options.limit ?? MAX_PAGE_LIMIT, MAX_PAGE_LIMIT)
-  const offset = Math.max(0, options.offset ?? 0)
-  return mockJobs.slice(offset, offset + Math.min(limit, 4))
-}
-
 export async function fetchDependencyGraph(config: DashboardConfig): Promise<JobDependencyGraph> {
-  if (!hasRealQueues(config)) {
-    return mockDependencyGraph
-  }
-
   const queues = getQueuesFromConfig(config)
   const nodesMap = new Map<string, { id: string, name: string, status: string }>()
   const links: Array<{ source: string, target: string }> = []
@@ -1648,26 +1377,6 @@ export async function fetchDependencyGraph(config: DashboardConfig): Promise<Job
   return {
     nodes: Array.from(nodesMap.values()),
     links: validLinks,
-  }
-}
-
-export async function fetchMetrics(config: DashboardConfig, timeRange: string = '24h', queue?: string): Promise<MetricsData> {
-  if (hasRealQueues(config)) return fetchMetricsReal(config, timeRange, queue)
-  return generateMockMetrics(timeRange)
-}
-
-export async function fetchDashboardStats(config: DashboardConfig): Promise<DashboardStats> {
-  if (hasRealQueues(config)) return fetchDashboardStatsReal(config)
-  const totalJobs = mockQueues.reduce((sum, q) => sum + q.jobCount, 0)
-  return {
-    totalQueues: mockQueues.filter(q => q.status === 'active').length,
-    totalJobs,
-    activeJobs: mockQueues.reduce((sum, q) => sum + q.activeJobs, 0),
-    completedJobs: mockQueues.reduce((sum, q) => sum + q.completedJobs, 0),
-    failedJobs: mockQueues.reduce((sum, q) => sum + q.failedJobs, 0),
-    throughputPerMinute: 64,
-    avgLatency: 245,
-    uptime: 86400,
   }
 }
 

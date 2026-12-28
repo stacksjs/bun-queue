@@ -8,6 +8,8 @@
 bunx @stacksjs/bun-queue-dashboard --redis 127.0.0.1:6379 --port 4400
 ```
 
+This shows every queue in Redis, including ones created later. To look around without Redis, start it with `--demo`.
+
 Enable HTTP Basic Auth (recommended whenever binding beyond localhost):
 
 ```bash
@@ -45,6 +47,14 @@ process.once('SIGINT', async () => {
   process.exit(0)
 })
 ```
+
+To show the queues of other processes, pass a Redis connection instead of `queues`:
+
+```typescript
+await serveDashboard({ redis: { url: process.env.REDIS_URL, prefix: 'queue' } })
+```
+
+Live updates arrive from every process that uses the queues, unless it sets `publishEvents: false`.
 
 ## Features
 

@@ -7,7 +7,13 @@ export interface DashboardRateLimitConfig {
 export interface DashboardConfig {
   port?: number
   host?: string
+  /**
+   * Show the queues stored in Redis, whichever processes use them (`serveDashboard` only).
+   * Live updates arrive from queues that publish their events, which is the default.
+   */
   redis?: RedisConfig
+  /** Show made-up queues with running workers, to try out the dashboard (`serveDashboard` only). */
+  demo?: boolean
   auth?: AuthConfig
   refreshInterval?: number
   /**
@@ -31,11 +37,18 @@ export interface DashboardConfig {
 }
 
 export interface RedisConfig {
+  /** Connection URL, instead of `host` and `port`. `password` and `db` replace those of the URL. */
+  url?: string
+  /** Default `127.0.0.1` */
   host?: string
+  /** Default `6379` */
   port?: number
   password?: string
   db?: number
+  /** Default `queue` */
   prefix?: string
+  /** Names of the queues to show. Default: all of them, including ones created later. */
+  queues?: string[]
 }
 
 export interface AuthConfig {
