@@ -245,7 +245,7 @@
       .finally(() => { cancelObliterate() })
   }
 
-  const debouncedRefresh = useDebounce(() => { refreshAll() }, 500)
+  const throttledReload = useThrottle(() => { refreshAll() }, 500)
 
   effect(() => {
     const qid = activeQueueId()
@@ -260,7 +260,7 @@
   onMount((): (() => void) => {
     const onQueueEvent = (ev: { queue?: string }): void => {
       if (!ev?.queue || ev.queue === activeQueueId()) {
-        debouncedRefresh()
+        throttledReload()
       }
     }
     const disconnect = connectDashboardSocket({

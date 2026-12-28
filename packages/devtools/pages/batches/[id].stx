@@ -129,7 +129,7 @@
     return '/jobs/' + encodeURIComponent(job.id) + (job.queue ? '?queue=' + encodeURIComponent(job.queue) : '')
   }
 
-  const debouncedReload = useDebounce(() => {
+  const throttledReload = useThrottle(() => {
     const id = activeBatchId()
     if (!id) return
     loadBatch(id)
@@ -147,7 +147,7 @@
   onMount((): (() => void) => {
     const onBatchEvent = (ev: { batchId?: string }): void => {
       if (!ev?.batchId || ev.batchId === activeBatchId()) {
-        debouncedReload()
+        throttledReload()
       }
     }
     const disconnect = connectDashboardSocket({

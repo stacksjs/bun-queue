@@ -24,10 +24,25 @@ export function createApiStore<T>(name: string, endpoint: string, initialValue: 
       const refreshing = state(false)
       const error = state<string | null>(null)
       let hasLoaded = false
-      let requestSeq = 0
+      let running: Promise<void> | null = null
+      let outdated = false
+
+      /** Load the data, or load it again after a request that is already running. */
+      function refetch(): Promise<void> {
+        if (running) {
+          outdated = true
+          return running
+        }
+        running = (async () => {
+          do {
+            outdated = false
+            await fetchData()
+          } while (outdated)
+        })().finally(() => { running = null })
+        return running
+      }
 
       async function fetchData(): Promise<void> {
-        const seq = ++requestSeq
         if (!hasLoaded) {
           loading.set(true)
         }
@@ -38,25 +53,20 @@ export function createApiStore<T>(name: string, endpoint: string, initialValue: 
         try {
           const res = await globalThis.fetch(endpoint)
           if (!res.ok) throw new Error(`HTTP ${res.status}`)
-          const next = await res.json()
-          if (seq !== requestSeq) return
-          data.set(next)
+          data.set(await res.json())
           hasLoaded = true
         }
         catch (e: any) {
-          if (seq !== requestSeq) return
           error.set(e?.message || 'Request failed')
         }
         finally {
-          if (seq === requestSeq) {
-            loading.set(false)
-            refreshing.set(false)
-          }
+          loading.set(false)
+          refreshing.set(false)
         }
       }
 
-      onMount(fetchData)
-      return { data, loading, refreshing, error, refetch: fetchData }
+      onMount(refetch)
+      return { data, loading, refreshing, error, refetch }
     })
   }
 }

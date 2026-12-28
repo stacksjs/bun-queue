@@ -113,7 +113,7 @@
       })
   }
 
-  const debouncedReload = useDebounce(() => { loadSchedules() }, 500)
+  const throttledReload = useThrottle(() => { loadSchedules() }, 500)
 
   onMount((): (() => void) => {
     loadSchedules()
@@ -121,9 +121,9 @@
       channel: 'dashboard',
       onStatusChange: (s: 'OPEN' | 'CLOSED') => { wsStatus.set(s) },
       events: {
-        'job.added': debouncedReload,
-        'job.completed': debouncedReload,
-        'job.failed': debouncedReload,
+        'job.added': throttledReload,
+        'job.completed': throttledReload,
+        'job.failed': throttledReload,
       },
     })
     return () => { disconnect() }

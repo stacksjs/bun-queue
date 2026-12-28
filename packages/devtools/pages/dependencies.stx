@@ -238,15 +238,15 @@
     buildGraph(data)
   })
 
-  const debouncedReload = useDebounce(() => { depsStore.refetch() }, 600)
+  const throttledReload = useThrottle(() => { depsStore.refetch() }, 600)
 
   onMount((): (() => void) => {
     const disconnect = connectDashboardSocket({
       channel: 'dashboard',
       events: {
-        'job.added': debouncedReload,
-        'job.completed': debouncedReload,
-        'job.failed': debouncedReload,
+        'job.added': throttledReload,
+        'job.completed': throttledReload,
+        'job.failed': throttledReload,
       },
     })
     return () => { disconnect() }

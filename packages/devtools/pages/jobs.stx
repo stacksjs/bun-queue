@@ -260,7 +260,7 @@
     fetchPage()
   }
 
-  const debouncedRefetch = useDebounce(() => {
+  const throttledReload = useThrottle(() => {
     fetchPage()
   }, 500)
 
@@ -269,7 +269,7 @@
       pendingUpdates.set(pendingUpdates() + 1)
     }
     else {
-      debouncedRefetch()
+      throttledReload()
     }
   }
 

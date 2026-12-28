@@ -255,7 +255,7 @@
     if (id) loadJob(id)
   })
 
-  const debouncedRefresh = useDebounce(() => {
+  const throttledReload = useThrottle(() => {
     const id = activeJobId()
     if (id && !editingData()) loadJob(id, true)
   }, 300)
@@ -267,7 +267,7 @@
         if (typeof ev.progress === 'number') {
           progress.set(Math.max(0, Math.min(100, ev.progress)))
         }
-        debouncedRefresh()
+        throttledReload()
       }
     }
 

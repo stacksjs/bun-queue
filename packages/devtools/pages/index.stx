@@ -172,7 +172,7 @@
   }
 
   const wsStatus = state<string>('CLOSED')
-  const scheduleReload = useDebounce(() => { loadDashboard() }, 1000)
+  const throttledReload = useThrottle(() => { loadDashboard() }, 1000)
 
   onMount((): (() => void) => {
     loadCharts()
@@ -181,12 +181,12 @@
       channel: 'dashboard',
       onStatusChange: (s: 'OPEN' | 'CLOSED') => { wsStatus.set(s) },
       events: {
-        'job.added': scheduleReload,
-        'job.completed': scheduleReload,
-        'job.failed': scheduleReload,
-        'job.active': scheduleReload,
-        'queue.paused': scheduleReload,
-        'queue.resumed': scheduleReload,
+        'job.added': throttledReload,
+        'job.completed': throttledReload,
+        'job.failed': throttledReload,
+        'job.active': throttledReload,
+        'queue.paused': throttledReload,
+        'queue.resumed': throttledReload,
       },
     })
 

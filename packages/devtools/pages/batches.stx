@@ -67,17 +67,17 @@
     batchesStore.refetch()
   }
 
-  const debouncedReload = useDebounce(() => { batchesStore.refetch() }, 500)
+  const throttledReload = useThrottle(() => { batchesStore.refetch() }, 500)
 
   onMount((): (() => void) => {
     const disconnect = connectDashboardSocket({
       channel: 'dashboard',
       onStatusChange: (s: 'OPEN' | 'CLOSED') => { wsStatus.set(s) },
       events: {
-        'batch.added': debouncedReload,
-        'batch.progress': debouncedReload,
-        'batch.completed': debouncedReload,
-        'batch.failed': debouncedReload,
+        'batch.added': throttledReload,
+        'batch.progress': throttledReload,
+        'batch.completed': throttledReload,
+        'batch.failed': throttledReload,
       },
     })
     return () => { disconnect() }

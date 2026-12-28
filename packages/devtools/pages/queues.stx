@@ -125,19 +125,19 @@
       })
   }
 
-  const debouncedReload = useDebounce(() => { queuesStore.refetch() }, 500)
+  const throttledReload = useThrottle(() => { queuesStore.refetch() }, 500)
 
   onMount((): (() => void) => {
     const disconnect = connectDashboardSocket({
       channel: 'dashboard',
       onStatusChange: (s: 'OPEN' | 'CLOSED') => { wsStatus.set(s) },
       events: {
-        'job.added': debouncedReload,
-        'job.completed': debouncedReload,
-        'job.failed': debouncedReload,
-        'job.active': debouncedReload,
-        'queue.paused': debouncedReload,
-        'queue.resumed': debouncedReload,
+        'job.added': throttledReload,
+        'job.completed': throttledReload,
+        'job.failed': throttledReload,
+        'job.active': throttledReload,
+        'queue.paused': throttledReload,
+        'queue.resumed': throttledReload,
       },
     })
     return () => { disconnect() }

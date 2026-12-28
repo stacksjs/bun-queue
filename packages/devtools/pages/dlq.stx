@@ -148,7 +148,7 @@
   const hasPrev = derived<boolean>(() => pageOffset() > 0)
   const hasNext = derived<boolean>(() => pageOffset() + PAGE_SIZE < totalJobs())
 
-  const debouncedReload = useDebounce(() => { loadDlq() }, 500)
+  const throttledReload = useThrottle(() => { loadDlq() }, 500)
 
   onMount((): (() => void) => {
     loadDlq()
@@ -156,8 +156,8 @@
       channel: 'dashboard',
       onStatusChange: (s: 'OPEN' | 'CLOSED') => { wsStatus.set(s) },
       events: {
-        'job.dead_letter': debouncedReload,
-        'job.republished': debouncedReload,
+        'job.dead_letter': throttledReload,
+        'job.republished': throttledReload,
       },
     })
     return () => { disconnect() }

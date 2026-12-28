@@ -102,7 +102,7 @@
     return '/jobs/' + encodeURIComponent(job.id) + (job.queue ? '?queue=' + encodeURIComponent(job.queue) : '')
   }
 
-  const debouncedReload = useDebounce(() => {
+  const throttledReload = useThrottle(() => {
     const id = activeGroupId()
     if (!id) return
     loadGroup(id)
@@ -123,10 +123,10 @@
       channel: 'dashboard',
       onStatusChange: (s: 'OPEN' | 'CLOSED') => { wsStatus.set(s) },
       events: {
-        'job.added': debouncedReload,
-        'job.completed': debouncedReload,
-        'job.failed': debouncedReload,
-        'group.removed': debouncedReload,
+        'job.added': throttledReload,
+        'job.completed': throttledReload,
+        'job.failed': throttledReload,
+        'group.removed': throttledReload,
       },
     })
     return () => { disconnect() }

@@ -140,7 +140,7 @@
       .catch(() => {})
   }
 
-  const throttledRefresh = useDebounce(() => {
+  const throttledReload = useThrottle(() => {
     if (autoRefreshEnabled()) {
       refreshMonitoring()
     }
@@ -155,33 +155,33 @@
       events: {
         'job.added': (data: WsEventData) => {
           addEvent('queued', 'Job ' + (data.jobId || '') + ' added to ' + data.queue)
-          throttledRefresh()
+          throttledReload()
         },
         'job.active': (data: WsEventData) => {
           addEvent('started', 'Job ' + (data.jobId || '') + ' started processing on ' + data.queue)
         },
         'job.completed': (data: WsEventData) => {
           addEvent('completed', 'Job ' + (data.jobId || '') + ' completed on ' + data.queue)
-          throttledRefresh()
+          throttledReload()
         },
         'job.failed': (data: WsEventData) => {
           addEvent('failed', 'Job ' + (data.jobId || '') + ' failed on ' + data.queue + ': ' + (data.error || 'unknown error'))
-          throttledRefresh()
+          throttledReload()
         },
         'job.stalled': (data: WsEventData) => {
           addEvent('failed', 'Job ' + (data.jobId || '') + ' stalled on ' + data.queue)
         },
         'job.dead_letter': (data: WsEventData) => {
           addEvent('failed', 'Job ' + (data.jobId || '') + ' moved to DLQ on ' + data.queue)
-          throttledRefresh()
+          throttledReload()
         },
         'queue.paused': (data: WsEventData) => {
           addEvent('paused', 'Queue ' + data.queue + ' paused')
-          throttledRefresh()
+          throttledReload()
         },
         'queue.resumed': (data: WsEventData) => {
           addEvent('info', 'Queue ' + data.queue + ' resumed')
-          throttledRefresh()
+          throttledReload()
         },
       },
     })
