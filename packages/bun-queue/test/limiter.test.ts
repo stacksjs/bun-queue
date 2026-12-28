@@ -43,8 +43,11 @@ describeBackends('limiter', ({ queue }) => {
     expect(busiest(zero, 150)).toBe(2)
     expect(one[0].at - starts[0].at).toBeLessThan(100)
     expect(zero.at(-1)!.at - zero[0].at).toBeLessThan(1500)
+    // Reported and stored alike
+    const completed = await q.getJobs('completed')
+    expect(completed.map(job => job.processedOn!).sort()).toEqual(starts.map(start => start.at).sort())
     // Waiting for its turn is not an attempt
-    expect((await q.getJobs('completed')).map(job => job.attemptsMade)).toEqual(Array.from({ length: 9 }, () => 0))
+    expect(completed.map(job => job.attemptsMade)).toEqual(Array.from({ length: 9 }, () => 0))
   })
 
   it('holds after a pause that outlasts the planned starts', async () => {

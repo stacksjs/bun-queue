@@ -1,3 +1,4 @@
+import type { Job } from './job'
 import type { Queue } from './queue'
 import type { RateLimiter as RateLimiterOptions } from './types'
 import { scriptLoader } from './commands'
@@ -128,27 +129,30 @@ export class RateLimiter {
   /**
    * Take a start for a claimed job. Returns 0 when it can start now, or the time to start it at.
    */
-  async reserveStart(jobId: string, data: unknown): Promise<number> {
-    return this.nextStart(this.resolveIdentifier(data), jobId)
+  async reserveStart(job: Job<any>): Promise<number> {
+    const now = Date.now()
+    const startAt = await this.nextStart(this.resolveIdentifier(job.data), job.id, now)
+    if (startAt === 0) job.processedOn = now
+    return startAt
   }
 
   /**
    * When a job would start if it was next, without taking the start: 0 for now.
    */
   async peekStart(data?: unknown, key?: string): Promise<number> {
-    return this.nextStart(key ? `${this.queue.name}:${key}` : this.resolveIdentifier(data), '')
+    return this.nextStart(key ? `${this.queue.name}:${key}` : this.resolveIdentifier(data), '', Date.now())
   }
 
-  private async nextStart(identifier: string, jobId: string): Promise<number> {
+  private async nextStart(identifier: string, jobId: string, now: number): Promise<number> {
     return Number(await scriptLoader.execCommand(
       this.queue.redisClient,
       'reserveStart',
-      [`${this.queue.getKey('limit-starts')}:${identifier}`, `${this.queue.getKey('limit-planned')}:${identifier}`],
+      [`${this.queue.getKey('limit-starts')}:${identifier}`, `${this.queue.getKey('limit-planned')}:${identifier}`, this.queue.getJobKey(jobId)],
       [
         jobId,
         Math.floor(this.options.max).toString(),
         Math.ceil(this.options.duration).toString(),
-        Date.now().toString(),
+        now.toString(),
         `${jobId}:${crypto.randomUUID()}`,
       ],
     ))

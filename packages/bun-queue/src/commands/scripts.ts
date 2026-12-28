@@ -175,6 +175,7 @@ return { limited, remaining, timeToReset }
    * does. Planned times count towards the limit, so every job gets one of its own.
    * KEYS[1] = recent job starts
    * KEYS[2] = planned job starts
+   * KEYS[3] = job hash, whose processedOn is set to the start
    * ARGV[1] = jobId ('' = only look)
    * ARGV[2] = most job starts per window
    * ARGV[3] = length of the window (ms)
@@ -184,7 +185,7 @@ return { limited, remaining, timeToReset }
    */
   reserveStart: {
     name: 'reserveStart',
-    numberOfKeys: 2,
+    numberOfKeys: 3,
     lua: `
 local jobId = ARGV[1]
 local max = tonumber(ARGV[2])
@@ -202,6 +203,7 @@ if started < max and (wasPlanned or started + planned < max) then
   if jobId ~= '' then
     redis.call('ZADD', KEYS[1], now, ARGV[5])
     redis.call('PEXPIRE', KEYS[1], duration)
+    redis.call('HSET', KEYS[3], 'processedOn', now)
   end
   return 0
 end

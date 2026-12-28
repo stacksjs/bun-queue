@@ -140,7 +140,7 @@ export function executeBundledScriptSync(
     }
 
     case 'reserveStart': {
-      const [startsKey, plannedKey] = keys
+      const [startsKey, plannedKey, jobKey] = keys
       const [jobId, ...rest] = args
       const [max, duration, now] = rest.map(Number)
       const member = args[4]
@@ -154,6 +154,7 @@ export function executeBundledScriptSync(
         if (jobId !== '') {
           ops.zadd(startsKey, now, member)
           ops.pexpire(startsKey, duration)
+          ops.hset(jobKey, 'processedOn', String(now))
         }
         return 0
       }

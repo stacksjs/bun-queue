@@ -242,7 +242,7 @@ export async function executeJob<T>(queue: Queue<T>, jobId: string, options: Job
     job.processedOn = claimedAt
     job.heartbeatAt = claimedAt
     if (queue.limiter && !queue.limiter.claimLimit) {
-      const startAt = await queue.limiter.reserveStart(jobId, job.data)
+      const startAt = await queue.limiter.reserveStart(job)
       if (startAt > 0) {
         if (await job.moveToDelayedRetry(new Error('Rate limited'), startAt, leaseToken, true)) {
           queue.events.emitJobDelayed(jobId, Math.max(0, startAt - Date.now()))
