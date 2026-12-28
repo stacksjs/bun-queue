@@ -71,9 +71,10 @@ describe('bun-queue-dashboard', () => {
       expect(res.status).toBe(400)
     })
 
-    it('should return metrics for 24h, 7d, 30d', async () => {
+    it('should return metrics for 1h, 24h, 7d, 30d', async () => {
+      expect((await fetchMetrics({}, '1h')).timestamps.length).toBe(60)
       expect((await fetchMetrics({}, '24h')).timestamps.length).toBe(24)
-      expect((await fetchMetrics({}, '7d')).timestamps.length).toBe(7)
+      expect((await fetchMetrics({}, '7d')).timestamps.length).toBe(28)
       expect((await fetchMetrics({}, '30d')).timestamps.length).toBe(30)
     })
   })

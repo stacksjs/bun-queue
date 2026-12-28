@@ -2,6 +2,25 @@
  * Chart.js dark theme defaults, dataset factories, and in-place update helpers.
  */
 
+const HOUR = 3_600_000
+const DAY = 24 * HOUR
+
+/** Axis labels in the viewer's time zone for intervals of the given length. */
+export function timeLabels(timestamps: number[], interval: number): string[] {
+  const time: Intl.DateTimeFormatOptions = { hour: '2-digit', minute: '2-digit' }
+  const date: Intl.DateTimeFormatOptions = { month: 'short', day: 'numeric' }
+  const options = interval >= DAY ? date : interval > HOUR ? { ...date, ...time } : time
+  const format = new Intl.DateTimeFormat(undefined, options)
+  return timestamps.map(timestamp => format.format(timestamp))
+}
+
+/** What a count per interval of this length is, such as "Jobs per hour". */
+export function countLabel(interval: number): string {
+  const [unit, length] = interval >= DAY ? ['day', DAY] : interval >= HOUR ? ['hour', HOUR] : ['minute', 60_000]
+  const count = interval / Number(length)
+  return count === 1 ? `Jobs per ${unit}` : `Jobs per ${count} ${unit}s`
+}
+
 /** Chart.js dark theme options with optional overrides */
 export function chartOptions(overrides?: Record<string, unknown>): Record<string, unknown> {
   const defaults = {
@@ -30,14 +49,16 @@ export function chartOptions(overrides?: Record<string, unknown>): Record<string
 }
 
 /** Create a Chart.js line dataset with sensible defaults */
-export function createLineDataset(label: string, data: number[], color: string): Record<string, unknown> {
+export function createLineDataset(label: string, data: Array<number | null>, color: string): Record<string, unknown> {
   return {
     label,
     data,
     borderColor: color,
     backgroundColor: color.replace(')', ', 0.1)').replace('rgb', 'rgba'),
     fill: true,
-    tension: 0.4,
+    // Curves would dip below zero and suggest values between the intervals
+    tension: 0,
+    spanGaps: true,
     pointRadius: 0,
     pointHitRadius: 10,
     borderWidth: 2,

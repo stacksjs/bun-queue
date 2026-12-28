@@ -24,7 +24,6 @@ export async function openDemoSource(): Promise<QueueSource> {
     memory: { store },
     prefix: 'demo',
     logLevel: 'silent',
-    metrics: { enabled: true, collectInterval: 5000 },
     defaultJobOptions: { attempts: 2, removeOnComplete: 500, removeOnFail: 100, deadLetter: { enabled: true } },
   }))
   const [emails, images, webhooks, reports] = queues

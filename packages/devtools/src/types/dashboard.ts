@@ -71,6 +71,8 @@ export interface DashboardStats {
   failedJobs: number
   throughputPerMinute: number
   avgLatency: number
+  /** Percentage of the recently finished jobs that failed. */
+  errorRate: number
   uptime: number
 }
 

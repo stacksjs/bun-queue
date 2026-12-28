@@ -49,6 +49,7 @@
 
   interface MonitoringStats {
     throughputPerMinute: number
+    errorRate: number
     avgLatency: number
     failedJobs: number
     totalJobs: number
@@ -100,7 +101,7 @@
   })
   const errorRate = derived<string>(() => {
     const s: MonitoringStats = statsStore.data() as any
-    return s.failedJobs != null ? ((s.failedJobs / Math.max(s.totalJobs, 1)) * 100).toFixed(2) : '--'
+    return s.errorRate != null ? s.errorRate.toFixed(2) : '--'
   })
   const activeJobs = derived<string>(() => {
     const s: MonitoringStats = statsStore.data() as any

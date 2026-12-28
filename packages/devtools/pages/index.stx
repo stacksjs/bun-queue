@@ -16,7 +16,7 @@
   import { useJobs } from '../stores/jobs'
   import { useQueues } from '../stores/queues'
 
-  const { upsertChart, connectDashboardSocket } = stx.helpers
+  const { chartOptions, connectDashboardSocket, createLineDataset, timeLabels, upsertChart } = stx.helpers
 
   interface DashboardStats {
     totalQueues: number
@@ -44,7 +44,8 @@
   }
 
   interface MetricsData {
-    timestamps: string[]
+    interval: number
+    timestamps: number[]
     throughput: number[]
   }
 
@@ -132,7 +133,7 @@
   })
 
   function loadCharts(): void {
-    fetch('/api/metrics?timeRange=24h')
+    fetch('/api/metrics?timeRange=1h')
       .then((metricsRes: Response) => {
         if (!metricsRes.ok) throw new Error('HTTP ' + metricsRes.status)
         return metricsRes.json()
@@ -142,28 +143,10 @@
         throughputChart = upsertChart(throughputChart, throughputCanvas.current, {
           type: 'line',
           data: {
-            labels: metrics.timestamps,
-            datasets: [{
-              label: 'Jobs/min',
-              data: metrics.throughput,
-              borderColor: '#6366f1',
-              backgroundColor: 'rgba(99, 102, 241, 0.1)',
-              fill: true,
-              tension: 0.4,
-              pointRadius: 0,
-              pointHitRadius: 10,
-              borderWidth: 2,
-            }],
+            labels: timeLabels(metrics.timestamps, metrics.interval),
+            datasets: [createLineDataset('Jobs per minute', metrics.throughput, 'rgb(99, 102, 241)')],
           },
-          options: {
-            responsive: true,
-            maintainAspectRatio: false,
-            plugins: { legend: { display: false } },
-            scales: {
-              x: { grid: { color: 'rgba(39,39,42,0.5)' }, ticks: { color: '#a1a1aa', font: { size: 10 }, maxRotation: 0, maxTicksLimit: 8 } },
-              y: { grid: { color: 'rgba(39,39,42,0.5)' }, ticks: { color: '#a1a1aa', font: { size: 10 } }, beginAtZero: true },
-            },
-          },
+          options: chartOptions(),
         })
       })
       .catch((err: unknown) => {
@@ -250,7 +233,7 @@
   <div class='grid gap-6 grid-cols-2 max-lg:grid-cols-1 mb-6'>
     <div class='p-6 bg-[#141419] border border-zinc-800 rounded-lg'>
       <div class='flex items-center justify-between mb-4'>
-        <span class='font-semibold text-sm text-zinc-50'>Job Throughput</span>
+        <span class='font-semibold text-sm text-zinc-50'>Jobs per Minute</span>
       </div>
       <div class='chart-container'>
         <canvas ref='throughput-chart' role='img' aria-label='Job throughput over time'></canvas>

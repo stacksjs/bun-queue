@@ -1,3 +1,4 @@
+import type { HistoryOptions, HistoryPoint } from '@stacksjs/bun-queue'
 import type {
   Batch,
   CronScheduleData,
@@ -8,6 +9,7 @@ import type {
   JobDependencyGraph,
   JobGroup,
   MetricsData,
+  MetricsSummary,
   Queue,
   QueueMetrics,
   WorkerClusterInfo,
@@ -32,7 +34,17 @@ const defaultConfig: Required<Pick<DashboardConfig, 'port' | 'host' | 'refreshIn
 }
 
 const VALID_JOB_STATUSES = new Set<string>(['all', 'waiting', 'active', 'completed', 'failed', 'delayed', 'paused'])
-const VALID_TIME_RANGES = new Set<string>(['24h', '7d', '30d'])
+const MINUTE = 60_000
+const HOUR = 60 * MINUTE
+const DAY = 24 * HOUR
+const TIME_RANGES: Record<string, HistoryOptions> = {
+  '1h': { range: HOUR, interval: MINUTE },
+  '24h': { range: DAY, interval: HOUR },
+  '7d': { range: 7 * DAY, interval: 6 * HOUR },
+  '30d': { range: 30 * DAY, interval: DAY },
+}
+/** What current rates are averaged over. */
+const RECENT: HistoryOptions = { range: 5 * MINUTE, interval: MINUTE }
 const MAX_PAGE_LIMIT = 100
 const HYDRATION_CHUNK_SIZE = 25
 /** The order in which a listing over all states shows them: what is happening now comes first. */
@@ -286,20 +298,53 @@ export async function fetchQueues(config: DashboardConfig): Promise<Queue[]> {
   }))
 }
 
+/** Percentage of the finished jobs that failed, or null if none finished. */
+function getErrorRate({ completed, failed }: Pick<HistoryPoint, 'completed' | 'failed'>): number | null {
+  return completed + failed > 0 ? Math.round(failed / (completed + failed) * 10_000) / 100 : null
+}
+
+function averageDuration(points: HistoryPoint[]): number | null {
+  const timed = points.filter(point => point.avgDuration !== null)
+  const jobs = timed.reduce((sum, point) => sum + point.completed + point.failed, 0)
+  return jobs > 0
+    ? Math.round(timed.reduce((sum, point) => sum + point.avgDuration! * (point.completed + point.failed), 0) / jobs)
+    : null
+}
+
+function sumPoints(points: HistoryPoint[], time: number): HistoryPoint {
+  return {
+    time,
+    completed: points.reduce((sum, point) => sum + point.completed, 0),
+    failed: points.reduce((sum, point) => sum + point.failed, 0),
+    avgDuration: averageDuration(points),
+  }
+}
+
+/** Add up the same intervals of several queues. */
+function mergeHistories(histories: HistoryPoint[][], { range, interval }: HistoryOptions): HistoryPoint[] {
+  const end = Math.max(Date.now(), ...histories.map(points => points.at(-1)!.time + interval))
+  return Array.from({ length: range / interval }, (_, i) =>
+    sumPoints(histories.map(points => points[i]), histories[0]?.[i].time ?? end - range + i * interval))
+}
+
+function summarizeHistory(points: HistoryPoint[], range: number): MetricsSummary {
+  const total = sumPoints(points, 0)
+  return {
+    throughputPerMinute: Math.round((total.completed + total.failed) / (range / MINUTE) * 100) / 100,
+    avgLatency: total.avgDuration,
+    errorRate: getErrorRate(total),
+  }
+}
+
 export async function fetchQueueMetrics(config: DashboardConfig): Promise<QueueMetrics[]> {
   const queues = getQueuesFromConfig(config)
   return Promise.all(queues.map(async (q: any): Promise<QueueMetrics> => {
-    const [counts, metrics] = await Promise.all([
+    const [counts, history] = await Promise.all([
       q.getJobCounts() as Promise<Record<string, number>>,
-      q.getMetrics(),
+      q.getMetricsHistory(RECENT),
     ])
     const isPaused = await isQueuePausedFlag(q, counts)
-    const total = (counts.completed || 0) + (counts.failed || 0)
-    // Core reports a fraction, the dashboard shows a percentage
-    const errorRate = 100 * (metrics?.errorRate ?? (total > 0 ? (counts.failed || 0) / total : 0))
-    const avgProcessingTime = typeof metrics?.processingTime?.avg === 'number'
-      ? Math.round(metrics.processingTime.avg)
-      : 0
+    const recent = summarizeHistory(history, RECENT.range)
 
     return {
       name: String(q.name),
@@ -309,9 +354,9 @@ export async function fetchQueueMetrics(config: DashboardConfig): Promise<QueueM
       failed: counts.failed || 0,
       delayed: counts.delayed || 0,
       paused: isPaused,
-      throughput: Number(metrics?.processedRate || 0),
-      errorRate: Math.round(errorRate * 100) / 100,
-      avgProcessingTime,
+      throughput: recent.throughputPerMinute,
+      errorRate: recent.errorRate ?? 0,
+      avgProcessingTime: recent.avgLatency ?? 0,
     }
   }))
 }
@@ -633,11 +678,11 @@ export async function fetchBatchJobs(config: DashboardConfig, batchId: string, o
 export async function fetchDashboardStats(config: DashboardConfig): Promise<DashboardStats> {
   const queues = getQueuesFromConfig(config)
   const perQueue = await Promise.all(queues.map(async (q: any) => {
-    const [counts, metrics] = await Promise.all([
+    const [counts, history] = await Promise.all([
       q.getJobCounts() as Promise<Record<string, number>>,
-      q.getMetrics(),
+      q.getMetricsHistory(RECENT),
     ])
-    return { counts, metrics }
+    return { counts, history }
   }))
 
   let totalJobs = 0
@@ -645,22 +690,15 @@ export async function fetchDashboardStats(config: DashboardConfig): Promise<Dash
   let completedJobs = 0
   let failedJobs = 0
   let totalQueues = 0
-  let totalThroughput = 0
-  let latencySum = 0
-  let latencyCount = 0
 
-  for (const { counts, metrics } of perQueue) {
+  for (const { counts } of perQueue) {
     totalJobs += sumJobCounts(counts)
     activeJobs += counts.active || 0
     completedJobs += counts.completed || 0
     failedJobs += counts.failed || 0
     if ((counts.active || 0) > 0 || (counts.waiting || 0) > 0) totalQueues += 1
-    if (metrics?.processedRate) totalThroughput += Number(metrics.processedRate)
-    if (metrics?.processingTime?.count && metrics.processingTime.count > 0) {
-      latencySum += metrics.processingTime.avg * metrics.processingTime.count
-      latencyCount += metrics.processingTime.count
-    }
   }
+  const recent = summarizeHistory(mergeHistories(perQueue.map(({ history }) => history), RECENT), RECENT.range)
 
   return {
     totalQueues,
@@ -668,94 +706,27 @@ export async function fetchDashboardStats(config: DashboardConfig): Promise<Dash
     activeJobs,
     completedJobs,
     failedJobs,
-    throughputPerMinute: Math.round(totalThroughput),
-    avgLatency: latencyCount > 0 ? Math.round(latencySum / latencyCount) : 0,
+    throughputPerMinute: recent.throughputPerMinute,
+    avgLatency: recent.avgLatency ?? 0,
+    errorRate: recent.errorRate ?? 0,
     uptime: Math.floor(process.uptime()),
   }
 }
 
 export async function fetchMetrics(config: DashboardConfig, timeRange = '24h', queueFilter?: string): Promise<MetricsData> {
-  if (!VALID_TIME_RANGES.has(timeRange)) {
-    throw new InvalidRequestError(`Invalid timeRange "${timeRange}". Expected 24h, 7d, or 30d`, 400)
+  if (!Object.hasOwn(TIME_RANGES, timeRange)) {
+    throw new InvalidRequestError(`Invalid timeRange "${timeRange}". Expected ${Object.keys(TIME_RANGES).join(', ')}`, 400)
   }
-
-  const queues = getQueuesFromConfig(config)
-  const targetQueues = queueFilter
-    ? queues.filter((q: any) => String(q.name) === queueFilter)
-    : queues
-
-  const dataPoints = timeRange === '24h' ? 24 : timeRange === '7d' ? 7 : 30
-
-  const aggregatedCompleted = new Array<number>(dataPoints).fill(0)
-  const aggregatedFailed = new Array<number>(dataPoints).fill(0)
-  const latencySums = new Array<number>(dataPoints).fill(0)
-  const latencyCounts = new Array<number>(dataPoints).fill(0)
-
-  const metricsList = await Promise.all(targetQueues.map((q: any) => q.getMetrics()))
-
-  for (const metrics of metricsList) {
-    if (!metrics) continue
-
-    const completedSeries: number[] = Array.isArray(metrics.completedDelta) && metrics.completedDelta.length > 0
-      ? metrics.completedDelta
-      : (metrics.completed as number[]) || []
-    const failedSeries: number[] = Array.isArray(metrics.failedDelta) && metrics.failedDelta.length > 0
-      ? metrics.failedDelta
-      : (metrics.failed as number[]) || []
-    const latencySeries: number[] = Array.isArray(metrics.avgLatencyHistory)
-      ? metrics.avgLatencyHistory
-      : []
-
-    // Metrics stores newest-first; reverse to chronological (oldest-first)
-    const completedChrono = [...completedSeries].reverse().slice(-dataPoints)
-    const failedChrono = [...failedSeries].reverse().slice(-dataPoints)
-    const latencyChrono = [...latencySeries].reverse().slice(-dataPoints)
-
-    const cOffset = dataPoints - completedChrono.length
-    for (let i = 0; i < completedChrono.length; i++) {
-      aggregatedCompleted[cOffset + i] += Number(completedChrono[i] || 0)
-    }
-
-    const fOffset = dataPoints - failedChrono.length
-    for (let i = 0; i < failedChrono.length; i++) {
-      aggregatedFailed[fOffset + i] += Number(failedChrono[i] || 0)
-    }
-
-    const lOffset = dataPoints - latencyChrono.length
-    for (let i = 0; i < latencyChrono.length; i++) {
-      const val = Number(latencyChrono[i] || 0)
-      if (val > 0) {
-        latencySums[lOffset + i] += val
-        latencyCounts[lOffset + i] += 1
-      }
-    }
-  }
-
-  const timestamps: string[] = []
-  const now = new Date()
-  for (let i = dataPoints - 1; i >= 0; i--) {
-    const date = new Date(now.getTime())
-    if (timeRange === '24h') {
-      date.setHours(now.getHours() - i)
-      timestamps.push(date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }))
-    }
-    else {
-      date.setDate(now.getDate() - i)
-      timestamps.push(date.toLocaleDateString([], { month: 'short', day: 'numeric' }))
-    }
-  }
-
-  const latency = latencySums.map((sum, i) => (latencyCounts[i] > 0 ? Math.round(sum / latencyCounts[i]) : 0))
-  const errorRate = aggregatedFailed.map((f, i) => {
-    const total = aggregatedCompleted[i] + f
-    return total > 0 ? Math.round((f / total) * 10000) / 100 : 0
-  })
-
+  const options = TIME_RANGES[timeRange]
+  const queues = getQueuesFromConfig(config).filter((q: any) => !queueFilter || String(q.name) === queueFilter)
+  const points = mergeHistories(await Promise.all(queues.map(q => q.getMetricsHistory(options))), options)
   return {
-    throughput: aggregatedCompleted,
-    latency,
-    errorRate,
-    timestamps,
+    interval: options.interval,
+    timestamps: points.map(point => point.time),
+    throughput: points.map(point => point.completed + point.failed),
+    latency: points.map(point => point.avgDuration),
+    errorRate: points.map(getErrorRate),
+    summary: summarizeHistory(points, options.range),
   }
 }
 

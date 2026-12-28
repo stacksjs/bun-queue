@@ -45,6 +45,7 @@ export type {
 export type {
   MetricsData,
   MetricsPoint,
+  MetricsSummary,
   ThroughputData,
 } from './types/metrics'
 

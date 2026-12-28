@@ -10,7 +10,6 @@ const VIEWER_OPTIONS: QueueConfig = {
   logLevel: 'silent',
   stalledJobCheckInterval: 0,
   cleanup: { enabled: false },
-  metrics: { enabled: true },
 }
 
 /** Where a dashboard gets its queues from when they were not passed to it. */

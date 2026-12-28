@@ -5,6 +5,6 @@ export type { Queue, QueueDetail, QueueMetrics, QueueStats, StatusBadgeInfo } fr
 export type { Batch } from './batch'
 export type { JobGroup } from './group'
 export type { DependencyNode, DependencyLink, DependencyGraph } from './dependency'
-export type { MetricsData, MetricsPoint, ThroughputData } from './metrics'
+export type { MetricsData, MetricsPoint, MetricsSummary, ThroughputData } from './metrics'
 export type { EventTemplate, MonitoringEvent } from './monitoring'
 export type { StatVariant, QueueStatusData, JobTableRow } from './components'

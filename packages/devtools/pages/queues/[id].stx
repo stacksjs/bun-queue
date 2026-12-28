@@ -11,7 +11,7 @@
 @section('content')
 <script client>
   useHead({ title: 'Queue Details — bun-queue' })
-  const { safeDecodeParam, upsertChart, connectDashboardSocket } = stx.helpers
+  const { chartOptions, connectDashboardSocket, createLineDataset, safeDecodeParam, timeLabels, upsertChart } = stx.helpers
 
   interface QueueData {
     id: string
@@ -118,40 +118,21 @@
 
   function loadThroughput(qid: string): void {
     if (!qid) return
-    fetch('/api/metrics?queue=' + encodeURIComponent(qid))
+    fetch('/api/metrics?timeRange=1h&queue=' + encodeURIComponent(qid))
       .then((res: Response) => {
         if (!res.ok) throw new Error('HTTP ' + res.status)
         return res.json()
       })
-      .then((data: { timestamps?: string[], throughput?: number[] }) => {
-        const labels: string[] = Array.isArray(data.timestamps) ? data.timestamps : []
-        const values: number[] = Array.isArray(data.throughput) ? data.throughput : []
+      .then((data: { interval: number, timestamps: number[], throughput: number[] }) => {
         if (!throughputRef.current) return
 
         throughputChart = upsertChart(throughputChart, throughputRef.current, {
           type: 'line',
           data: {
-            labels,
-            datasets: [{
-              label: 'Jobs / min',
-              data: values,
-              borderColor: '#6366f1',
-              backgroundColor: 'rgba(99, 102, 241, 0.1)',
-              fill: true,
-              tension: 0.4,
-              pointRadius: 0,
-              pointHoverRadius: 4,
-            }],
+            labels: timeLabels(data.timestamps, data.interval),
+            datasets: [createLineDataset('Jobs per minute', data.throughput, 'rgb(99, 102, 241)')],
           },
-          options: {
-            responsive: true,
-            maintainAspectRatio: false,
-            plugins: { legend: { display: false } },
-            scales: {
-              x: { grid: { color: 'rgba(39, 39, 42, 0.5)' }, ticks: { color: '#a1a1aa', font: { size: 11 } } },
-              y: { beginAtZero: true, grid: { color: 'rgba(39, 39, 42, 0.5)' }, ticks: { color: '#a1a1aa', font: { size: 11 } } },
-            },
-          },
+          options: chartOptions(),
         })
       })
       .catch((e: unknown) => {
