@@ -509,14 +509,17 @@ export function executeBundledScriptSync(
 
     case 'retryFailedJob': {
       const [failedKey, waitingKey, jobKey, prioritizedKey] = keys
-      const [jobId, priorityScore] = args
+      const [jobId, priorityScore, newData] = args
       if (ops.lrem(failedKey, 0, jobId) === 0) {
         return 0
       }
       if (ops.exists(jobKey) === 0) {
         return 0
       }
-      ops.hdel(jobKey, 'finishedOn', 'failedReason', 'processedOn', 'heartbeatAt', 'leaseToken')
+      ops.hdel(jobKey, 'finishedOn', 'failedReason', 'processedOn', 'heartbeatAt', 'leaseToken', 'cancelled', 'cancelReason', 'expiresAt')
+      if (newData) {
+        ops.hset(jobKey, 'data', newData)
+      }
       ops.lrem(waitingKey, 0, jobId)
       if (priorityScore && priorityScore !== '' && prioritizedKey) {
         ops.zadd(prioritizedKey, Number(priorityScore), jobId)

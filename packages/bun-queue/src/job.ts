@@ -647,9 +647,11 @@ export class Job<T = any> {
   }
 
   /**
-   * Atomically retry a job currently in the `failed` list.
+   * Atomically retry a job currently in the `failed` list, optionally with new data.
+   * Clears a cancellation or an expired TTL, which would otherwise fail the job again at once.
+   * Returns false, changing nothing, when the job is not failed.
    */
-  async retry(): Promise<boolean> {
+  async retry(data?: T): Promise<boolean> {
     const jobKey = this.queue.getJobKey(this.id)
     const retried = await scriptLoader.execCommand(
       this.queue.redisClient,
@@ -660,12 +662,15 @@ export class Job<T = any> {
         jobKey,
         this.queue.getKey('prioritized'),
       ],
-      [this.id, this.getPriorityScoreArg()],
+      [this.id, this.getPriorityScoreArg(), data === undefined ? '' : JSON.stringify(data)],
     )
 
     if (Number(retried) !== 1) {
       return false
     }
+
+    if (data !== undefined) this.data = data
+    this.expiresAt = undefined
 
     this.finishedOn = undefined
     this.failedReason = undefined

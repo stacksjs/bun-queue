@@ -759,6 +759,7 @@ return preserveAttempt and math.max(1, attemptsMade) or attemptsMade
    * KEYS[4] = prioritized zset
    * ARGV[1] = jobId
    * ARGV[2] = optional priorityScore (non-empty routes to prioritized zset)
+   * ARGV[3] = optional replacement job data (JSON)
    * Returns: 1 if retried, 0 if job was not in failed list or hash missing
    */
   retryFailedJob: {
@@ -772,7 +773,10 @@ end
 if redis.call('EXISTS', KEYS[3]) == 0 then
   return 0
 end
-redis.call('HDEL', KEYS[3], 'finishedOn', 'failedReason', 'processedOn', 'heartbeatAt', 'leaseToken')
+redis.call('HDEL', KEYS[3], 'finishedOn', 'failedReason', 'processedOn', 'heartbeatAt', 'leaseToken', 'cancelled', 'cancelReason', 'expiresAt')
+if ARGV[3] and ARGV[3] ~= '' then
+  redis.call('HSET', KEYS[3], 'data', ARGV[3])
+end
 redis.call('LREM', KEYS[2], 0, ARGV[1])
 local priorityScore = ARGV[2]
 if priorityScore and priorityScore ~= '' then

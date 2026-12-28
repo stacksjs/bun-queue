@@ -1775,33 +1775,25 @@ export class Queue<T = any> {
   }
 
   /**
-   * Retry a failed job (works for both standard jobs and job classes).
+   * Retry a failed job in place (works for both standard jobs and job classes), optionally
+   * replacing a job class's constructor arguments. Returns null, changing nothing, when the
+   * job does not exist or is not failed.
    */
-  async retryJob(jobId: string, newArgs?: any[]): Promise<Job<any> | null> {
+  async retryJob(jobId: string, newArgs?: any[]): Promise<Job<T> | null> {
     const job = await this.getJob(jobId)
     if (!job) {
       this.logger.warn(`Job ${jobId} not found for retry`)
       return null
     }
 
-    if (newArgs && this.isJobClass(job.data)) {
-      const updatedData = { ...(job.data as Record<string, any>), args: newArgs }
-      await this.redisClient.send('HSET', [this.getJobKey(jobId), 'data', JSON.stringify(updatedData)])
-      job.data = updatedData as T
+    const newData = newArgs && this.isJobClass(job.data)
+      ? { ...(job.data as Record<string, any>), args: newArgs } as T
+      : undefined
+    if (!await job.retry(newData)) {
+      this.logger.warn(`Job ${jobId} was not retried because it is not failed`)
+      return null
     }
-
-    const retried = await job.retry()
-    if (retried) {
-      return job
-    }
-
-    // Fallback: re-enqueue preserving all job options before removing original
-    const newJob = await this.add(job.data, {
-      ...job.opts,
-      jobId: undefined,
-    })
-    await job.remove()
-    return newJob
+    return job
   }
 
   async getFailedJobClasses(): Promise<Array<{
