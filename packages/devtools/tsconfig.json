@@ -1,7 +1,10 @@
 {
   "extends": "../../tsconfig.json",
   "compilerOptions": {
-    "lib": ["esnext", "dom"]
+    "lib": ["esnext", "dom"],
+    "paths": {
+      "@stacksjs/bun-queue": ["../bun-queue/src/index.ts"]
+    }
   },
   "include": ["src/**/*", "config/**/*", "functions/**/*", "stores/**/*", "test/**/*", "build.ts", "serve.ts"],
   "exclude": ["node_modules", "dist", ".stx"]

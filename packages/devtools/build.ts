@@ -15,6 +15,8 @@ const result = await Bun.build({
   sourcemap: 'external',
   minify: false,
   packages: 'external',
+  // Development resolves the core package to its source; the published build must import it
+  tsconfig: './tsconfig.build.json',
   naming: {
     entry: '[name].[ext]',
     chunk: 'chunks/[name]-[hash].[ext]',
