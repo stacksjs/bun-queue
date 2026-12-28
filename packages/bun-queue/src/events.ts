@@ -34,7 +34,8 @@ export class JobEvents extends EventEmitter {
   constructor(queueName: string, logLevel?: LogLevel) {
     super()
     this.queueName = queueName
-    this.setMaxListeners(50)
+    // Every awaited job and followed batch listens, so many listeners are no sign of a leak
+    this.setMaxListeners(0)
     if (logLevel) {
       this.logger.setLevel(logLevel)
     }

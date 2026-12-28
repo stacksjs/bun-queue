@@ -17,6 +17,7 @@ import { escapeGlob } from './drivers/glob'
 import { JobCancelledError, LockContentionError } from './errors'
 import { JobEvents } from './events'
 import { Job } from './job'
+import { recordBatchOutcome } from './jobs/batch-store'
 import { createJobProcessor } from './job-processor'
 import { LeaderElection } from './leader-election'
 import { createLogger } from './logger'
@@ -69,6 +70,7 @@ const QUEUE_KEYS = new Set([
   'batches',
   'bus-batch',
   'bus-batches',
+  'bus-due',
   'completed',
   'coordinator',
   'cron',
@@ -700,44 +702,6 @@ export class Queue<T = any> {
     ))
   }
 
-  private async recordBusBatchIfPresent(job: Job<T>, failed: boolean): Promise<void> {
-    const data = job.data as Record<string, any> | null | undefined
-    if (!data || typeof data !== 'object') return
-    const batchKey = typeof data.batchKey === 'string' ? data.batchKey : ''
-    if (!batchKey) return
-
-    const res = await scriptLoader.execCommand(
-      this.redisClient,
-      'busBatchRecordOutcome',
-      [
-        batchKey,
-        `${batchKey}:failed`,
-        `${batchKey}:pending-queue`,
-        `${batchKey}:recorded`,
-      ],
-      [job.id, failed ? '1' : '0', String(Date.now())],
-    ).catch(() => null) as any[] | null
-
-    const nextSpecRaw = Array.isArray(res) && Number(res[0]) === 1 && typeof res[6] === 'string' ? res[6] : ''
-    if (!nextSpecRaw) return
-
-    try {
-      const spec = JSON.parse(nextSpecRaw) as { connection?: string, queue: string, data: any, opts?: JobOptions }
-      if (spec.queue === this.name) {
-        await this.add(spec.data, spec.opts)
-      }
-      else {
-        const { getQueueManager } = await import('./queue-manager')
-        const targetQueue = getQueueManager().connection(spec.connection).queue(spec.queue)
-        await targetQueue.ensureReady()
-        await targetQueue.add(spec.data, spec.opts)
-      }
-    }
-    catch (err) {
-      this.logger.warn(`Failed to dispatch next batch concurrency wave for job ${job.id}: ${toError(err).message}`)
-    }
-  }
-
   private async dispatchChainContinuationIfPresent(job: Job<T>): Promise<void> {
     const data = job.data as Record<string, any> | null | undefined
     if (!data || typeof data !== 'object' || !data._chainNext) return
@@ -775,13 +739,12 @@ export class Queue<T = any> {
 
   /**
    * Internal callback invoked by Worker when a job succeeds (for metrics,
-   * cross-process Bus.batch tracking, cross-queue chains, and recurring cron/repeat jobs).
+   * cross-queue chains, and recurring cron/repeat jobs).
    */
   async onJobCompleted(job: Job<T>): Promise<void> {
     const durationMs = (job.finishedOn && job.processedOn) ? Math.max(0, job.finishedOn - job.processedOn) : undefined
     const waitMs = (job.processedOn && job.timestamp) ? Math.max(0, job.processedOn - job.timestamp) : undefined
     this.metrics?.trackJobCompleted(durationMs, waitMs)
-    await this.recordBusBatchIfPresent(job, false)
     await this.dispatchChainContinuationIfPresent(job)
     await this.advanceRecurringJob(job, false)
   }
@@ -792,7 +755,6 @@ export class Queue<T = any> {
   async onJobFailed(job: Job<T>): Promise<void> {
     const durationMs = (job.finishedOn && job.processedOn) ? Math.max(0, job.finishedOn - job.processedOn) : undefined
     this.metrics?.trackJobFailed(durationMs)
-    await this.recordBusBatchIfPresent(job, true)
     // Keep recurring cron/repeat schedules alive even after a single terminal failure
     await this.advanceRecurringJob(job, true)
   }
@@ -1179,6 +1141,7 @@ export class Queue<T = any> {
    */
   private async discardPoppedJob(jobId: string): Promise<void> {
     const jobKey = this.getJobKey(jobId)
+    const job = await this.getJob(jobId)
     await scriptLoader.execCommand(
       this.redisClient,
       'discardJob',
@@ -1192,7 +1155,14 @@ export class Queue<T = any> {
       ],
       [jobId],
     )
+    if (job) await this.unlinkRemovedJob(job)
     this.events.emitJobRemoved(jobId)
+  }
+
+  /** Tell the jobs and the batch that knew a removed job. */
+  private async unlinkRemovedJob(job: Job<T>): Promise<void> {
+    await unlinkDependencies(this, job.id, job.dependencyRefs)
+    if (!job.finishedOn) await recordBatchOutcome(job, true)
   }
 
   /**
@@ -1233,7 +1203,7 @@ export class Queue<T = any> {
     )
     if (!Array.isArray(removed)) return false
 
-    if (job) await unlinkDependencies(this, jobId, job.dependencyRefs)
+    if (job) await this.unlinkRemovedJob(job)
 
     this.events.emitJobRemoved(jobId)
     this.logger.debug(`Job ${jobId} removed from queue ${this.name}`)

@@ -81,6 +81,7 @@ export {
   unregisterHandler,
   unregisterJob,
 } from './job-registry'
+export { type BatchRecord, findBusBatch, listBusBatches } from './jobs/batch-store'
 export {
   type BatchableJob,
   Bus,

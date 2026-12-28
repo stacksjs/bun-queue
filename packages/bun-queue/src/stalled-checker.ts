@@ -4,6 +4,7 @@ import { scriptLoader } from './commands'
 import { reconcileDependencies, releaseDependents } from './dependencies'
 import { encodeRemoveMode } from './job'
 import { afterFailure } from './job-execution'
+import { addDueBatchJobs, recordBatchOutcome } from './jobs/batch-store'
 import { createLogger } from './logger'
 import { priorityArg } from './priority'
 import { normalizeHash, toError } from './utils'
@@ -86,11 +87,14 @@ class StalledJobChecker {
     })
   }
 
-  /** Release jobs that missed the end of a dependency, see `reconcileDependencies`. */
+  /** Add jobs to the queue that should be there but missed what they waited for. */
   private async releaseReadyJobs(): Promise<void> {
     if (!this.queue.isLeader()) return
     await reconcileDependencies(this.queue).catch((err) => {
       this.logger.error(`Error checking dependencies: ${toError(err).message}`)
+    })
+    await addDueBatchJobs(this.queue).catch((err) => {
+      this.logger.warn(`Error adding jobs of batches: ${toError(err).message}`)
     })
   }
 
@@ -229,6 +233,7 @@ class StalledJobChecker {
             job.attemptsMade += 1
             job.stalledCount += 1
             await this.queue.releaseHeldIds(job)
+            await recordBatchOutcome(job, true)
             this.queue.events?.emitJobFailed(job.id, new Error(failReason))
             await releaseDependents(job, failReason)
             await afterFailure(job, new Error(failReason), this.logger)

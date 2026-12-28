@@ -243,7 +243,7 @@ await dispatchSync(job, ...args)
 await dispatchIf(condition, job, ...args)
 await dispatchUnless(condition, job, ...args)
 await dispatchAfter(delayMs, job, ...args)
-await dispatchChain([job1, job2, job3])
+await dispatchChain([job1, job2, job3]) // one after the other, in any queues
 
 // Safe cross-process named handler dispatch
 registerHandler('send-digest', async (userId: string) => { /* ... */ })
@@ -270,6 +270,7 @@ const queuedJob = await chain(job)
 ### batch() / Bus.batch()
 
 ```typescript
+// From the jobs, a name or the options of the batch
 const jobBatch = await Bus.batch([job1, job2])
   .name('my-batch')
   .allowFailures()
@@ -289,6 +290,20 @@ const jobBatch2 = await batch('my-batch')
   .onQueue('tasks')
   .dispatch()
 ```
+
+The jobs may run in any process. The callbacks run in the process that dispatched the batch, right after a job finished there and within about a second when it finished elsewhere. They are functions and can't be stored, so they are gone if that process ends; from anywhere else, look the batch up:
+
+```typescript
+const found = await Bus.findBatch(jobBatch.id, 'tasks') // the batch's queue, 'default' if not set
+found?.progress() // percent
+found?.finished()
+await found?.getJobs()
+await Bus.cancelBatch(jobBatch.id, 'tasks')
+
+await listBusBatches(queue) // all batches of a queue, newest first
+```
+
+A batch without `allowFailures()` is cancelled at the first failure, and one with `allowFailures(n)` at failure n + 1. Jobs that were removed count as failed. A `uniqueId()` only applies within the batch: two jobs with the same one are added once.
 
 ---
 

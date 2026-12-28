@@ -3,6 +3,7 @@ import type { Queue } from './queue'
 import type { DeadLetterQueueOptions, JobOptions, JobState } from './types'
 import { scriptLoader } from './commands'
 import { releaseDependents } from './dependencies'
+import { recordBatchOutcome } from './jobs/batch-store'
 import { priorityArg } from './priority'
 import { normalizeHash, parseJob, safeSerializeJobData, toError } from './utils'
 
@@ -462,6 +463,7 @@ export class Job<T = any> {
     this.failedReason = undefined
 
     this.queue.recordFinished(this, 'completed')
+    await recordBatchOutcome(this, false)
     await this.queue.releaseHeldIds(this)
 
     if (this.queue.events) {
@@ -531,6 +533,7 @@ export class Job<T = any> {
     this.attemptsMade = newAttempts || (this.attemptsMade + 1)
 
     this.queue.recordFinished(this, 'failed')
+    await recordBatchOutcome(this, true)
     await this.queue.releaseHeldIds(this)
 
     if (this.queue.events) {

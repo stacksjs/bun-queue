@@ -1044,53 +1044,51 @@ export function executeBundledScriptSync(
     }
 
     case 'busBatchRecordOutcome': {
-      const [batchKey, failedSetKey, pendingQueueKey, recordedSetKey] = keys
-      const [jobId, failedFlag, nowStr] = args
-      if (ops.exists(batchKey) === 0) return [0]
+      const [batchKey, failedSetKey, pendingQueueKey, recordedSetKey, dueSetKey] = keys
+      const [jobId, failedFlag, nowStr, batchId] = args
+      if (ops.exists(batchKey) === 0) return [-1]
       if (ops.sadd(recordedSetKey, jobId) === 0) return [0]
-
-      const isFailed = failedFlag === '1'
-      const processedJobs = ops.hincrby(batchKey, 'processedJobs', 1)
-      let failedJobs = toFiniteNumber(ops.hget(batchKey, 'failedJobs')) ?? 0
-      if (isFailed) {
-        failedJobs = ops.hincrby(batchKey, 'failedJobs', 1)
-        ops.sadd(failedSetKey, jobId)
+      const failed = failedFlag === '1'
+      if (failed) ops.sadd(failedSetKey, jobId)
+      const ttl = ops.pttl(batchKey)
+      if (ttl > 0) {
+        ops.pexpire(recordedSetKey, ttl)
+        ops.pexpire(failedSetKey, ttl)
       }
+
+      const processedJobs = ops.hincrby(batchKey, 'processedJobs', 1)
+      const failedJobs = ops.hincrby(batchKey, 'failedJobs', failed ? 1 : 0)
+      if (ops.hexists(batchKey, 'finishedAt') === 1) return [1]
 
       const totalJobs = toFiniteNumber(ops.hget(batchKey, 'totalJobs')) ?? 0
       const allowFailures = ops.hget(batchKey, 'allowFailures') === '1'
       const allowedFailures = toFiniteNumber(ops.hget(batchKey, 'allowedFailures'))
-      let status = ops.hget(batchKey, 'status') || 'waiting'
-      let finishedAt = ops.hget(batchKey, 'finishedAt') || ''
-
-      const exceeded = isFailed && (!allowFailures || (allowedFailures !== null && failedJobs > allowedFailures))
-      if (exceeded && status !== 'cancelled') {
-        status = 'cancelled'
-        finishedAt = nowStr
-        ops.hset(batchKey, 'status', 'cancelled', 'cancelledAt', nowStr, 'finishedAt', nowStr, 'progress', '100')
+      if (failed && (!allowFailures || (allowedFailures !== null && failedJobs > allowedFailures))) {
+        ops.hset(batchKey, 'status', 'cancelled', 'cancelledAt', nowStr, 'finishedAt', nowStr)
         ops.del(pendingQueueKey)
+        return [1]
       }
-      else if (processedJobs >= totalJobs) {
-        if (status !== 'cancelled') {
-          status = (failedJobs > 0 && !allowFailures) ? 'failed' : 'completed'
-        }
-        if (finishedAt === '') finishedAt = nowStr
-        ops.hset(batchKey, 'status', status, 'finishedAt', finishedAt, 'progress', '100')
+      if (processedJobs >= totalJobs) {
+        ops.hset(batchKey, 'status', 'completed', 'finishedAt', nowStr)
         ops.del(pendingQueueKey)
-      }
-      else {
-        const pct = totalJobs > 0 ? Math.floor((processedJobs * 100) / totalJobs) : 100
-        if (status === 'waiting') status = 'active'
-        ops.hset(batchKey, 'status', status, 'progress', String(pct))
+        return [1]
       }
 
-      let nextSpec = ''
-      if (status !== 'cancelled' && finishedAt === '') {
-        const popped = ops.lpop(pendingQueueKey)
-        if (popped !== null) nextSpec = popped
-      }
+      ops.hset(batchKey, 'status', 'active')
+      const index = processedJobs - 1
+      const [nextJob] = ops.lrange(pendingQueueKey, index, index)
+      if (nextJob === undefined) return [1]
+      ops.sadd(dueSetKey, `${batchId}:${index}`)
+      return [1, nextJob, index]
+    }
 
-      return [1, processedJobs, failedJobs, totalJobs, status, finishedAt, nextSpec]
+    case 'busBatchCancel': {
+      const [batchKey, pendingQueueKey] = keys
+      const [nowStr] = args
+      if (ops.exists(batchKey) === 0 || ops.hexists(batchKey, 'finishedAt') === 1) return 0
+      ops.hset(batchKey, 'status', 'cancelled', 'cancelledAt', nowStr, 'finishedAt', nowStr)
+      ops.del(pendingQueueKey)
+      return 1
     }
 
     case 'dlqPushWithCap': {

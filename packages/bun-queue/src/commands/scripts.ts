@@ -49,6 +49,7 @@ export type ScriptName =
   | 'jobUpdateField'
   | 'jobLog'
   | 'jobGetState'
+  | 'busBatchCancel'
   | 'busBatchRecordOutcome'
   | 'adoptLegacyPause'
 
@@ -1687,79 +1688,91 @@ return 'unknown'
   },
 
   /**
-   * Atomically record a Bus.batch() job outcome across processes, deduplicate by jobId,
-   * enforce allowFailures/allowedFailures auto-cancellation, mark finishedAt/status,
-   * and pop the next concurrency-gated job spec if withConcurrency(n) is active.
-   * KEYS[1] = bus-batch hash
-   * KEYS[2] = bus-batch failed jobIds set
-   * KEYS[3] = bus-batch pending-queue list (for withConcurrency sliding window)
-   * KEYS[4] = bus-batch recorded jobIds set (dedup)
+   * Count the outcome of a job in its Bus.batch(), once per job: finish the batch after the last
+   * one, or cancel it when too many failed. If jobs of the batch are held back to limit its
+   * concurrency, each outcome makes one more of them due; it stays in the list and in the due set
+   * until it was really added to its queue.
+   * KEYS[1] = batch hash
+   * KEYS[2] = ids of the failed jobs
+   * KEYS[3] = list of the jobs that are held back
+   * KEYS[4] = ids of the counted jobs
+   * KEYS[5] = due set of the queue
    * ARGV[1] = jobId
    * ARGV[2] = failed ('1' or '0')
-   * ARGV[3] = nowMs
-   * Returns: { recorded (0|1), processedJobs, failedJobs, totalJobs, status, finishedAt, nextJobSpec }
+   * ARGV[3] = now (ms)
+   * ARGV[4] = batch id
+   * Returns: { -1 } if the batch does not exist, { 0 } if the job was counted before,
+   *   { 1 } or { 1, job that is due, its index }
    */
   busBatchRecordOutcome: {
     name: 'busBatchRecordOutcome',
-    numberOfKeys: 4,
+    numberOfKeys: 5,
     lua: `
 if redis.call('EXISTS', KEYS[1]) == 0 then
-  return { 0 }
+  return { -1 }
 end
 local jobId = ARGV[1]
-local isFailed = ARGV[2] == '1'
-local nowStr = ARGV[3]
-
+local failed = ARGV[2] == '1'
 if redis.call('SADD', KEYS[4], jobId) == 0 then
   return { 0 }
 end
+if failed then
+  redis.call('SADD', KEYS[2], jobId)
+end
+local ttl = redis.call('PTTL', KEYS[1])
+if ttl > 0 then
+  redis.call('PEXPIRE', KEYS[4], ttl)
+  redis.call('PEXPIRE', KEYS[2], ttl)
+end
 
 local processedJobs = redis.call('HINCRBY', KEYS[1], 'processedJobs', 1)
-local failedJobs = tonumber(redis.call('HGET', KEYS[1], 'failedJobs')) or 0
-if isFailed then
-  failedJobs = redis.call('HINCRBY', KEYS[1], 'failedJobs', 1)
-  redis.call('SADD', KEYS[2], jobId)
+local failedJobs = redis.call('HINCRBY', KEYS[1], 'failedJobs', failed and 1 or 0)
+if redis.call('HEXISTS', KEYS[1], 'finishedAt') == 1 then
+  return { 1 }
 end
 
 local totalJobs = tonumber(redis.call('HGET', KEYS[1], 'totalJobs')) or 0
 local allowFailures = redis.call('HGET', KEYS[1], 'allowFailures') == '1'
-local allowedFailuresRaw = redis.call('HGET', KEYS[1], 'allowedFailures')
-local allowedFailures = allowedFailuresRaw and tonumber(allowedFailuresRaw) or nil
-local status = redis.call('HGET', KEYS[1], 'status') or 'waiting'
-local finishedAt = redis.call('HGET', KEYS[1], 'finishedAt') or ''
-
-local exceeded = isFailed and ((not allowFailures) or (allowedFailures ~= nil and failedJobs > allowedFailures))
-if exceeded and status ~= 'cancelled' then
-  status = 'cancelled'
-  finishedAt = nowStr
-  redis.call('HSET', KEYS[1], 'status', 'cancelled', 'cancelledAt', nowStr, 'finishedAt', nowStr, 'progress', '100')
+local allowedFailures = tonumber(redis.call('HGET', KEYS[1], 'allowedFailures') or '')
+if failed and (not allowFailures or (allowedFailures and failedJobs > allowedFailures)) then
+  redis.call('HSET', KEYS[1], 'status', 'cancelled', 'cancelledAt', ARGV[3], 'finishedAt', ARGV[3])
   redis.call('DEL', KEYS[3])
-elseif processedJobs >= totalJobs then
-  if status ~= 'cancelled' then
-    status = (failedJobs > 0 and not allowFailures) and 'failed' or 'completed'
-  end
-  if finishedAt == '' then
-    finishedAt = nowStr
-  end
-  redis.call('HSET', KEYS[1], 'status', status, 'finishedAt', finishedAt, 'progress', '100')
+  return { 1 }
+end
+if processedJobs >= totalJobs then
+  redis.call('HSET', KEYS[1], 'status', 'completed', 'finishedAt', ARGV[3])
   redis.call('DEL', KEYS[3])
-else
-  local pct = totalJobs > 0 and math.floor((processedJobs * 100) / totalJobs) or 100
-  if status == 'waiting' then
-    status = 'active'
-  end
-  redis.call('HSET', KEYS[1], 'status', status, 'progress', tostring(pct))
+  return { 1 }
 end
 
-local nextSpec = ''
-if status ~= 'cancelled' and finishedAt == '' then
-  local popped = redis.call('LPOP', KEYS[3])
-  if popped then
-    nextSpec = popped
-  end
+redis.call('HSET', KEYS[1], 'status', 'active')
+local index = processedJobs - 1
+local nextJob = redis.call('LINDEX', KEYS[3], index)
+if not nextJob then
+  return { 1 }
 end
+redis.call('SADD', KEYS[5], ARGV[4] .. ':' .. string.format('%d', index))
+return { 1, nextJob, index }
+`.trim(),
+  },
 
-return { 1, processedJobs, failedJobs, totalJobs, status, finishedAt, nextSpec }
+  /**
+   * Cancel a Bus.batch() that has not finished. Jobs that are held back are never added.
+   * KEYS[1] = batch hash
+   * KEYS[2] = list of the jobs that are held back
+   * ARGV[1] = now (ms)
+   * Returns: 1 if it was cancelled, 0 otherwise
+   */
+  busBatchCancel: {
+    name: 'busBatchCancel',
+    numberOfKeys: 2,
+    lua: `
+if redis.call('EXISTS', KEYS[1]) == 0 or redis.call('HEXISTS', KEYS[1], 'finishedAt') == 1 then
+  return 0
+end
+redis.call('HSET', KEYS[1], 'status', 'cancelled', 'cancelledAt', ARGV[1], 'finishedAt', ARGV[1])
+redis.call('DEL', KEYS[2])
+return 1
 `.trim(),
   },
 
