@@ -39,6 +39,8 @@ export type ScriptName =
   | 'leaderStepDown'
   | 'middlewareRateLimit'
   | 'batchClaim'
+  | 'batchFinish'
+  | 'batchHeartbeat'
   | 'dlqClearBatch'
   | 'dlqPushWithCap'
   | 'groupRemoveQueue'
@@ -1353,24 +1355,87 @@ return { 1, nextVal, math.max(0, redis.call('PTTL', KEYS[1])) }
   },
 
   /**
-   * Atomically claim a waiting batch so only one caller can process it.
+   * Claim a batch that is waiting, or whose process has not been heard of for a while.
    * KEYS[1] = batch hash key
    * ARGV[1] = now (ms)
-   * Returns: 1 if claimed, 0 if missing or already active/completed/failed
+   * ARGV[2] = token of the caller
+   * ARGV[3] = time (ms) without a heartbeat after which a process counts as dead
+   * Returns: 1 if claimed, 0 otherwise
    */
   batchClaim: {
     name: 'batchClaim',
     numberOfKeys: 1,
     lua: `
-if redis.call('EXISTS', KEYS[1]) == 0 then
-  return 0
-end
 local status = redis.call('HGET', KEYS[1], 'status')
-if status ~= 'waiting' then
+if status == 'active' then
+  local seen = tonumber(redis.call('HGET', KEYS[1], 'heartbeatAt') or redis.call('HGET', KEYS[1], 'processingAt')) or 0
+  if tonumber(ARGV[1]) - seen < tonumber(ARGV[3]) then
+    return 0
+  end
+elseif status ~= 'waiting' then
   return 0
 end
-redis.call('HSET', KEYS[1], 'status', 'active', 'processingAt', ARGV[1])
+redis.call('HSET', KEYS[1], 'status', 'active', 'processingAt', ARGV[1], 'heartbeatAt', ARGV[1], 'token', ARGV[2])
 return 1
+`.trim(),
+  },
+
+  /**
+   * Show that a claimed batch is being processed.
+   * KEYS[1] = batch hash key
+   * ARGV[1] = now (ms)
+   * ARGV[2] = token of the caller
+   * Returns: status of the batch, 'lost' if another process claimed it, 'gone' if it does not exist
+   */
+  batchHeartbeat: {
+    name: 'batchHeartbeat',
+    numberOfKeys: 1,
+    lua: `
+local status = redis.call('HGET', KEYS[1], 'status')
+if not status then
+  return 'gone'
+end
+if status == 'active' then
+  if redis.call('HGET', KEYS[1], 'token') ~= ARGV[2] then
+    return 'lost'
+  end
+  redis.call('HSET', KEYS[1], 'heartbeatAt', ARGV[1])
+end
+return status
+`.trim(),
+  },
+
+  /**
+   * End a batch, unless it has ended already.
+   * KEYS[1] = batch hash key
+   * ARGV[1] = new status
+   * ARGV[2] = now (ms)
+   * ARGV[3] = token of the process that claimed the batch, or '' for anyone
+   * ARGV[4] = error message, or ''
+   * Returns: status of the batch, 'lost' if another process claimed it, 'gone' if it does not exist
+   */
+  batchFinish: {
+    name: 'batchFinish',
+    numberOfKeys: 1,
+    lua: `
+local status = redis.call('HGET', KEYS[1], 'status')
+if not status then
+  return 'gone'
+end
+if status ~= 'waiting' and status ~= 'active' then
+  return status
+end
+if ARGV[3] ~= '' and redis.call('HGET', KEYS[1], 'token') ~= ARGV[3] then
+  return 'lost'
+end
+redis.call('HSET', KEYS[1], 'status', ARGV[1], 'finishedAt', ARGV[2])
+if ARGV[1] == 'completed' then
+  redis.call('HSET', KEYS[1], 'progress', '100')
+end
+if ARGV[4] ~= '' then
+  redis.call('HSET', KEYS[1], 'error', ARGV[4])
+end
+return ARGV[1]
 `.trim(),
   },
 

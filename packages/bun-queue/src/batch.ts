@@ -3,8 +3,10 @@ import type { Job } from './job'
 import type { Queue } from './queue'
 import type { Batch, BatchOptions, JobStatus } from './types'
 import { scriptLoader } from './commands'
+import { JobCancelledError } from './errors'
+import { afterFailure, untilAborted } from './job-execution'
 import { createLogger } from './logger'
-import { generateId, normalizeHash, toError } from './utils'
+import { backoffDelay, generateId, normalizeHash, toError } from './utils'
 
 export class BatchProcessor<T = any> {
   private readonly queue: Queue<T>
@@ -115,193 +117,164 @@ export class BatchProcessor<T = any> {
   }
 
   /**
-   * Atomically claim and process a batch (honoring `batchSize` chunking, `processTimeout`,
-   * cooperative `AbortSignal` cancellation, and preserving already-completed chunks on failure).
+   * Process a batch in chunks of `batchSize` jobs. A chunk whose handler fails is tried again as
+   * often as the `attempts` of the batch say (default: once in all), after its `backoff`. When it
+   * failed for good, so do the jobs that are left, while the chunks before it stay completed.
+   *
+   * Only one caller can process a batch at a time. If its process dies, the batch can be processed
+   * again once it has been silent for the `stalledThreshold` of the queue, from where it stopped.
    */
   async processBatch<R = any>(
     batchId: string,
     handler: (jobs: Job<T>[], signal?: AbortSignal) => Promise<R[]>,
   ): Promise<R[]> {
     await this.queue.ensureReady()
-    const batchKey = this.getBatchKey(batchId)
-    const now = Date.now()
-
+    const token = generateId()
     const claimed = Number(await scriptLoader.execCommand(
       this.redisClient,
       'batchClaim',
-      [batchKey],
-      [now.toString()],
+      [this.getBatchKey(batchId)],
+      [String(Date.now()), token, String(this.queue.stalledThreshold)],
     ))
-
-    if (claimed !== 1) {
-      const existing = await this.getBatch(batchId)
-      if (!existing) {
-        throw new Error(`Batch ${batchId} not found`)
-      }
-      throw new Error(`Batch ${batchId} cannot be processed from status "${existing.status}"`)
-    }
-
-    // Hydrate once (getBatch already loads ordered jobs — no duplicate hydration!)
     const batch = await this.getBatch(batchId)
-    const jobs = (batch?.jobs ?? []) as Job<T>[]
+    if (!batch) throw new Error(`Batch ${batchId} not found`)
+    if (claimed !== 1) throw new Error(`Batch ${batchId} cannot be processed from status "${batch.status}"`)
 
-    // Empty batch completes cleanly instead of staying stuck in 'active'
-    if (jobs.length === 0) {
-      const finishedAt = Date.now()
-      await this.redisClient.send('HSET', [
-        batchKey,
-        'status',
-        'completed',
-        'progress',
-        '100',
-        'finishedAt',
-        finishedAt.toString(),
-      ])
-      this.queue.events.emitBatchCompleted(batchId, [])
-      return []
-    }
-
-    const chunkSize = batch?.opts?.batchSize && batch.opts.batchSize > 0
-      ? Math.floor(batch.opts.batchSize)
-      : jobs.length
-    const timeoutMs = batch?.opts?.processTimeout && batch.opts.processTimeout > 0
-      ? batch.opts.processTimeout
-      : undefined
-
+    const { jobs, opts } = batch as Batch<T> & { jobs: Job<T>[] }
     const controller = new AbortController()
+    const { signal } = controller
     this.activeControllers.set(batchId, controller)
-    let cancelledReason: string | null = null
-    const completedJobIds = new Set<string>()
+    const heartbeat = this.startHeartbeat(batchId, token, controller)
+    const timeout = opts.processTimeout && opts.processTimeout > 0
+      ? setTimeout(() => controller.abort(new Error(`Batch ${batchId} timed out after ${opts.processTimeout}ms`)), opts.processTimeout)
+      : undefined
+    timeout?.unref()
 
-    const runHandler = async (): Promise<R[]> => {
-      const allResults: R[] = []
-      for (let i = 0; i < jobs.length; i += chunkSize) {
-        if (controller.signal.aborted) {
-          throw new Error(cancelledReason || `Batch ${batchId} cancelled`)
-        }
-        const chunk = jobs.slice(i, i + chunkSize)
-        const chunkResults = await handler(chunk, controller.signal)
-        if (controller.signal.aborted) {
-          throw new Error(cancelledReason || `Batch ${batchId} cancelled`)
-        }
-
-        const normalizedResults = Array.isArray(chunkResults) ? chunkResults : []
-        allResults.push(...normalizedResults)
-
-        // Immediately mark completed jobs in this chunk so partial failures preserve prior successes
-        for (let j = 0; j < chunk.length; j++) {
-          await chunk[j].moveToCompleted(normalizedResults[j] ?? null).catch(() => {})
-          completedJobIds.add(chunk[j].id)
-        }
-
-        const progress = Math.min(100, Math.round(((i + chunk.length) / jobs.length) * 100))
-        await this.setBatchProgress(batchId, progress)
-      }
-      return allResults
-    }
-
-    let results: R[]
-    let timeoutHandle: ReturnType<typeof setTimeout> | null = null
-
+    // Some are if a process died while processing the batch
+    const isDone = (job: Job<T>): boolean => job.finishedOn !== undefined
     try {
-      const abortPromise = new Promise<never>((_, reject) => {
-        const onAbort = () => {
-          const reason = controller.signal.reason instanceof Error
-            ? controller.signal.reason
-            : new Error(typeof controller.signal.reason === 'string' ? controller.signal.reason : (cancelledReason || `Batch ${batchId} cancelled`))
-          reject(reason)
+      const results: R[] = jobs.filter(isDone).map(job => job.returnvalue)
+      const rest = jobs.filter(job => !isDone(job))
+      const chunkSize = opts.batchSize && opts.batchSize > 0 ? Math.floor(opts.batchSize) : Math.max(1, rest.length)
+      for (let i = 0; i < rest.length; i += chunkSize) {
+        const chunk = rest.slice(i, i + chunkSize)
+        const returned = await this.runChunk(chunk, opts, handler, signal)
+        for (const [j, job] of chunk.entries()) {
+          await job.moveToCompleted(returned[j] ?? null)
+          await this.queue.onJobCompleted(job)
         }
-        if (controller.signal.aborted) {
-          onAbort()
-          return
-        }
-        controller.signal.addEventListener('abort', onAbort, { once: true })
-      })
-
-      if (timeoutMs !== undefined) {
-        timeoutHandle = setTimeout(() => {
-          cancelledReason = `Batch ${batchId} timed out after ${timeoutMs}ms`
-          controller.abort(new Error(cancelledReason))
-        }, timeoutMs)
-        if (typeof timeoutHandle.unref === 'function') timeoutHandle.unref()
+        results.push(...returned)
+        await this.setBatchProgress(batchId, Math.round((jobs.filter(isDone).length / jobs.length) * 100))
+        signal.throwIfAborted()
       }
 
-      results = await Promise.race([runHandler(), abortPromise])
+      const status = await this.finish(batchId, 'completed', token)
+      if (status !== 'completed') throw new Error(`Batch ${batchId} is ${status}`)
+      this.queue.events.emitBatchCompleted(batchId, results)
+      return results
     }
     catch (rawError) {
       const error = toError(rawError)
-      if (!controller.signal.aborted) {
-        controller.abort(error)
-      }
-      const finishedAt = Date.now()
-      const currentStatus = await this.redisClient.send('HGET', [batchKey, 'status'])
-      const terminalStatus = currentStatus === 'cancelled' ? 'cancelled' : 'failed'
+      const status = await this.finish(batchId, 'failed', token, error.message)
+      if (!signal.aborted) controller.abort(error)
+      // Another process has taken over the batch and its jobs
+      if (status === 'lost') throw error
 
-      await this.redisClient.send('HSET', [
-        batchKey,
-        'status',
-        terminalStatus,
-        'finishedAt',
-        finishedAt.toString(),
-        'error',
-        error.message,
-      ])
-
-      // Only fail jobs that did NOT already complete in an earlier successful chunk
+      const reason = status === 'cancelled' ? new JobCancelledError(error.message) : error
       for (const job of jobs) {
-        if (!completedJobIds.has(job.id)) {
-          await job.moveToFailed(error).catch(() => {})
-        }
+        if (!isDone(job)) await this.failJob(job, reason)
       }
-
       this.queue.events.emitBatchFailed(batchId, [error])
       throw error
     }
     finally {
-      if (timeoutHandle) clearTimeout(timeoutHandle)
-      if (this.activeControllers.get(batchId) === controller) {
-        this.activeControllers.delete(batchId)
+      clearInterval(heartbeat)
+      clearTimeout(timeout)
+      if (this.activeControllers.get(batchId) === controller) this.activeControllers.delete(batchId)
+    }
+  }
+
+  private async runChunk<R>(
+    chunk: Job<T>[],
+    opts: BatchOptions,
+    handler: (jobs: Job<T>[], signal?: AbortSignal) => Promise<R[]>,
+    signal: AbortSignal,
+  ): Promise<R[]> {
+    for (let attempt = 1; ; attempt++) {
+      try {
+        const returned = await untilAborted(signal, (async () => handler(chunk, signal))())
+        return Array.isArray(returned) ? returned : []
+      }
+      catch (rawError) {
+        const error = toError(rawError)
+        if (signal.aborted || (error as { isTerminal?: boolean }).isTerminal || attempt >= (opts.attempts ?? 1)) throw error
+        const delay = backoffDelay(opts.backoff, attempt)
+        this.logger.warn(`A chunk failed and will be tried again in ${delay}ms: ${error.message}`)
+        for (const job of chunk) {
+          job.attemptsMade = Number(await this.redisClient.send('HINCRBY', [this.queue.getJobKey(job.id), 'attemptsMade', '1']))
+          this.queue.events.emitJobRetried(job.id, job.attemptsMade)
+        }
+        await untilAborted(signal, Bun.sleep(delay))
       }
     }
+  }
 
-    const finishedAt = Date.now()
-    await this.redisClient.send('HSET', [
-      batchKey,
-      'status',
-      'completed',
-      'progress',
-      '100',
-      'finishedAt',
-      finishedAt.toString(),
-    ])
+  /** Fail a job of the batch for good, which includes dead-lettering. */
+  private async failJob(job: Job<T>, error: Error): Promise<void> {
+    try {
+      if (await job.moveToFailed(error)) await afterFailure(job, error, this.logger)
+    }
+    catch (err) {
+      this.logger.error(`Could not fail job ${job.id}: ${toError(err).message}`)
+    }
+  }
 
-    this.queue.events.emitBatchCompleted(batchId, results)
-    return results
+  /** Show that the batch is being processed, and stop when it was cancelled or taken over by another process. */
+  private startHeartbeat(batchId: string, token: string, controller: AbortController): ReturnType<typeof setInterval> {
+    const timer = setInterval(async () => {
+      try {
+        const status = await scriptLoader.execCommand(
+          this.redisClient,
+          'batchHeartbeat',
+          [this.getBatchKey(batchId)],
+          [String(Date.now()), token],
+        ) as string
+        if (status === 'active') return
+        const reason = status === 'cancelled' ? await this.redisClient.send('HGET', [this.getBatchKey(batchId), 'error']) : null
+        controller.abort(new Error(reason || `Batch ${batchId} is ${status}`))
+      }
+      catch (err) {
+        this.logger.warn(`Heartbeat of batch ${batchId} failed: ${toError(err).message}`)
+      }
+    }, Math.max(10, Math.floor(this.queue.stalledThreshold / 3)))
+    timer.unref()
+    return timer
   }
 
   /**
-   * Cancel a waiting or actively processing batch and abort its in-flight `AbortSignal`.
+   * End a batch that has not ended, as the holder of `token` or, without one, as anyone.
+   * Returns the status it has now, or 'lost' if another process holds it.
+   */
+  private async finish(batchId: string, status: 'completed' | 'failed' | 'cancelled', token = '', error = ''): Promise<string> {
+    return await scriptLoader.execCommand(
+      this.redisClient,
+      'batchFinish',
+      [this.getBatchKey(batchId)],
+      [status, String(Date.now()), token, error],
+    ) as string
+  }
+
+  /**
+   * Cancel a batch that has not ended. If it is being processed, in any process, its signal aborts.
    */
   async cancelBatch(batchId: string, reason = 'Batch cancelled'): Promise<boolean> {
-    const batchKey = this.getBatchKey(batchId)
-    const status = await this.redisClient.send('HGET', [batchKey, 'status'])
-    if (!status || status === 'completed' || status === 'failed' || status === 'cancelled') {
-      return false
-    }
+    const before = await this.redisClient.send('HGET', [this.getBatchKey(batchId), 'status'])
+    if (before !== 'waiting' && before !== 'active') return false
+    if (await this.finish(batchId, 'cancelled', '', reason) !== 'cancelled') return false
 
-    await this.redisClient.send('HSET', [
-      batchKey,
-      'status',
-      'cancelled',
-      'finishedAt',
-      Date.now().toString(),
-      'error',
-      reason,
-    ])
-
-    const controller = this.activeControllers.get(batchId)
-    if (controller && !controller.signal.aborted) {
-      controller.abort(new Error(reason))
+    this.activeControllers.get(batchId)?.abort(new Error(reason))
+    if (before === 'waiting') {
+      for (const job of await this.getBatchJobs(batchId)) await this.failJob(job, new JobCancelledError(reason))
     }
 
     this.logger.info(`Cancelled batch ${batchId}: ${reason}`)

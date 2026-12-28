@@ -878,14 +878,40 @@ export function executeBundledScriptSync(
     }
 
     case 'batchClaim': {
-      if (ops.exists(keys[0]) === 0) {
+      const [now, token, deadAfter] = args
+      const status = ops.hget(keys[0], 'status')
+      if (status === 'active') {
+        const seen = toFiniteNumber(ops.hget(keys[0], 'heartbeatAt') ?? ops.hget(keys[0], 'processingAt')) ?? 0
+        if (Number(now) - seen < Number(deadAfter)) return 0
+      }
+      else if (status !== 'waiting') {
         return 0
       }
-      if (ops.hget(keys[0], 'status') !== 'waiting') {
-        return 0
-      }
-      ops.hset(keys[0], 'status', 'active', 'processingAt', args[0])
+      ops.hset(keys[0], 'status', 'active', 'processingAt', now, 'heartbeatAt', now, 'token', token)
       return 1
+    }
+
+    case 'batchHeartbeat': {
+      const [now, token] = args
+      const status = ops.hget(keys[0], 'status')
+      if (status === null) return 'gone'
+      if (status === 'active') {
+        if (ops.hget(keys[0], 'token') !== token) return 'lost'
+        ops.hset(keys[0], 'heartbeatAt', now)
+      }
+      return status
+    }
+
+    case 'batchFinish': {
+      const [next, now, token, error] = args
+      const status = ops.hget(keys[0], 'status')
+      if (status === null) return 'gone'
+      if (status !== 'waiting' && status !== 'active') return status
+      if (token !== '' && ops.hget(keys[0], 'token') !== token) return 'lost'
+      ops.hset(keys[0], 'status', next, 'finishedAt', now)
+      if (next === 'completed') ops.hset(keys[0], 'progress', '100')
+      if (error !== '') ops.hset(keys[0], 'error', error)
+      return next
     }
 
     case 'dlqClearBatch': {

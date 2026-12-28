@@ -325,12 +325,16 @@ await batchProc.processBatch(
   batchId: string,
   handler: (jobs: Job<T>[], signal?: AbortSignal) => Promise<R[]>,
 ): Promise<R[]>
-await batchProc.cancelBatch(batchId: string): Promise<boolean>
+await batchProc.cancelBatch(batchId: string, reason?: string): Promise<boolean>
 await batchProc.getBatch(batchId: string): Promise<Batch<T> | null>
 await batchProc.getBatchJobs(batchId: string): Promise<Job<T>[]>
 await batchProc.setBatchProgress(batchId: string, progress: number): Promise<void>
 await batchProc.removeBatch(batchId: string): Promise<void>
 ```
+
+`BatchOptions` are the options of a job, plus `batchSize`, the number of jobs that the handler gets at once (default: all), and `processTimeout` for the whole batch in ms. With `attempts` and `backoff`, a chunk whose handler fails is tried again; by default it is not. When it fails for good, so do the jobs after it, which are dead-lettered if `deadLetter` is on. The chunks before it stay completed.
+
+If the process dies while it processes a batch, call `processBatch()` again after the `stalledThreshold` of the queue. It goes on with the jobs that are not done.
 
 ---
 
