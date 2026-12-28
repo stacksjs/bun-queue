@@ -1849,6 +1849,23 @@ export class Queue<T = any> {
     return job
   }
 
+  /**
+   * Retry every job that is failed at the moment, the oldest first. Jobs that fail again
+   * meanwhile stay failed. Returns the number of retried jobs.
+   */
+  async retryAllFailed(): Promise<number> {
+    await this.ensureReady()
+    const ids = await this.redisClient.send('LRANGE', [this.getKey('failed'), '0', '-1']) as string[]
+    ids.reverse()
+    let retried = 0
+    for (let i = 0; i < ids.length; i += 50) {
+      const jobs = await this.getJobsBatch(ids.slice(i, i + 50))
+      const results = await Promise.all(jobs.map(async job => await job?.retry() ?? false))
+      retried += results.filter(Boolean).length
+    }
+    return retried
+  }
+
   async getFailedJobClasses(): Promise<Array<{
     job: Job<any>
     jobClass: string

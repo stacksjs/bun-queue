@@ -3,6 +3,25 @@ import { FailedJobManager, QueueManager } from '../src'
 import { describeBackends, waitFor } from './backends'
 
 describeBackends('retryJob', ({ queue }) => {
+  it('retries every failed job, the oldest first', async () => {
+    const q = queue('retry-all')
+    const ran: number[] = []
+    let broken = true
+    q.process(1, async (job) => {
+      if (broken) throw new Error('nope')
+      ran.push(job.data)
+    })
+    const numbers = Array.from({ length: 60 }, (_, n) => n)
+    for (const n of numbers) await q.add(n, { attempts: 1 })
+    await waitFor(async () => (await q.getJobCounts()).failed === 60)
+
+    broken = false
+    expect(await q.retryAllFailed()).toBe(60)
+    await waitFor(() => ran.length === 60)
+    expect(ran).toEqual(numbers)
+    expect(await q.retryAllFailed()).toBe(0)
+  })
+
   it('leaves waiting, active and completed jobs alone', async () => {
     const q = queue('retry-guard')
     let runs = 0

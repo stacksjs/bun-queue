@@ -46,6 +46,7 @@ await queue.getJobCounts(): Promise<Record<JobStatus, number>>
 await queue.cancelJob(jobId: string, reason?: string): Promise<boolean>
 await queue.removeJob(jobId: string, options?: { unlessActive?: boolean }): Promise<boolean>
 await queue.retryJob(jobId: string, newArgs?: any[]): Promise<Job<T> | null> // null unless the job has failed
+await queue.retryAllFailed(): Promise<number> // how many were retried
 await queue.bulkRemove(jobIds: string[]): Promise<number>
 await queue.bulkPause(jobIds: string[]): Promise<number>
 await queue.bulkResume(jobIds: string[]): Promise<number>
