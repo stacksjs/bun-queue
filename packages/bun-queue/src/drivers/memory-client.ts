@@ -723,12 +723,7 @@ export class MemoryStore {
 
   hgetall(key: string): Record<string, string> {
     const map = this.readType<Map<string, string>>(key, 'hash')
-    if (!map) return {}
-    const out: Record<string, string> = {}
-    for (const [k, v] of map.entries()) {
-      out[k] = v
-    }
-    return out
+    return Object.fromEntries(map ?? [])
   }
 
   llen(key: string): number {
