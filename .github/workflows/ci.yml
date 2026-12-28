@@ -92,7 +92,7 @@ jobs:
           --health-timeout 3s
           --health-retries 10
       dragonfly:
-        image: docker.dragonflydb.io/dragonflydb/dragonfly:latest
+        image: docker.dragonflydb.io/dragonflydb/dragonfly:v2.2.1
         ports:
           - 6381:6379
         options: >-
@@ -223,7 +223,8 @@ jobs:
           REDIS_URL: redis://127.0.0.1:6379/0
 
   publish-commit:
-    needs: [lint, typecheck, test]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [lint, typecheck, test, compatibility]
     runs-on: ubuntu-latest
     timeout-minutes: 10
 
@@ -242,7 +243,6 @@ jobs:
         run: bun run build
 
       - name: Publish Commit
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         run: pantry publish:commit './packages/bun-queue' && pantry publish:commit './packages/devtools'
         env:
           PANTRY_TOKEN: ${{ secrets.PANTRY_TOKEN }}

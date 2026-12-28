@@ -3,7 +3,7 @@
   "type": "module",
   "version": "0.1.12",
   "engines": {
-    "bun": ">=1.2.0"
+    "bun": ">=1.2.23"
   },
   "description": "A Redis-backed job queue built for Bun.",
   "author": "Chris Breuer <chris@stacksjs.org>",

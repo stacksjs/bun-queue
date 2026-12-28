@@ -7,7 +7,7 @@ description: Install bun-queue and its dependencies.
 
 ## Requirements
 
-- [Bun](https://bun.sh) v1.2 or higher
+- [Bun](https://bun.sh) v1.2.23 or higher (v1.3.10 for the dashboard)
 - Redis, Dragonfly, or Valkey for distributed queues (optional — `memory` and `database` SQLite drivers require no external server)
 
 ## Install the Package
