@@ -158,3 +158,51 @@ export function resetConfig(): QueueConfig {
   })
   return config
 }
+
+const SERVERS = ['redis', 'dragonfly', 'valkey'] as const
+
+function definedEntries<T extends object>(value: T | undefined): Partial<T> {
+  return Object.fromEntries(Object.entries(value ?? {}).filter(([, v]) => v !== undefined)) as Partial<T>
+}
+
+/**
+ * Complete the options of a queue with the active configuration. Options win over it, setting by
+ * setting, but the place where the data is belongs together: a queue with its own server, file or
+ * store uses nothing of the configured one.
+ */
+export function withGlobalConfig(options: QueueConfig = {}): QueueConfig {
+  const own = definedEntries(options) as QueueConfig
+  const base: QueueConfig = { ...config }
+
+  if (SERVERS.some(server => own[server]?.url || own[server]?.client)) {
+    for (const server of SERVERS) delete base[server]
+    delete base.driver
+  }
+  if (own.database?.path !== undefined || own.database?.db) {
+    base.database = { table: base.database?.table }
+  }
+
+  const merged: QueueConfig = { ...base, ...own }
+  for (const key of ['metrics', 'cleanup', 'hooks', 'defaultDeadLetterOptions'] as const) {
+    if (base[key] && own[key]) Object.assign(merged, { [key]: { ...base[key], ...definedEntries<object>(own[key]) } })
+  }
+  for (const server of SERVERS) {
+    if (base[server] || own[server]) merged[server] = { ...base[server], ...definedEntries(own[server]) }
+  }
+  if (base.database || own.database) {
+    merged.database = {
+      ...base.database,
+      ...definedEntries(own.database),
+      table: own.database?.table ?? own.table ?? base.database?.table ?? base.table,
+    }
+  }
+  if (base.horizontalScaling && own.horizontalScaling) {
+    merged.horizontalScaling = {
+      ...base.horizontalScaling,
+      ...definedEntries(own.horizontalScaling),
+      leaderElection: { ...base.horizontalScaling.leaderElection, ...definedEntries(own.horizontalScaling.leaderElection) },
+      workCoordination: { ...base.horizontalScaling.workCoordination, ...definedEntries(own.horizontalScaling.workCoordination) },
+    }
+  }
+  return merged
+}

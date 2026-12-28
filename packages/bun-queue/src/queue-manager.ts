@@ -1,7 +1,7 @@
-import type { QueueConnectionConfig, QueueManagerConfig } from './types'
+import type { QueueConnectionConfig, QueueDriverName, QueueManagerConfig } from './types'
 import { RedisClient } from 'bun'
 import { Database } from 'bun:sqlite'
-import { config as globalConfig } from './config'
+import { config as globalConfig, withGlobalConfig } from './config'
 import { MemoryStore } from './drivers/memory-client'
 import { createLogger } from './logger'
 import { Queue } from './queue'
@@ -15,53 +15,16 @@ export interface QueueConnection {
   close: () => Promise<void>
 }
 
+/** One connection per driver. Each takes its settings from the global configuration. */
 function createDefaultManagerConfig(): QueueManagerConfig {
-  const sharedDefaults = {
-    prefix: globalConfig.prefix || 'queue',
-    logLevel: globalConfig.logLevel,
-    clusterHashTags: globalConfig.clusterHashTags,
-    metrics: globalConfig.metrics ? { ...globalConfig.metrics } : undefined,
-    cleanup: globalConfig.cleanup ? { ...globalConfig.cleanup } : undefined,
-    stalledThreshold: globalConfig.stalledThreshold,
-    stalledJobCheckInterval: globalConfig.stalledJobCheckInterval,
-    maxStalledJobRetries: globalConfig.maxStalledJobRetries,
+  const connections: Record<QueueDriverName, QueueConnectionConfig> = {
+    redis: { driver: 'redis' },
+    dragonfly: { driver: 'dragonfly' },
+    valkey: { driver: 'valkey' },
+    memory: { driver: 'memory' },
+    database: { driver: 'database', table: globalConfig.database?.table ?? globalConfig.table ?? 'bun_queue_kv' },
   }
-  return {
-    default: globalConfig.driver || 'redis',
-    connections: {
-      redis: {
-        driver: 'redis',
-        redis: {
-          url: resolveRedisUrl({ driver: 'redis', redis: globalConfig.redis }),
-        },
-        ...sharedDefaults,
-      },
-      dragonfly: {
-        driver: 'dragonfly',
-        dragonfly: {
-          url: resolveRedisUrl({ driver: 'dragonfly', dragonfly: globalConfig.dragonfly }),
-        },
-        ...sharedDefaults,
-      },
-      valkey: {
-        driver: 'valkey',
-        valkey: {
-          url: resolveRedisUrl({ driver: 'valkey', valkey: globalConfig.valkey }),
-        },
-        ...sharedDefaults,
-      },
-      memory: {
-        driver: 'memory',
-        ...sharedDefaults,
-      },
-      database: {
-        driver: 'database',
-        table: globalConfig.database?.table || globalConfig.table || 'bun_queue_kv',
-        database: globalConfig.database ? { ...globalConfig.database } : undefined,
-        ...sharedDefaults,
-      },
-    },
-  }
+  return { default: globalConfig.driver || 'redis', connections }
 }
 
 export class QueueManager {
@@ -81,8 +44,9 @@ export class QueueManager {
       batching: config?.batching,
     }
     const defaultConn = this.config.connections?.[this.config.default || 'redis']
-    if (defaultConn?.logLevel) {
-      this.logger.setLevel(defaultConn.logLevel)
+    const logLevel = defaultConn?.logLevel ?? globalConfig.logLevel
+    if (logLevel) {
+      this.logger.setLevel(logLevel)
     }
   }
 
@@ -110,7 +74,10 @@ export class QueueManager {
     return connection
   }
 
-  private createConnection(name: string, rawConfig: QueueConnectionConfig): QueueConnection {
+  private createConnection(name: string, options: QueueConnectionConfig): QueueConnection {
+    const rawConfig = withGlobalConfig(options) as QueueConnectionConfig
+    // `mergeOptions()` adds the global ones when a job is added
+    rawConfig.defaultJobOptions = options.defaultJobOptions
     const queues = new Map<string, Queue<any>>()
     let sharedDb: Database | null = null
     let sharedRedisClient: RedisClient | null = null
@@ -272,6 +239,20 @@ export class QueueManager {
 
 let globalQueueManager: QueueManager | null = null
 
+/**
+ * A manager for a worker that was given its own configuration. Jobs that it runs dispatch others
+ * through the global manager, so this becomes that one unless the application has set one up.
+ */
+export function createWorkerManager(config: QueueManagerConfig): QueueManager {
+  const manager = new QueueManager(config)
+  globalQueueManager ??= manager
+  return manager
+}
+
+/**
+ * The manager that `dispatch()` and the job helpers use. With a configuration, it is replaced and
+ * the connections of the previous one are closed.
+ */
 export function getQueueManager(config?: QueueManagerConfig): QueueManager {
   if (!globalQueueManager) {
     globalQueueManager = new QueueManager(config)

@@ -1,5 +1,6 @@
 import type { RedisClient } from 'bun'
 import type { MemoryStore } from './drivers/memory-client'
+import type { Job } from './job'
 import type { Queue } from './queue'
 
 export type LogLevel = 'debug' | 'info' | 'warn' | 'error' | 'silent'
@@ -117,6 +118,10 @@ export interface QueueConfig {
    * one threshold of its last heartbeat.
    */
   stalledThreshold?: number
+  /**
+   * Provide a lock through `getLock()` and use it in `processJobWithLock()`. Default true. Workers
+   * don't need it: a job is only ever handed to one of them at a time.
+   */
   distributedLock?: boolean
   defaultDeadLetterOptions?: DeadLetterQueueOptions
   /** Maximum number of pending jobs (waiting + prioritized + delayed) before applying `overflowPolicy`. */
@@ -253,7 +258,8 @@ export interface RateLimiter {
   keyPrefix?: string | ((_data: any) => string)
 }
 
-export interface Job<T = any> {
+/** The plain data of a job. */
+export interface JobRecord<T = any> {
   id: string
   name: string
   data: T

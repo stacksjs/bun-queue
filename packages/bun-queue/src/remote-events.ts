@@ -1,6 +1,6 @@
 import type { QueueConfig, QueueEvents } from './types'
 import { RedisClient } from 'bun'
-import { config as globalConfig } from './config'
+import { withGlobalConfig } from './config'
 import { JobEvents } from './events'
 import { createLogger } from './logger'
 import { queueKeyPrefix, resolveRedisUrl, toError } from './utils'
@@ -54,8 +54,8 @@ export class RemoteQueueEvents extends JobEvents {
   private closed = false
 
   constructor(queueName: string, options: QueueConfig = {}) {
-    super(queueName, options.logLevel ?? globalConfig.logLevel)
-    const driver = options.driver ?? globalConfig.driver
+    const { driver, logLevel } = withGlobalConfig(options)
+    super(queueName, logLevel)
     if (driver === 'memory' || driver === 'database') {
       throw new Error(`The ${driver} driver cannot send events to other processes; use queue.events instead`)
     }

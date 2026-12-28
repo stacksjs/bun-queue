@@ -8,7 +8,7 @@ import type { DeadLetterQueueOptions, JobOptions, JobStatus, LogLevel, QueueConf
 import type { InstanceInfo } from './work-coordinator'
 import { CleanupService } from './cleanup'
 import { scriptLoader } from './commands'
-import { config } from './config'
+import { withGlobalConfig } from './config'
 import { CronScheduler } from './cron-scheduler'
 import { DeadLetterQueue } from './dead-letter-queue'
 import { DistributedLock } from './distributed-lock'
@@ -158,26 +158,28 @@ export class Queue<T = any> {
   private jobProcessor: JobProcessor
   private _horizontalScalingInterval: ReturnType<typeof setInterval> | null = null
 
-  constructor(name: string, options?: QueueConfig) {
+  constructor(name: string, queueOptions?: QueueConfig) {
+    const options = withGlobalConfig(queueOptions)
     this.name = name
-    this.prefix = options?.prefix ?? config.prefix ?? 'queue'
+    this.prefix = options.prefix ?? 'queue'
     this.ownsRedisClient = !hasExternalClient(options)
     this.redisClient = getRedisClient(options)
     this.keyPrefix = queueKeyPrefix(name, options)
-    this.logLevel = options?.logLevel ?? config.logLevel ?? 'info'
+    this.logLevel = options.logLevel ?? 'info'
     this.events = new JobEvents(name, this.logLevel)
     const canPublish = !(this.redisClient instanceof MemoryRedisClient || this.redisClient instanceof DatabaseRedisClient)
-    if (canPublish && (options?.publishEvents ?? config.publishEvents ?? true)) {
+    if (canPublish && (options.publishEvents ?? true)) {
       this.events.publisher = (event, args) => this.publishEvent(event, args)
     }
-    this.defaultJobOptions = options?.defaultJobOptions
-    this.cleanupConfig = options?.cleanup ?? config.cleanup
-    this.maxQueueSize = options?.maxQueueSize && Number.isFinite(options.maxQueueSize) && options.maxQueueSize > 0
+    // `mergeOptions()` adds the global ones when a job is added
+    this.defaultJobOptions = queueOptions?.defaultJobOptions
+    this.cleanupConfig = options.cleanup
+    this.maxQueueSize = options.maxQueueSize && Number.isFinite(options.maxQueueSize) && options.maxQueueSize > 0
       ? Math.floor(options.maxQueueSize)
       : 0
-    this.overflowPolicy = options?.overflowPolicy ?? 'reject'
-    this.hooks = options?.hooks
-    this.instanceId = options?.horizontalScaling?.instanceId || generateId()
+    this.overflowPolicy = options.overflowPolicy ?? 'reject'
+    this.hooks = options.hooks
+    this.instanceId = options.horizontalScaling?.instanceId || generateId()
 
     this.logger.setLevel(this.logLevel)
 
@@ -186,32 +188,32 @@ export class Queue<T = any> {
     })
 
     this.history = new MetricsHistory(this)
-    this.recordsHistory = options?.metrics?.persistToRedis ?? config.metrics?.persistToRedis ?? true
+    this.recordsHistory = options.metrics?.persistToRedis ?? true
 
     // Initialize metrics only when explicitly enabled (respecting `enabled: false`)
-    const metricsEnabled = options?.metrics?.enabled ?? config.metrics?.enabled ?? false
+    const metricsEnabled = options.metrics?.enabled ?? false
     if (metricsEnabled) {
-      const collectInterval = options?.metrics?.collectInterval ?? config.metrics?.collectInterval ?? 30000
+      const collectInterval = options.metrics?.collectInterval ?? 30000
       this.metrics = new Metrics(this, collectInterval)
       this.logger.debug(`Metrics enabled for queue ${name}`)
     }
 
     // Initialize stalled job checker (respecting `0` to disable)
-    const stalledJobCheckInterval = options?.stalledJobCheckInterval ?? config.stalledJobCheckInterval
-    const maxStalledJobRetries = options?.maxStalledJobRetries ?? config.maxStalledJobRetries ?? 3
-    this.stalledThreshold = options?.stalledThreshold ?? config.stalledThreshold ?? 30000
+    const stalledJobCheckInterval = options.stalledJobCheckInterval
+    const maxStalledJobRetries = options.maxStalledJobRetries ?? 3
+    this.stalledThreshold = options.stalledThreshold ?? 30000
 
     if (stalledJobCheckInterval && stalledJobCheckInterval > 0) {
       this.stalledChecker = new StalledJobChecker(this, stalledJobCheckInterval, maxStalledJobRetries, this.logLevel)
     }
 
-    if (options?.limiter) {
+    if (options.limiter) {
       this.limiter = new RateLimiter(this, options.limiter)
       this.logger.debug(`Rate limiter configured for queue ${name}`)
     }
 
     // Scope distributed lock prefix to this queue so custom jobIds never collide across queues
-    if (options?.distributedLock !== false) {
+    if (options.distributedLock !== false) {
       this.lock = new DistributedLock(this.redisClient, `${this.keyPrefix}:lock`)
       this.logger.debug(`Distributed lock system initialized for queue ${name}`)
     }
@@ -219,13 +221,13 @@ export class Queue<T = any> {
     this.cronScheduler = new CronScheduler(this)
     this.logger.debug(`Cron scheduler initialized for queue ${name}`)
 
-    this.defaultDeadLetterOptions = options?.defaultDeadLetterOptions
-    if (options?.defaultDeadLetterOptions?.enabled) {
+    this.defaultDeadLetterOptions = options.defaultDeadLetterOptions
+    if (options.defaultDeadLetterOptions?.enabled) {
       this.deadLetterQueue = new DeadLetterQueue<T>(this, options.defaultDeadLetterOptions)
       this.logger.debug(`Dead letter queue initialized for queue ${name}`)
     }
 
-    if (options?.horizontalScaling?.enabled) {
+    if (options.horizontalScaling?.enabled) {
       this.horizontalScalingEnabled = true
       this.initializeHorizontalScaling(options)
     }

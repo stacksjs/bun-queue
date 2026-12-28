@@ -18,10 +18,10 @@ await using queue = new Queue<{ email: string }>('emails', {
   maxQueueSize: 50_000,
   overflowPolicy: 'reject', // 'reject' | 'dropOldest'
   hooks: {
-    onBeforeAdd: (_data, _opts) => {},
-    onBeforeProcess: (job) => { /* start OTel span using job.traceparent */ },
-    onAfterProcess: (job, _result, _durationMs) => {},
-    onError: (job, _error) => {},
+    onBeforeAdd: ({ data, options }) => {},
+    onBeforeProcess: ({ job, trace }) => { /* start OTel span using trace?.traceparent */ },
+    onAfterProcess: ({ job, result, durationMs }) => {},
+    onError: ({ job, error, durationMs }) => {},
   },
 })
 ```
@@ -414,7 +414,7 @@ await lock.acquireWithFence(resource: string, options?: LockOptions): Promise<Fe
 await lock.release(resource: string, token: string): Promise<boolean>
 await lock.isLocked(resource: string): Promise<boolean>
 await lock.extend(resource: string, token: string, duration: number): Promise<boolean>
-await lock.withLock(resource: string, fn: () => Promise<T>, options?: LockOptions): Promise<T>
+await lock.withLock(resource: string, fn: (signal: AbortSignal) => Promise<T>, options?: LockOptions): Promise<T>
 ```
 
 ### LockOptions
@@ -422,7 +422,13 @@ await lock.withLock(resource: string, fn: () => Promise<T>, options?: LockOption
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
 | `duration` | `number` | `30000` | Lock duration (ms) |
-| `autoExtend` | `boolean` | `false` | Auto-extend while held |
+| `autoExtend` | `boolean` | `true` | Extend the lock for as long as it is held |
+| `extendInterval` | `number` | `duration / 3` | How often to extend it (ms) |
+| `retries` | `number` | `0` | How often to try again if someone else holds the lock |
+| `retryDelay` | `number` | `100` | Time between tries (ms), plus some jitter |
+| `onLockLost` | `(resource, token) => void` | | Called when the lock turns out to be lost |
+
+The signal that `withLock()` passes on is aborted with a `LockLostError` when the lock is lost.
 | `extendInterval` | `number` | — | Extension interval (ms) |
 | `retries` | `number` | `0` | Acquire retries |
 | `retryDelay` | `number` | `100` | Delay between retries (ms) |

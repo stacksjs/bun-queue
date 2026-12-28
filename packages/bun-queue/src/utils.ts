@@ -1,58 +1,39 @@
-import type { BackoffOptions, JobOptions, QueueConfig } from './types'
+import type { BackoffOptions, JobOptions, QueueConfig, QueueDriverName } from './types'
 import { RedisClient } from 'bun'
 import process from 'node:process'
-import { config } from './config'
+import { config, withGlobalConfig } from './config'
 import { DatabaseRedisClient, MemoryRedisClient } from './drivers'
 
 const MAX_BACKOFF_MS = 24 * 60 * 60 * 1000 * 30 // 30 days cap to prevent overflow to Infinity
 
+/** The servers that a driver can use, in order of preference. */
+function serversOf(driver: QueueDriverName | undefined): Array<'redis' | 'dragonfly' | 'valkey'> {
+  switch (driver) {
+    case 'redis': return ['redis']
+    case 'valkey': return ['valkey', 'redis']
+    case 'dragonfly': return ['dragonfly', 'redis']
+    case 'memory':
+    case 'database': return []
+    default: return ['dragonfly', 'valkey', 'redis']
+  }
+}
+
 /**
- * Resolves the connection URL for Redis / Dragonfly / Valkey drivers.
- * When `driver` is explicitly specified on `queueConfig`, that driver's URL
- * and environment variable take priority before falling back to the generic
- * dragonfly > valkey > redis precedence.
+ * Resolves the connection URL for Redis / Dragonfly / Valkey drivers from the options, the global
+ * configuration and the environment.
+ *
+ * With a `driver`, the URL and the environment variable of that driver come before those of Redis.
+ * Without one, the first configured URL of Dragonfly, Valkey and Redis is used.
  */
 export function resolveRedisUrl(queueConfig?: QueueConfig): string {
-  const cfg = queueConfig || config
-  const driver = cfg.driver
-
-  if (driver === 'redis') {
-    return (
-      cfg.redis?.url
-      || process.env.REDIS_URL
-      || 'redis://localhost:6379'
-    )
-  }
-
-  if (driver === 'valkey') {
-    return (
-      cfg.valkey?.url
-      || process.env.VALKEY_URL
-      || cfg.redis?.url
-      || process.env.REDIS_URL
-      || 'redis://localhost:6379'
-    )
-  }
-
-  if (driver === 'dragonfly') {
-    return (
-      cfg.dragonfly?.url
-      || process.env.DRAGONFLY_URL
-      || cfg.redis?.url
-      || process.env.REDIS_URL
-      || 'redis://localhost:6379'
-    )
-  }
-
-  return (
-    cfg.dragonfly?.url
-    || cfg.valkey?.url
-    || cfg.redis?.url
-    || process.env.DRAGONFLY_URL
-    || process.env.VALKEY_URL
-    || process.env.REDIS_URL
-    || 'redis://localhost:6379'
-  )
+  const cfg = withGlobalConfig(queueConfig)
+  const servers = serversOf(cfg.driver)
+  const configured = servers.map(server => cfg[server]?.url)
+  const environment = servers.map(server => process.env[`${server.toUpperCase()}_URL`])
+  const candidates = cfg.driver
+    ? servers.flatMap((_, i) => [configured[i], environment[i]])
+    : [...configured, ...environment]
+  return candidates.find(Boolean) ?? 'redis://localhost:6379'
 }
 
 /** The start of every key a queue stores. */
@@ -62,12 +43,15 @@ export function queueKeyPrefix(name: string, options?: Pick<QueueConfig, 'prefix
   return useHashTags ? `${prefix}:{${name}}` : `${prefix}:${name}`
 }
 
+function findExternalClient(cfg: QueueConfig): RedisClient | undefined {
+  return serversOf(cfg.driver).map(server => cfg[server]?.client).find(Boolean)
+}
+
 /**
  * Checks whether the config supplies a caller-owned client instance.
  */
 export function hasExternalClient(queueConfig?: QueueConfig): boolean {
-  const cfg = queueConfig || config
-  return Boolean(cfg.dragonfly?.client || cfg.valkey?.client || cfg.redis?.client)
+  return Boolean(findExternalClient(withGlobalConfig(queueConfig)))
 }
 
 /**
@@ -75,27 +59,18 @@ export function hasExternalClient(queueConfig?: QueueConfig): boolean {
  * from the config or creates a new one.
  */
 export function getRedisClient(queueConfig?: QueueConfig): RedisClient {
-  const cfg = queueConfig || config
-  const driver = cfg.driver ?? config.driver
+  const cfg = withGlobalConfig(queueConfig)
 
-  if (driver === 'memory') {
+  if (cfg.driver === 'memory') {
     return new MemoryRedisClient(cfg.memory?.store) as unknown as RedisClient
   }
 
-  if (driver === 'database') {
-    return new DatabaseRedisClient({
-      path: cfg.database?.path ?? config.database?.path,
-      table: cfg.database?.table || cfg.table || config.database?.table,
-      db: cfg.database?.db ?? config.database?.db,
-    }) as unknown as RedisClient
+  if (cfg.driver === 'database') {
+    const { path, table, db } = cfg.database ?? {}
+    return new DatabaseRedisClient({ path, table: table ?? cfg.table, db }) as unknown as RedisClient
   }
 
-  const existingClient = cfg.dragonfly?.client || cfg.valkey?.client || cfg.redis?.client
-  if (existingClient) {
-    return existingClient
-  }
-
-  return new RedisClient(resolveRedisUrl(cfg))
+  return findExternalClient(cfg) ?? new RedisClient(resolveRedisUrl(cfg))
 }
 
 /**

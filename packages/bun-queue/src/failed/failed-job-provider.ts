@@ -2,7 +2,7 @@ import type { RedisClient } from 'bun'
 import type { JobOptions, QueueConfig } from '../types'
 import { Database } from 'bun:sqlite'
 import { createLogger } from '../logger'
-import { generateId, getRedisClient, normalizeHash } from '../utils'
+import { generateId, getRedisClient, hasExternalClient, normalizeHash } from '../utils'
 
 export interface FailedJob {
   id: string
@@ -67,8 +67,9 @@ export class RedisFailedJobProvider implements FailedJobProvider {
       this.ownsClient = false
     }
     else {
-      this.client = getRedisClient(clientOrConfig as QueueConfig | undefined)
-      this.ownsClient = true
+      const options = clientOrConfig as QueueConfig | undefined
+      this.client = getRedisClient(options)
+      this.ownsClient = !hasExternalClient(options)
     }
   }
 
