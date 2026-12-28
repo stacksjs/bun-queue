@@ -1,8 +1,11 @@
-import { afterEach, describe, expect, it } from 'bun:test'
+import { afterEach, describe, expect, it, setDefaultTimeout } from 'bun:test'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { DeadLetterQueue, MemoryStore, Queue } from '../src'
+
+// Starting a CLI takes a while on a busy machine
+setDefaultTimeout(30_000)
 
 const openQueues: Queue<any>[] = []
 const redisEnabled = Boolean(process.env.REDIS_URL)

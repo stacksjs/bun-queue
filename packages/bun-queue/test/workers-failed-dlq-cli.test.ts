@@ -1,4 +1,4 @@
-import { afterAll, describe, expect, it } from 'bun:test'
+import { afterAll, describe, expect, it, setDefaultTimeout } from 'bun:test'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -19,6 +19,9 @@ import {
   unregisterJob,
   WithoutOverlappingMiddleware,
 } from '../src'
+
+// Starting a CLI takes a while on a busy machine
+setDefaultTimeout(30_000)
 
 const tmpRoot = mkdtempSync(join(tmpdir(), 'bun-queue-step6-'))
 

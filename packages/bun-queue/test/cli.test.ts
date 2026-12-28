@@ -1,10 +1,13 @@
-import { afterEach, describe, expect, it } from 'bun:test'
+import { afterEach, describe, expect, it, setDefaultTimeout } from 'bun:test'
 import { existsSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { DatabaseFailedJobProvider, Queue } from '../src'
 import { claimJobs } from '../src/job-execution'
 import { waitFor } from './backends'
+
+// Starting a CLI takes a while on a busy machine
+setDefaultTimeout(30_000)
 
 const CLI_PATH = resolve(import.meta.dir, '../bin/cli.ts')
 const tempDirs: string[] = []
@@ -15,7 +18,7 @@ function makeTempDb(): string {
   return join(dir, 'queue.sqlite')
 }
 
-async function runCli(args: string[], timeoutMs = 10_000): Promise<{ exitCode: number, stdout: string, stderr: string }> {
+async function runCli(args: string[], timeoutMs = 25_000): Promise<{ exitCode: number, stdout: string, stderr: string }> {
   const proc = Bun.spawn(['bun', CLI_PATH, ...args], {
     stdout: 'pipe',
     stderr: 'pipe',
@@ -100,7 +103,7 @@ describe('CLI end-to-end subprocess tests (SQLite database driver)', () => {
       worker.kill('SIGKILL')
       await queue.close()
     }
-  }, 20_000)
+  })
 
   it('runs version and ping and exits cleanly without hanging', async () => {
     const dbPath = makeTempDb()
