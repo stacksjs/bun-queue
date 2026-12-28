@@ -39,3 +39,7 @@ queue.process(5, async (job) => {
   return { sent: true }
 })
 ```
+
+## Upgrading a SQLite Database
+
+Versions after 0.1.12 store lists, hashes, sets and sorted sets in rows instead of one JSON value each, so that adding a job takes as long with 50,000 waiting as with none. A database of an older version is converted when it is first opened. Stop all processes that use the older version before that: it cannot read the new tables, and fails with an error once the old one is gone.
