@@ -34,6 +34,8 @@ const defaultConfig: Required<Pick<DashboardConfig, 'port' | 'host' | 'refreshIn
 }
 
 const VALID_JOB_STATUSES = new Set<string>(['all', 'waiting', 'active', 'completed', 'failed', 'delayed', 'paused'])
+const MAX_GRAPH_JOBS = 100
+const GRAPH_JOBS_PER_STATUS = 50
 const MINUTE = 60_000
 const HOUR = 60 * MINUTE
 const DAY = 24 * HOUR
@@ -70,7 +72,32 @@ export function resolveConfig(config: DashboardConfig): DashboardConfig & typeof
 // Queue Resolution — get all Queue instances from config
 // ---------------------------------------------------------------------------
 
+const queueIds = new WeakMap<object, string>()
+
+/**
+ * What the dashboard calls a queue: its name. Queues of the same name on several connections
+ * would be mistaken for each other, so all but the first get their prefix in front.
+ */
+export function getQueueId(queue: any): string {
+  return queueIds.get(queue) ?? String(queue.name)
+}
+
 export function getQueuesFromConfig(config: DashboardConfig): any[] {
+  const queues = collectQueues(config)
+  const taken = new Set<string>()
+  for (const queue of queues) {
+    const qualified = `${queue.prefix}:${queue.name}`
+    let id = [String(queue.name), qualified].find(candidate => !taken.has(candidate))
+    for (let n = 2; !id; n++) {
+      if (!taken.has(`${qualified}#${n}`)) id = `${qualified}#${n}`
+    }
+    taken.add(id)
+    queueIds.set(queue, id)
+  }
+  return queues
+}
+
+function collectQueues(config: DashboardConfig): any[] {
   if (config.queues !== undefined) {
     return config.queues
   }
@@ -109,7 +136,7 @@ export function getQueuesFromConfig(config: DashboardConfig): any[] {
 }
 
 function findQueue(config: DashboardConfig, queueName: string): any | undefined {
-  return getQueuesFromConfig(config).find((q: any) => String(q.name) === queueName)
+  return getQueuesFromConfig(config).find((q: any) => getQueueId(q) === queueName)
 }
 
 // ---------------------------------------------------------------------------
@@ -167,23 +194,12 @@ function validateIdentifier(value: string, label: string): void {
   }
 }
 
-async function isQueuePausedFlag(q: any, counts: Record<string, number>): Promise<boolean> {
-  if (typeof q.isPaused === 'function') {
-    try {
-      return Boolean(await q.isPaused())
-    }
-    catch {
-      // fall through
-    }
-  }
-  return (counts.paused || 0) > 0
-}
 
 async function hydrateJobsChunked(q: any, ids: string[]): Promise<any[]> {
   const results: any[] = []
   for (let i = 0; i < ids.length; i += HYDRATION_CHUNK_SIZE) {
     const chunk = ids.slice(i, i + HYDRATION_CHUNK_SIZE)
-    const hydrated = await Promise.all(chunk.map((id: string) => q.getJob(id).catch(() => null)))
+    const hydrated = await Promise.all(chunk.map((id: string) => q.getJob(id)))
     for (const job of hydrated) {
       if (job) results.push(job)
     }
@@ -225,9 +241,7 @@ function mapJobToJobData(job: any, queueName: string, knownStatus?: string, incl
     name: String(job.name || queueName),
     queue: queueName,
     status,
-    data: includeData
-      ? (job.data !== null && typeof job.data === 'object' ? job.data : { value: job.data })
-      : {},
+    data: includeData ? job.data : undefined,
     result: includeData ? job.returnvalue : undefined,
     error: job.failedReason,
     attempts: Number(job.attemptsMade || 0),
@@ -283,11 +297,11 @@ export async function fetchQueues(config: DashboardConfig): Promise<Queue[]> {
   return Promise.all(queues.map(async (q: any): Promise<Queue> => {
     const counts = (await q.getJobCounts()) as Record<string, number>
     const total = sumJobCounts(counts)
-    const isPaused = await isQueuePausedFlag(q, counts)
+    const isPaused = Boolean(await q.isPaused())
 
     return {
-      id: String(q.name),
-      name: String(q.name),
+      id: getQueueId(q),
+      name: getQueueId(q),
       status: deriveQueueStatus(counts, isPaused),
       jobCount: total,
       pendingJobs: (counts.waiting || 0) + (counts.delayed || 0) + (counts.paused || 0),
@@ -343,11 +357,11 @@ export async function fetchQueueMetrics(config: DashboardConfig): Promise<QueueM
       q.getJobCounts() as Promise<Record<string, number>>,
       q.getMetricsHistory(RECENT),
     ])
-    const isPaused = await isQueuePausedFlag(q, counts)
+    const isPaused = Boolean(await q.isPaused())
     const recent = summarizeHistory(history, RECENT.range)
 
     return {
-      name: String(q.name),
+      name: getQueueId(q),
       waiting: counts.waiting || 0,
       active: counts.active || 0,
       completed: counts.completed || 0,
@@ -367,11 +381,11 @@ export async function fetchQueueById(config: DashboardConfig, id: string): Promi
 
   const counts = (await q.getJobCounts()) as Record<string, number>
   const total = sumJobCounts(counts)
-  const isPaused = await isQueuePausedFlag(q, counts)
+  const isPaused = Boolean(await q.isPaused())
 
   return {
-    id: String(q.name),
-    name: String(q.name),
+    id: getQueueId(q),
+    name: getQueueId(q),
     status: deriveQueueStatus(counts, isPaused),
     jobCount: total,
     pendingJobs: (counts.waiting || 0) + (counts.delayed || 0) + (counts.paused || 0),
@@ -393,7 +407,7 @@ export async function fetchJobsWithTotal(
 
   const queues = getQueuesFromConfig(config)
   const filtered = queueFilter
-    ? queues.filter((q: any) => String(q.name) === queueFilter)
+    ? queues.filter((q: any) => getQueueId(q) === queueFilter)
     : queues
 
   if (filtered.length === 0) {
@@ -414,7 +428,7 @@ export async function fetchJobsWithTotal(
     count: Number(counts[status]) || 0,
     load: async (start, end) => {
       const jobs = await q.getJobs(status, start, end)
-      return jobs.map((job: any) => mapJobToJobData(job, String(q.name), status, includeData))
+      return jobs.map((job: any) => mapJobToJobData(job, getQueueId(q), status, includeData))
     },
   })))
 
@@ -445,146 +459,97 @@ export async function fetchJobs(
   return jobs
 }
 
-export async function fetchJobById(config: DashboardConfig, id: string, queueName?: string): Promise<JobData | undefined> {
-  const queues = queueName
-    ? getQueuesFromConfig(config).filter((q: any) => String(q.name) === queueName)
-    : getQueuesFromConfig(config)
-
-  const results = await Promise.all(queues.map(async (q: any) => {
-    try {
-      const job = await q.getJob(id)
-      if (!job) return undefined
-      let knownStatus: string | undefined
-      if (typeof job.getState === 'function') {
-        const state = await job.getState().catch(() => null)
-        if (state && state !== 'unknown') {
-          knownStatus = state === 'dependency-wait' ? JobStatus.WAITING : state
-        }
-      }
-      return mapJobToJobData(job, String(q.name), knownStatus, true)
-    }
-    catch {
-      return undefined
-    }
-  }))
-
-  return results.find(Boolean)
+/**
+ * Find a job by id. A queue that cannot be read only matters if no other queue has the job:
+ * then the job may exist, which must not look like "not found".
+ */
+async function findJob(config: DashboardConfig, id: string, queueName?: string): Promise<{ q: any, job: any } | undefined> {
+  const queues = getQueuesFromConfig(config).filter((q: any) => !queueName || getQueueId(q) === queueName)
+  const results = await Promise.allSettled(queues.map(async (q: any) => ({ q, job: await q.getJob(id) })))
+  for (const result of results) {
+    if (result.status === 'fulfilled' && result.value.job) return result.value
+  }
+  const failure = results.find(result => result.status === 'rejected')
+  if (failure) throw failure.reason
+  return undefined
 }
 
-async function buildGroupSummary(
-  groupName: string,
-  client: any,
-  prefix: string,
-  queueMap: Map<string, any>,
-): Promise<JobGroup | null> {
-  const members = (await client.send('SMEMBERS', [`${prefix}:group:${groupName}`])) as string[]
-  const memberQueues = (members || []).map(name => queueMap.get(name)).filter(Boolean)
+async function getJobStatus(job: any): Promise<string> {
+  const state = await job.getState()
+  // "unknown" is a job that changed its state between two reads
+  return state === 'unknown' || state === 'dependency-wait' ? JobStatus.WAITING : state
+}
 
-  const countsList = await Promise.all(
-    memberQueues.map((q: any) => q.getJobCounts() as Promise<Record<string, number>>),
-  )
+async function describeJob({ q, job }: { q: any, job: any }): Promise<JobData> {
+  return mapJobToJobData(job, getQueueId(q), await getJobStatus(job), true)
+}
 
-  let activeJobs = 0
-  let waitingJobs = 0
-  let completedJobs = 0
-  let failedJobs = 0
-  for (const counts of countsList) {
-    activeJobs += counts.active || 0
-    waitingJobs += (counts.waiting || 0) + (counts.delayed || 0) + (counts.paused || 0)
-    completedJobs += counts.completed || 0
-    failedJobs += counts.failed || 0
+export async function fetchJobById(config: DashboardConfig, id: string, queueName?: string): Promise<JobData | undefined> {
+  const found = await findJob(config, id, queueName)
+  return found && describeJob(found)
+}
+
+/** The queues of each group. A group that several connections know has the queues of all of them. */
+async function findGroups(config: DashboardConfig): Promise<Map<string, any[]>> {
+  const stores: Array<{ client: any, prefix: string, queues: any[] }> = []
+  for (const q of getQueuesFromConfig(config)) {
+    const store = stores.find(({ client, prefix }) => client === q.redisClient && prefix === q.prefix)
+    if (store) store.queues.push(q)
+    else stores.push({ client: q.redisClient, prefix: q.prefix, queues: [q] })
   }
 
-  const nowIso = formatTimestamp(Date.now())
+  const groups = new Map<string, any[]>()
+  await Promise.all(stores.map(async ({ client, prefix, queues }) => {
+    const names: string[] = await client.send('SMEMBERS', [`${prefix}:groups`]) ?? []
+    await Promise.all(names.map(async (name) => {
+      const members: string[] = await client.send('SMEMBERS', [`${prefix}:group:${name}`]) ?? []
+      groups.set(name, [...groups.get(name) ?? [], ...queues.filter(q => members.includes(String(q.name)))])
+    }))
+  }))
+  return groups
+}
+
+async function summarizeGroup(name: string, queues: any[]): Promise<JobGroup> {
+  const counts: Array<Record<string, number>> = await Promise.all(queues.map(q => q.getJobCounts()))
+  const sum = (...statuses: string[]): number =>
+    counts.reduce((total, count) => total + statuses.reduce((n, status) => n + (count[status] || 0), 0), 0)
   return {
-    id: groupName,
-    name: groupName,
-    jobCount: activeJobs + waitingJobs + completedJobs + failedJobs,
-    activeJobs,
-    waitingJobs,
-    completedJobs,
-    failedJobs,
-    createdAt: nowIso,
-    updatedAt: nowIso,
+    id: name,
+    name,
+    jobCount: counts.reduce((total, count) => total + sumJobCounts(count), 0),
+    activeJobs: sum('active'),
+    waitingJobs: sum('waiting', 'delayed', 'paused'),
+    completedJobs: sum('completed'),
+    failedJobs: sum('failed'),
   }
 }
 
 export async function fetchJobGroups(config: DashboardConfig): Promise<JobGroup[]> {
-  const queues = getQueuesFromConfig(config)
-  if (queues.length === 0) return []
-
-  const firstQueue = queues[0]
-  const client = firstQueue.redisClient
-  const prefix = firstQueue.prefix || 'queue'
-
-  try {
-    const groupNames = (await client.send('SMEMBERS', [`${prefix}:groups`])) as string[]
-    if (!groupNames || groupNames.length === 0) return []
-
-    const queueMap = new Map<string, any>(queues.map((q: any) => [String(q.name), q]))
-    const summaries = await Promise.all(
-      groupNames.map(groupName => buildGroupSummary(groupName, client, prefix, queueMap)),
-    )
-    return summaries.filter((g): g is JobGroup => g !== null)
-  }
-  catch {
-    return []
-  }
+  const groups = [...await findGroups(config)].sort(([a], [b]) => a.localeCompare(b))
+  return Promise.all(groups.map(([name, queues]) => summarizeGroup(name, queues)))
 }
 
 export async function fetchJobGroupById(config: DashboardConfig, groupId: string): Promise<JobGroup | undefined> {
   validateIdentifier(groupId, 'group ID')
-  const queues = getQueuesFromConfig(config)
-  if (queues.length === 0) return undefined
-
-  const firstQueue = queues[0]
-  const client = firstQueue.redisClient
-  const prefix = firstQueue.prefix || 'queue'
-
-  try {
-    const isMember = await client.send('SISMEMBER', [`${prefix}:groups`, groupId])
-    if (Number(isMember) !== 1) return undefined
-
-    const queueMap = new Map<string, any>(queues.map((q: any) => [String(q.name), q]))
-    const summary = await buildGroupSummary(groupId, client, prefix, queueMap)
-    return summary ?? undefined
-  }
-  catch {
-    return undefined
-  }
+  const queues = (await findGroups(config)).get(groupId)
+  return queues && summarizeGroup(groupId, queues)
 }
 
 export async function fetchJobGroupJobs(config: DashboardConfig, groupId: string, options: JobQueryOptions = {}): Promise<JobData[]> {
   validateIdentifier(groupId, 'group ID')
-  const queues = getQueuesFromConfig(config)
-  if (queues.length === 0) return []
-
-  const firstQueue = queues[0]
-  const client = firstQueue.redisClient
-  const prefix = firstQueue.prefix || 'queue'
+  const queues = (await findGroups(config)).get(groupId) ?? []
   const limit = Math.min(options.limit ?? MAX_PAGE_LIMIT, MAX_PAGE_LIMIT)
   const offset = Math.max(0, options.offset ?? 0)
   const includeData = options.includeData !== false
 
-  try {
-    const members = (await client.send('SMEMBERS', [`${prefix}:group:${groupId}`])) as string[]
-    if (!members || members.length === 0) return []
-
-    const memberSet = new Set(members)
-    const groupQueues = queues.filter((q: any) => memberSet.has(String(q.name)))
-
-    const withCounts = await Promise.all(groupQueues.map(async (q: any) => ({ q, counts: await q.getJobCounts() })))
-    return loadPage(LISTED_STATUSES.flatMap(status => withCounts.map(({ q, counts }) => ({
-      count: Number(counts[status]) || 0,
-      load: async (start: number, end: number) => {
-        const jobs = await q.getJobs(status, start, end)
-        return jobs.map((job: any) => mapJobToJobData(job, String(q.name), status, includeData)) as JobData[]
-      },
-    }))), offset, limit)
-  }
-  catch {
-    return []
-  }
+  const withCounts = await Promise.all(queues.map(async (q: any) => ({ q, counts: await q.getJobCounts() })))
+  return loadPage(LISTED_STATUSES.flatMap(status => withCounts.map(({ q, counts }) => ({
+    count: Number(counts[status]) || 0,
+    load: async (start: number, end: number) => {
+      const jobs = await q.getJobs(status, start, end)
+      return jobs.map((job: any) => mapJobToJobData(job, getQueueId(q), status, includeData)) as JobData[]
+    },
+  }))), offset, limit)
 }
 
 async function parseBatchSummary(q: any, batchId: string): Promise<Batch | null> {
@@ -620,16 +585,11 @@ async function parseBatchSummary(q: any, batchId: string): Promise<Batch | null>
 export async function fetchBatches(config: DashboardConfig): Promise<Batch[]> {
   const queues = getQueuesFromConfig(config)
   const perQueue = await Promise.all(queues.map(async (q: any) => {
-    try {
-      const batchIds = (await q.redisClient.send('SMEMBERS', [`${q.keyPrefix}:batches`])) as string[]
-      if (!batchIds || batchIds.length === 0) return [] as Batch[]
+    const batchIds = (await q.redisClient.send('SMEMBERS', [`${q.keyPrefix}:batches`])) as string[]
+    if (!batchIds || batchIds.length === 0) return [] as Batch[]
 
-      const parsed = await Promise.all(batchIds.map(id => parseBatchSummary(q, id)))
-      return parsed.filter((b): b is Batch => b !== null)
-    }
-    catch {
-      return [] as Batch[]
-    }
+    const parsed = await Promise.all(batchIds.map(id => parseBatchSummary(q, id)))
+    return parsed.filter((b): b is Batch => b !== null)
   }))
 
   return perQueue.flat()
@@ -638,14 +598,7 @@ export async function fetchBatches(config: DashboardConfig): Promise<Batch[]> {
 export async function fetchBatchById(config: DashboardConfig, batchId: string): Promise<Batch | undefined> {
   validateIdentifier(batchId, 'batch ID')
   const queues = getQueuesFromConfig(config)
-  const results = await Promise.all(queues.map(async (q: any) => {
-    try {
-      return await parseBatchSummary(q, batchId)
-    }
-    catch {
-      return null
-    }
-  }))
+  const results = await Promise.all(queues.map((q: any) => parseBatchSummary(q, batchId)))
   return results.find((b): b is Batch => b !== null)
 }
 
@@ -657,19 +610,14 @@ export async function fetchBatchJobs(config: DashboardConfig, batchId: string, o
   const includeData = options.includeData !== false
 
   for (const q of queues) {
-    try {
-      const jobIds = (await q.redisClient.send('LRANGE', [
-        `${q.keyPrefix}:batch:${batchId}:jobs`,
-        String(offset),
-        String(offset + limit - 1),
-      ])) as string[]
-      if (jobIds && jobIds.length > 0) {
-        const hydrated = await hydrateJobsChunked(q, jobIds)
-        return hydrated.map((j: any) => mapJobToJobData(j, String(q.name), undefined, includeData))
-      }
-    }
-    catch {
-      // try next queue
+    const jobIds = (await q.redisClient.send('LRANGE', [
+      `${q.keyPrefix}:batch:${batchId}:jobs`,
+      String(offset),
+      String(offset + limit - 1),
+    ])) as string[]
+    if (jobIds && jobIds.length > 0) {
+      const hydrated = await hydrateJobsChunked(q, jobIds)
+      return hydrated.map((j: any) => mapJobToJobData(j, getQueueId(q), undefined, includeData))
     }
   }
   return []
@@ -718,7 +666,7 @@ export async function fetchMetrics(config: DashboardConfig, timeRange = '24h', q
     throw new InvalidRequestError(`Invalid timeRange "${timeRange}". Expected ${Object.keys(TIME_RANGES).join(', ')}`, 400)
   }
   const options = TIME_RANGES[timeRange]
-  const queues = getQueuesFromConfig(config).filter((q: any) => !queueFilter || String(q.name) === queueFilter)
+  const queues = getQueuesFromConfig(config).filter((q: any) => !queueFilter || getQueueId(q) === queueFilter)
   const points = mergeHistories(await Promise.all(queues.map(q => q.getMetricsHistory(options))), options)
   return {
     interval: options.interval,
@@ -734,27 +682,11 @@ export async function fetchMetrics(config: DashboardConfig, timeRange = '24h', q
 // Operational Actions (Queue, Job, Bulk, DLQ, Cron, Workers)
 // ---------------------------------------------------------------------------
 
-/** Retry a failed job. Throws a 409 `InvalidRequestError` when the job is not failed. */
+/** Retry a failed job. Throws a 409 `InvalidRequestError` if it is not failed. */
 export async function retryJobById(config: DashboardConfig, id: string, queueName?: string): Promise<boolean> {
-  const queues = queueName
-    ? getQueuesFromConfig(config).filter((q: any) => String(q.name) === queueName)
-    : getQueuesFromConfig(config)
-
-  // Parallel lookup across queues instead of sequential N-queue scan
-  const matches = await Promise.all(
-    queues.map(async (q: any) => {
-      try {
-        const job = await q.getJob(id)
-        return job ? q : null
-      }
-      catch {
-        return null
-      }
-    }),
-  )
-  const owner = matches.find(Boolean)
-  if (!owner) return false
-  if (!(await owner.retryJob(id))) {
+  const found = await findJob(config, id, queueName)
+  if (!found) return false
+  if (!(await found.q.retryJob(id))) {
     throw new InvalidRequestError(`Job ${id} is not failed, so it cannot be retried`, 409)
   }
   return true
@@ -762,24 +694,9 @@ export async function retryJobById(config: DashboardConfig, id: string, queueNam
 
 /** Delete a job. Throws a 409 `InvalidRequestError` while the job is running. */
 export async function deleteJobById(config: DashboardConfig, id: string, queueName?: string): Promise<boolean> {
-  const queues = queueName
-    ? getQueuesFromConfig(config).filter((q: any) => String(q.name) === queueName)
-    : getQueuesFromConfig(config)
-
-  const matches = await Promise.all(
-    queues.map(async (q: any) => {
-      try {
-        const job = await q.getJob(id)
-        return job ? q : null
-      }
-      catch {
-        return null
-      }
-    }),
-  )
-  const owner = matches.find(Boolean)
-  if (!owner) return false
-  if (!(await owner.removeJob(id, { unlessActive: true }))) {
+  const found = await findJob(config, id, queueName)
+  if (!found) return false
+  if (!(await found.q.removeJob(id, { unlessActive: true }))) {
     throw new InvalidRequestError(`Job ${id} is running, so it cannot be deleted`, 409)
   }
   return true
@@ -790,24 +707,10 @@ export async function fetchJobLogs(
   id: string,
   queueName?: string,
 ): Promise<{ id: string, queue: string, logs: string[] } | null> {
-  const queues = queueName
-    ? getQueuesFromConfig(config).filter((q: any) => String(q.name) === queueName)
-    : getQueuesFromConfig(config)
-
-  const matches = await Promise.all(
-    queues.map(async (q: any) => {
-      try {
-        const job = await q.getJob(id)
-        if (!job) return null
-        const logs = typeof job.getLogs === 'function' ? await job.getLogs() : []
-        return { id: String(job.id), queue: String(q.name), logs: Array.isArray(logs) ? logs.map(String) : [] }
-      }
-      catch {
-        return null
-      }
-    }),
-  )
-  return matches.find(Boolean) ?? null
+  const found = await findJob(config, id, queueName)
+  if (!found) return null
+  const logs = await found.job.getLogs()
+  return { id: String(found.job.id), queue: getQueueId(found.q), logs: logs.map(String) }
 }
 
 export async function updateJobData(
@@ -816,41 +719,10 @@ export async function updateJobData(
   data: unknown,
   queueName?: string,
 ): Promise<JobData | null> {
-  const queues = queueName
-    ? getQueuesFromConfig(config).filter((q: any) => String(q.name) === queueName)
-    : getQueuesFromConfig(config)
-
-  const matches = await Promise.all(
-    queues.map(async (q: any) => {
-      try {
-        const job = await q.getJob(id)
-        return job ? { q, job } : null
-      }
-      catch {
-        return null
-      }
-    }),
-  )
-  const found = matches.find(Boolean)
-  if (!found) return null
-
-  if (typeof found.job.updateData === 'function') {
-    const ok = await found.job.updateData(data)
-    if (!ok) return null
-  }
-  else if (typeof found.job.update === 'function') {
-    await found.job.update(data)
-  }
-  const refreshed = await found.q.getJob(id)
-  if (!refreshed) return null
-  let knownStatus: string | undefined
-  if (typeof refreshed.getState === 'function') {
-    const state = await refreshed.getState().catch(() => null)
-    if (state && state !== 'unknown') {
-      knownStatus = state === 'dependency-wait' ? JobStatus.WAITING : state
-    }
-  }
-  return mapJobToJobData(refreshed, String(found.q.name), knownStatus, true)
+  const found = await findJob(config, id, queueName)
+  if (!found || !(await found.job.updateData(data))) return null
+  const job = await found.q.getJob(id)
+  return job ? describeJob({ q: found.q, job }) : null
 }
 
 /** Retry many jobs. Jobs that exist but are not failed are reported as `skipped`. */
@@ -954,7 +826,7 @@ export async function cleanQueueById(
 export async function addJobToQueue(
   config: DashboardConfig,
   id: string,
-  payload: { name?: string, data: unknown, opts?: Record<string, any> },
+  payload: { data?: unknown, opts?: Record<string, any> },
 ): Promise<JobData | null> {
   const q = findQueue(config, id)
   if (!q) return null
@@ -968,8 +840,8 @@ export async function addJobToQueue(
     if (typeof payload.opts.jobId === 'string' && payload.opts.jobId.trim()) safeOpts.jobId = payload.opts.jobId.trim()
   }
 
-  const job = await q.add(payload.data ?? {}, safeOpts)
-  return mapJobToJobData(job, String(q.name), safeOpts.delay ? JobStatus.DELAYED : JobStatus.WAITING, true)
+  const job = await q.add(payload.data === undefined ? {} : payload.data, safeOpts)
+  return mapJobToJobData(job, getQueueId(q), safeOpts.delay ? JobStatus.DELAYED : JobStatus.WAITING, true)
 }
 
 export async function fetchDlqJobsWithTotal(
@@ -979,7 +851,7 @@ export async function fetchDlqJobsWithTotal(
   offset: number = 0,
 ): Promise<{ jobs: DlqJobData[], total: number }> {
   const queues = queueId
-    ? getQueuesFromConfig(config).filter((q: any) => String(q.name) === queueId)
+    ? getQueuesFromConfig(config).filter((q: any) => getQueueId(q) === queueId)
     : getQueuesFromConfig(config)
 
   if (queues.length === 0) {
@@ -993,7 +865,7 @@ export async function fetchDlqJobsWithTotal(
     id: String(job.id),
     queue: qName,
     name: String(job.name || qName),
-    data: job.data && typeof job.data === 'object' ? job.data : { value: job.data },
+    data: job.data,
     failedReason: job.failedReason,
     attemptsMade: Number(job.attemptsMade || 0),
     movedAt: formatTimestamp(job.finishedOn || job.timestamp),
@@ -1002,7 +874,7 @@ export async function fetchDlqJobsWithTotal(
 
   const sources = await Promise.all(queues.map(async (q: any): Promise<PageSource<DlqJobData>> => ({
     count: await q.getDeadLetterQueue().count(),
-    load: async (start, end) => (await q.getDeadLetterJobs(start, end)).map((job: any) => mapDlqJob(job, String(q.name))),
+    load: async (start, end) => (await q.getDeadLetterJobs(start, end)).map((job: any) => mapDlqJob(job, getQueueId(q))),
   })))
   return {
     jobs: await loadPage(sources, boundedOffset, boundedLimit),
@@ -1040,98 +912,34 @@ export async function clearDlq(config: DashboardConfig, queueId: string): Promis
   return true
 }
 
-function resolveQueueCronScheduler(q: any): any {
-  if (typeof q.getCronScheduler === 'function') {
-    return q.getCronScheduler()
-  }
-  return q.cronScheduler
-}
-
 export async function fetchCronSchedules(config: DashboardConfig): Promise<CronScheduleData[]> {
-  const queues = getQueuesFromConfig(config)
-  const perQueue = await Promise.all(queues.map(async (q: any) => {
-    try {
-      const scheduler = resolveQueueCronScheduler(q)
-      if (typeof scheduler?.listSchedules === 'function') {
-        const list = await scheduler.listSchedules()
-        return list.map((s: any): CronScheduleData => {
-          const nextRunTs = typeof s.nextRunAt === 'number' ? s.nextRunAt : s.nextRun
-          const runCount = typeof s.count === 'number'
-            ? s.count
-            : typeof s.runCount === 'number'
-              ? s.runCount
-              : undefined
-          return {
-            id: String(s.id),
-            queue: String(q.name),
-            cronExpression: String(s.cronExpression || (s.every ? `every ${s.every}ms` : '')),
-            every: typeof s.every === 'number' ? s.every : undefined,
-            timezone: s.timezone,
-            paused: Boolean(s.paused),
-            nextRun: nextRunTs ? formatTimestamp(nextRunTs) : undefined,
-            lastRun: s.lastRun ? formatTimestamp(s.lastRun) : undefined,
-            runCount,
-            limit: typeof s.limit === 'number' ? s.limit : undefined,
-          }
-        })
-      }
-      // Fallback: read directly from Redis cron set (reading real nextRunAt/count fields)
-      const ids = (await q.redisClient.send('SMEMBERS', [`${q.keyPrefix}:cron:schedules`])) as string[]
-      if (!ids || ids.length === 0) return [] as CronScheduleData[]
-      const items = await Promise.all(ids.map(async (id: string) => {
-        const raw = await q.redisClient.send('HGETALL', [`${q.keyPrefix}:cron:${id}`])
-        const data = normalizeHash(raw)
-        if (!data || (!data.cronExpression && !data.every)) return null
-        const rawNext = data.nextRunAt || data.nextRun
-        const rawCount = data.count || data.runCount
-        return {
-          id,
-          queue: String(q.name),
-          cronExpression: data.cronExpression || `every ${data.every}ms`,
-          every: data.every ? Number.parseInt(data.every, 10) : undefined,
-          timezone: data.timezone || undefined,
-          paused: data.paused === '1',
-          nextRun: rawNext ? formatTimestamp(Number.parseInt(rawNext, 10)) : undefined,
-          lastRun: data.lastRun ? formatTimestamp(Number.parseInt(data.lastRun, 10)) : undefined,
-          runCount: rawCount ? Number.parseInt(rawCount, 10) : undefined,
-          limit: data.limit ? Number.parseInt(data.limit, 10) : undefined,
-        } satisfies CronScheduleData
-      }))
-      return items.filter(Boolean) as CronScheduleData[]
-    }
-    catch {
-      return [] as CronScheduleData[]
-    }
+  const perQueue = await Promise.all(getQueuesFromConfig(config).map(async (q: any) => {
+    const schedules = await q.getCronScheduler().listSchedules()
+    return schedules.map((s: any): CronScheduleData => ({
+      id: String(s.id),
+      queue: getQueueId(q),
+      cronExpression: String(s.cronExpression || (s.every ? `every ${s.every}ms` : '')),
+      every: s.every,
+      timezone: s.timezone,
+      paused: Boolean(s.paused),
+      nextRun: s.nextRunAt ? formatTimestamp(s.nextRunAt) : undefined,
+      runCount: s.count,
+      limit: s.limit,
+    }))
   }))
-
   return perQueue.flat()
 }
 
 export async function deleteCronSchedule(config: DashboardConfig, queueId: string, scheduleId: string): Promise<boolean> {
-  const q = findQueue(config, queueId)
-  if (!q) return false
-  if (typeof q.unscheduleCron === 'function') {
-    return Boolean(await q.unscheduleCron(scheduleId))
-  }
-  const scheduler = resolveQueueCronScheduler(q)
-  if (typeof scheduler?.unschedule === 'function') {
-    return Boolean(await scheduler.unschedule(scheduleId))
-  }
-  return false
+  return Boolean(await findQueue(config, queueId)?.unscheduleCron(scheduleId))
 }
 
 export async function pauseCronSchedule(config: DashboardConfig, queueId: string, scheduleId: string): Promise<boolean> {
-  const q = findQueue(config, queueId)
-  const scheduler = q ? resolveQueueCronScheduler(q) : null
-  if (!scheduler || typeof scheduler.pauseSchedule !== 'function') return false
-  return Boolean(await scheduler.pauseSchedule(scheduleId))
+  return Boolean(await findQueue(config, queueId)?.getCronScheduler().pauseSchedule(scheduleId))
 }
 
 export async function resumeCronSchedule(config: DashboardConfig, queueId: string, scheduleId: string): Promise<boolean> {
-  const q = findQueue(config, queueId)
-  const scheduler = q ? resolveQueueCronScheduler(q) : null
-  if (!scheduler || typeof scheduler.resumeSchedule !== 'function') return false
-  return Boolean(await scheduler.resumeSchedule(scheduleId))
+  return Boolean(await findQueue(config, queueId)?.getCronScheduler().resumeSchedule(scheduleId))
 }
 
 export async function triggerCronSchedule(
@@ -1139,64 +947,55 @@ export async function triggerCronSchedule(
   queueId: string,
   scheduleId: string,
 ): Promise<{ triggered: boolean, queue: string, id: string, jobId: string } | null> {
-  const q = findQueue(config, queueId)
-  const scheduler = q ? resolveQueueCronScheduler(q) : null
-  if (!scheduler || typeof scheduler.triggerNow !== 'function') return null
-  const jobId = await scheduler.triggerNow(scheduleId)
-  if (!jobId) return null
-  return { triggered: true, queue: queueId, id: scheduleId, jobId }
+  const jobId = await findQueue(config, queueId)?.getCronScheduler().triggerNow(scheduleId)
+  return jobId ? { triggered: true, queue: queueId, id: scheduleId, jobId } : null
 }
 
 export async function fetchWorkersInfo(config: DashboardConfig): Promise<WorkerClusterInfo[]> {
   const queues = getQueuesFromConfig(config)
   return Promise.all(queues.map(async (q: any): Promise<WorkerClusterInfo> => {
-    try {
-      if (typeof q.getClusterInfo === 'function') {
-        const info = await q.getClusterInfo()
-        if (info && typeof info === 'object') {
-          // Support legacy/mock object shape `{ enabled, instances: [...] }`
-          if ('enabled' in info && typeof info.enabled === 'boolean') {
-            return {
-              queue: String(q.name),
-              enabled: Boolean(info.enabled),
-              instanceId: info.instanceId,
-              isLeader: info.isLeader,
-              leaderId: info.leaderId,
-              instanceCount: info.instanceCount,
-              instances: info.instances,
-            }
-          }
-          // Real Queue.getClusterInfo() shape: Record<string, InstanceInfo>
-          const entries = Object.values(info as Record<string, any>).filter(Boolean)
-          const instances = entries.map((inst: any) => ({
-            id: String(inst.id),
-            status: 'active',
-            workersAssigned: typeof inst.workersAssigned === 'number' ? inst.workersAssigned : undefined,
-            maxWorkers: typeof inst.maxWorkers === 'number' ? inst.maxWorkers : undefined,
-            jobsPerWorker: typeof inst.jobsPerWorker === 'number' ? inst.jobsPerWorker : undefined,
-            lastHeartbeat: typeof inst.lastHeartbeat === 'number' ? inst.lastHeartbeat : undefined,
-          }))
-          const isLeader = typeof q.isLeader === 'function' ? Boolean(q.isLeader()) : undefined
-          const leaderId = typeof q.getLeaderId === 'function'
-            ? await q.getLeaderId().catch(() => null)
-            : null
+    if (typeof q.getClusterInfo === 'function') {
+      const info = await q.getClusterInfo()
+      if (info && typeof info === 'object') {
+        // Support legacy/mock object shape `{ enabled, instances: [...] }`
+        if ('enabled' in info && typeof info.enabled === 'boolean') {
           return {
-            queue: String(q.name),
-            enabled: true,
-            instanceId: typeof q.instanceId === 'string' ? q.instanceId : undefined,
-            isLeader,
-            leaderId,
-            instanceCount: instances.length,
-            instances,
+            queue: getQueueId(q),
+            enabled: Boolean(info.enabled),
+            instanceId: info.instanceId,
+            isLeader: info.isLeader,
+            leaderId: info.leaderId,
+            instanceCount: info.instanceCount,
+            instances: info.instances,
           }
+        }
+        // Real Queue.getClusterInfo() shape: Record<string, InstanceInfo>
+        const entries = Object.values(info as Record<string, any>).filter(Boolean)
+        const instances = entries.map((inst: any) => ({
+          id: String(inst.id),
+          status: 'active',
+          workersAssigned: typeof inst.workersAssigned === 'number' ? inst.workersAssigned : undefined,
+          maxWorkers: typeof inst.maxWorkers === 'number' ? inst.maxWorkers : undefined,
+          jobsPerWorker: typeof inst.jobsPerWorker === 'number' ? inst.jobsPerWorker : undefined,
+          lastHeartbeat: typeof inst.lastHeartbeat === 'number' ? inst.lastHeartbeat : undefined,
+        }))
+        const isLeader = typeof q.isLeader === 'function' ? Boolean(q.isLeader()) : undefined
+        const leaderId = typeof q.getLeaderId === 'function'
+          ? await q.getLeaderId()
+          : null
+        return {
+          queue: getQueueId(q),
+          enabled: true,
+          instanceId: typeof q.instanceId === 'string' ? q.instanceId : undefined,
+          isLeader,
+          leaderId,
+          instanceCount: instances.length,
+          instances,
         }
       }
     }
-    catch {
-      // fall through
-    }
     return {
-      queue: String(q.name),
+      queue: getQueueId(q),
       enabled: false,
       instanceCount: 0,
     }
@@ -1256,24 +1055,19 @@ export async function fetchPrometheusMetrics(config: DashboardConfig, metricPref
   }
 
   const perQueueBlocks = await Promise.all(queues.map(async (q: any) => {
-    try {
-      const collector = typeof q.getMetricsCollector === 'function' ? q.getMetricsCollector() : null
-      if (collector && typeof collector.toPrometheus === 'function') {
-        return await collector.toPrometheus(metricPrefix)
-      }
-      const counts = (await q.getJobCounts()) as Record<string, number>
-      const qLabel = `queue="${escapePromLabel(String(q.name))}"`
-      return [
-        `${metricPrefix}_jobs_waiting{${qLabel}} ${counts.waiting || 0}`,
-        `${metricPrefix}_jobs_active{${qLabel}} ${counts.active || 0}`,
-        `${metricPrefix}_jobs_delayed{${qLabel}} ${counts.delayed || 0}`,
-        `${metricPrefix}_jobs_completed_total{${qLabel}} ${counts.completed || 0}`,
-        `${metricPrefix}_jobs_failed_total{${qLabel}} ${counts.failed || 0}`,
-      ].join('\n')
+    const collector = typeof q.getMetricsCollector === 'function' ? q.getMetricsCollector() : null
+    if (collector && typeof collector.toPrometheus === 'function') {
+      return await collector.toPrometheus(metricPrefix)
     }
-    catch {
-      return ''
-    }
+    const counts = (await q.getJobCounts()) as Record<string, number>
+    const qLabel = `queue="${escapePromLabel(getQueueId(q))}"`
+    return [
+      `${metricPrefix}_jobs_waiting{${qLabel}} ${counts.waiting || 0}`,
+      `${metricPrefix}_jobs_active{${qLabel}} ${counts.active || 0}`,
+      `${metricPrefix}_jobs_delayed{${qLabel}} ${counts.delayed || 0}`,
+      `${metricPrefix}_jobs_completed_total{${qLabel}} ${counts.completed || 0}`,
+      `${metricPrefix}_jobs_failed_total{${qLabel}} ${counts.failed || 0}`,
+    ].join('\n')
   }))
 
   const nonEmpty = perQueueBlocks.map(b => b.trim()).filter(Boolean)
@@ -1292,63 +1086,39 @@ export async function fetchPrometheusMetrics(config: DashboardConfig, metricPref
   return `${outputLines.join('\n')}\n`
 }
 
+/** The newest jobs that depend on others, with the jobs they depend on. */
 export async function fetchDependencyGraph(config: DashboardConfig): Promise<JobDependencyGraph> {
+  interface Found { q: any, job: any, status: string }
   const queues = getQueuesFromConfig(config)
-  const nodesMap = new Map<string, { id: string, name: string, status: string }>()
-  const links: Array<{ source: string, target: string }> = []
-  const seenLinks = new Set<string>()
 
-  const addJobNode = (job: any, queueName: string, knownStatus?: string): void => {
-    if (nodesMap.size >= 100 && !nodesMap.has(String(job.id))) return
-    const mapped = mapJobToJobData(job, queueName, knownStatus, false)
-    nodesMap.set(mapped.id, { id: mapped.id, name: mapped.name, status: mapped.status })
+  const lists = await Promise.all(queues.flatMap((q: any) => [
+    q.redisClient.send('SMEMBERS', [`${q.keyPrefix}:dependency-wait`])
+      .then((ids: string[] | null) => hydrateJobsChunked(q, (ids ?? []).slice(0, MAX_GRAPH_JOBS)))
+      .then((jobs: any[]) => jobs.map((job): Found => ({ q, job, status: JobStatus.WAITING }))),
+    ...LISTED_STATUSES.map(async status =>
+      (await q.getJobs(status, 0, GRAPH_JOBS_PER_STATUS - 1)).map((job: any): Found => ({ q, job, status }))),
+  ]))
+  const known = new Map<string, Found>(lists.flat().map((found: Found) => [String(found.job.id), found]))
+  const dependenciesOf = ({ job }: Found): string[] => (job.dependencies ?? []).map(String)
 
-    const deps: string[] = Array.isArray(job.dependencies) ? job.dependencies : []
-    for (const depId of deps) {
-      const linkKey = `${depId}->${mapped.id}`
-      if (!seenLinks.has(linkKey)) {
-        seenLinks.add(linkKey)
-        links.push({ source: String(depId), target: mapped.id })
-      }
-    }
+  const shown = new Map<string, Found>()
+  let next = [...known.values()].filter(found => dependenciesOf(found).length > 0)
+  while (next.length > 0 && shown.size < MAX_GRAPH_JOBS) {
+    next = next.slice(0, MAX_GRAPH_JOBS - shown.size)
+    for (const found of next) shown.set(String(found.job.id), found)
+    const missing = new Set(next.flatMap(dependenciesOf).filter(id => !shown.has(id)))
+    const loaded = await Promise.all([...missing].slice(0, MAX_GRAPH_JOBS - shown.size).map(async (id) => {
+      if (known.has(id)) return known.get(id)
+      const found = await findJob(config, id)
+      return found && { ...found, status: await getJobStatus(found.job) }
+    }))
+    next = loaded.filter(found => found !== undefined)
   }
 
-  outer: for (const q of queues) {
-    // Also inspect jobs waiting on unresolved dependencies so edges render before resolution
-    try {
-      const depWaitIds = (await q.redisClient.send('SMEMBERS', [`${q.keyPrefix}:dependency-wait`])) as string[]
-      if (depWaitIds && depWaitIds.length > 0) {
-        const depWaitJobs = await hydrateJobsChunked(q, depWaitIds.slice(0, Math.max(0, 100 - nodesMap.size)))
-        for (const job of depWaitJobs) {
-          addJobNode(job, String(q.name), JobStatus.WAITING)
-          if (nodesMap.size >= 100) break outer
-        }
-      }
-    }
-    catch {
-      // ignore dependency-wait scan error
-    }
-
-    for (const status of ['waiting', 'active', 'completed', 'failed', 'delayed', 'paused']) {
-      if (nodesMap.size >= 100) break outer
-      try {
-        const jobs = await q.getJobs(status as any, 0, 49)
-        for (const job of jobs) {
-          addJobNode(job, String(q.name), status)
-          if (nodesMap.size >= 100) break outer
-        }
-      }
-      catch {
-        // ignore status error
-      }
-    }
-  }
-
-  // Only include links whose endpoints are present in nodes
-  const validLinks = links.filter(l => nodesMap.has(l.source) && nodesMap.has(l.target))
   return {
-    nodes: Array.from(nodesMap.values()),
-    links: validLinks,
+    nodes: [...shown].map(([id, { q, job, status }]) => ({ id, name: String(job.name || q.name), queue: getQueueId(q), status })),
+    links: [...shown].flatMap(([target, found]) =>
+      dependenciesOf(found).filter(id => shown.has(id)).map(source => ({ source, target }))),
   }
 }
 
@@ -1360,6 +1130,9 @@ export function errorResponse(err: unknown): Response {
   if (err instanceof InvalidRequestError) {
     return Response.json({ error: err.message }, { status: err.statusCode })
   }
+  // The browser only learns that something failed, so the reason has to be found here
+  // eslint-disable-next-line no-console
+  console.error('[bun-queue dashboard]', err)
   return Response.json({ error: 'Internal server error' }, { status: 500 })
 }
 

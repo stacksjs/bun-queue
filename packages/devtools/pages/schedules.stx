@@ -16,7 +16,6 @@
     timezone?: string
     paused?: boolean
     nextRun?: string
-    lastRun?: string
     runCount?: number
     limit?: number
   }

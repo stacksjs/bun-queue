@@ -11,6 +11,4 @@ export interface JobGroup {
   completed?: number
   failedJobs?: number
   failed?: number
-  createdAt: string
-  updatedAt: string
 }

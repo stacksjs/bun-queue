@@ -4,7 +4,7 @@
 
 @section('content')
 <script client>
-  import { formatTime, safeDecodeParam } from '../../functions/formatting'
+  import { safeDecodeParam } from '../../functions/formatting'
   import { connectDashboardSocket } from '../../functions/realtime'
 
   useHead({ title: 'Group Details — bun-queue' })
@@ -19,8 +19,6 @@
     waitingJobs?: number
     completedJobs?: number
     failedJobs?: number
-    createdAt?: string
-    updatedAt?: string
   }
 
   interface GroupJob {
@@ -43,8 +41,6 @@
   const statWaiting = state<number>(0)
   const statCompleted = state<number>(0)
   const statFailed = state<number>(0)
-  const metaCreated = state<string>('—')
-  const metaUpdated = state<string>('—')
   const jobs = state<GroupJob[]>([])
   const loading = state<boolean>(true)
   const errorMessage = state<string>('')
@@ -72,8 +68,6 @@
         statCompleted.set(group.completedJobs || 0)
         statFailed.set(group.failedJobs || 0)
 
-        metaCreated.set(formatTime(group.createdAt))
-        metaUpdated.set(formatTime(group.updatedAt))
         errorMessage.set('')
       })
       .catch((e: unknown) => {
@@ -176,18 +170,6 @@
     <div class='p-4 bg-[#141419] border border-zinc-800 rounded-lg hover:border-indigo-500 duration-150 transition-colors'>
       <div class='font-medium text-xs text-zinc-400 tracking-wider uppercase'>Failed</div>
       <div class='mt-1 font-bold tabular-nums text-[1.75rem] text-red-400'>{{ statFailed() }}</div>
-    </div>
-  </div>
-
-  <!-- Metadata -->
-  <div class='flex flex-wrap gap-8 mb-6'>
-    <div class='flex flex-col gap-1'>
-      <div class='font-medium text-[0.6875rem] text-zinc-400 tracking-wider uppercase'>Created</div>
-      <div class='text-sm text-zinc-300'>{{ metaCreated() }}</div>
-    </div>
-    <div class='flex flex-col gap-1'>
-      <div class='font-medium text-[0.6875rem] text-zinc-400 tracking-wider uppercase'>Last Updated</div>
-      <div class='text-sm text-zinc-300'>{{ metaUpdated() }}</div>
     </div>
   </div>
 

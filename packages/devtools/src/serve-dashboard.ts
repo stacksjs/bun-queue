@@ -22,6 +22,7 @@ import {
   fetchJobGroupJobs,
   fetchJobLogs,
   fetchQueueById,
+  getQueueId,
   getQueuesFromConfig,
   InvalidRequestError,
   obliterateQueueById,
@@ -886,8 +887,7 @@ export function dashboardRequestHandlers(
       if (action === 'jobs') {
         const body = await readBody()
         const created = await addJobToQueue(resolved, queueId, {
-          name: typeof body.name === 'string' ? body.name : undefined,
-          data: body.data ?? {},
+          data: body.data,
           opts: body.opts && typeof body.opts === 'object' ? body.opts : undefined,
         })
         return created ? Response.json(created, { status: 201 }) : notFound('Queue')
@@ -1004,18 +1004,18 @@ export function dashboardRequestHandlers(
 // Queue Event Relay (expanded with full lifecycle + dynamic attachment)
 // ---------------------------------------------------------------------------
 
-const QUEUE_EVENTS: Array<[event: string, name: string, dashboard: boolean]> = [
-  ['jobAdded', 'job.added', true],
-  ['jobCompleted', 'job.completed', true],
-  ['jobFailed', 'job.failed', true],
-  ['jobActive', 'job.active', true],
-  ['jobProgress', 'job.progress', false],
-  ['jobStalled', 'job.stalled', true],
-  ['jobRemoved', 'job.removed', true],
-  ['jobDelayed', 'job.delayed', true],
-  ['jobRetried', 'job.retried', true],
-  ['jobMovedToDeadLetter', 'job.dead_letter', true],
-  ['jobRepublishedFromDeadLetter', 'job.republished', true],
+const QUEUE_EVENTS: Array<[event: string, name: string]> = [
+  ['jobAdded', 'job.added'],
+  ['jobCompleted', 'job.completed'],
+  ['jobFailed', 'job.failed'],
+  ['jobActive', 'job.active'],
+  ['jobProgress', 'job.progress'],
+  ['jobStalled', 'job.stalled'],
+  ['jobRemoved', 'job.removed'],
+  ['jobDelayed', 'job.delayed'],
+  ['jobRetried', 'job.retried'],
+  ['jobMovedToDeadLetter', 'job.dead_letter'],
+  ['jobRepublishedFromDeadLetter', 'job.republished'],
 ]
 
 /**
@@ -1027,10 +1027,10 @@ export function relayQueueEvents(broadcast: BroadcastTarget, queues: any[]): () 
 
   for (const queue of queues) {
     if (!queue?.events) continue
-    const name = String(queue.name)
+    const name = getQueueId(queue)
 
-    for (const [event, message, dashboard] of QUEUE_EVENTS) {
-      const listener = (jobId: string, detail?: unknown): void => {
+    for (const [event, message] of QUEUE_EVENTS) {
+      const listener = (jobId: string, detail?: unknown, reason?: string): void => {
         const data: Record<string, unknown> = {
           id: jobId,
           jobId,
@@ -1042,13 +1042,9 @@ export function relayQueueEvents(broadcast: BroadcastTarget, queues: any[]): () 
         if (event === 'jobFailed') {
           data.error = detail instanceof Error ? detail.message : (typeof detail === 'string' ? detail : 'Job failed')
         }
-        if (event === 'jobMovedToDeadLetter' && typeof detail === 'string') {
-          data.reason = detail
-        }
+        if (event === 'jobMovedToDeadLetter') data.reason = reason
         broadcast.broadcast(`queue.${name}`, message, data)
-        if (dashboard) {
-          broadcast.broadcast('dashboard', message, data)
-        }
+        broadcast.broadcast('dashboard', message, data)
       }
       queue.events.on(event, listener)
       detachFns.push(() => queue.events.off(event, listener))

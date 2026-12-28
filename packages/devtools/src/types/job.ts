@@ -3,7 +3,8 @@ export interface JobData {
   queue: string
   name: string
   status: string
-  data: Record<string, unknown>
+  /** Left out of lists, unless they are requested with it. */
+  data?: unknown
   result?: unknown
   error?: string | Record<string, unknown>
   attempts: number

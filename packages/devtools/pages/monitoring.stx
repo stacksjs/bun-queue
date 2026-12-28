@@ -111,6 +111,7 @@
     return s.activeJobs != null ? String(s.activeJobs) : '--'
   })
   const events = state<EventEntry[]>([])
+  const loadError = state<string>('')
   const queues = state<QueueHealth[]>([])
   const workers = state<WorkerCluster[]>([])
 
@@ -130,18 +131,18 @@
 
   function refreshMonitoring(): void {
     statsStore.refetch()
-    fetch('/api/queues/metrics')
-      .then((res: Response) => {
-        if (!res.ok) throw new Error('HTTP ' + res.status)
-        return res.json()
-      })
-      .then((queueData: QueueHealth[]) => { queues.set(queueData || []) })
-      .catch((err: unknown) => { console.error('Monitoring refresh failed:', err) })
+    Promise.all([
+      loadJson<QueueHealth[]>('/api/queues/metrics').then(data => queues.set(data)),
+      loadJson<WorkerCluster[]>('/api/workers').then(data => workers.set(data)),
+    ])
+      .then(() => { loadError.set('') })
+      .catch((err: unknown) => { loadError.set(err instanceof Error ? err.message : 'Request failed') })
+  }
 
-    fetch('/api/workers')
-      .then((res: Response) => (res.ok ? res.json() : []))
-      .then((data: WorkerCluster[]) => { workers.set(data || []) })
-      .catch(() => {})
+  async function loadJson<T>(url: string): Promise<T> {
+    const res = await fetch(url)
+    if (!res.ok) throw new Error('HTTP ' + res.status)
+    return res.json()
   }
 
   const throttledReload = useThrottle(() => {
@@ -200,6 +201,10 @@
       <h1 class='font-semibold text-lg text-zinc-50'>Real-time Monitoring</h1>
       <p class='mt-1 text-sm text-zinc-400'>Live event stream, queue health, and cluster status</p>
     </div>
+  </div>
+
+  <div :if='loadError()' role='alert' class='mb-6 px-4 py-3 text-red-300 text-sm bg-red-500/10 border border-red-500/30 rounded-lg'>
+    Failed to load monitoring data: {{ loadError() }}
   </div>
 
   <!-- Connection Status Bar -->

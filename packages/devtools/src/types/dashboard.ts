@@ -80,7 +80,7 @@ export interface DlqJobData {
   id: string
   queue: string
   name: string
-  data: Record<string, any>
+  data: unknown
   failedReason?: string
   attemptsMade: number
   movedAt: string
@@ -95,7 +95,6 @@ export interface CronScheduleData {
   timezone?: string
   paused?: boolean
   nextRun?: string
-  lastRun?: string
   runCount?: number
   limit?: number
 }

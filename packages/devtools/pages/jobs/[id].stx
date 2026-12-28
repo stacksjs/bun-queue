@@ -25,7 +25,7 @@
     processedAt?: string
     completedAt?: string
     failedAt?: string
-    data?: Record<string, unknown>
+    data?: unknown
     dependencies?: string[]
     stacktrace?: string[]
     progress?: number
@@ -51,7 +51,7 @@
   const error = state<string>('')
   const stacktrace = state<string[]>([])
   const jobLogs = state<string[]>([])
-  const jobData = state<Record<string, unknown> | null>(null)
+  const jobData = state<unknown>(undefined)
   const jobResult = state<unknown>(undefined)
   const dependencies = state<string[]>([])
   const progress = state<number>(0)
@@ -80,7 +80,7 @@
   const canRetry = derived<boolean>(() => status() === 'failed' || status() === 'stalled')
   const showError = derived<boolean>(() => status() === 'failed' && error() !== '')
   const errorMessage = derived<string>(() => error())
-  const hasJobData = derived<boolean>(() => jobData() !== null && Object.keys(jobData()!).length > 0)
+  const hasJobData = derived<boolean>(() => jobData() !== undefined)
   const jobDataJson = derived<string>(() => hasJobData() ? JSON.stringify(jobData(), null, 2) : '')
   const hasResult = derived<boolean>(() => jobResult() !== undefined)
   const jobResultJson = derived<string>(() => {
@@ -149,7 +149,7 @@
         metaFailed.set(formatTime(job.failedAt))
         metaDuration.set(formatDuration(job.duration))
 
-        jobData.set(job.data && Object.keys(job.data).length > 0 ? job.data : null)
+        jobData.set(job.data)
         jobResult.set(job.result)
 
         loadJobLogs(job.id, job.queue || qParam, seq)
@@ -168,7 +168,7 @@
   function startEditData(): void {
     actionError.set('')
     actionMessage.set('')
-    editDataText.set(JSON.stringify(jobData() ?? {}, null, 2))
+    editDataText.set(hasJobData() ? jobDataJson() : '{}')
     editingData.set(true)
   }
 
@@ -182,7 +182,7 @@
     actionMessage.set('')
     let parsed: unknown
     try {
-      parsed = JSON.parse(editDataText() || '{}')
+      parsed = JSON.parse(editDataText())
     }
     catch {
       actionError.set('Job data must be valid JSON')
@@ -200,7 +200,7 @@
         return res.json()
       })
       .then((updated: JobDetail) => {
-        jobData.set(updated.data && Object.keys(updated.data).length > 0 ? updated.data : null)
+        jobData.set(updated.data)
         editingData.set(false)
         actionMessage.set('Updated job data')
       })
