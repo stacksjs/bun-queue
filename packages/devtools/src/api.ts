@@ -34,6 +34,10 @@ const VALID_JOB_STATUSES = new Set<string>(['all', 'waiting', 'active', 'complet
 const VALID_TIME_RANGES = new Set<string>(['24h', '7d', '30d'])
 const MAX_PAGE_LIMIT = 100
 const HYDRATION_CHUNK_SIZE = 25
+/** The order in which a listing over all states shows them: what is happening now comes first. */
+const LISTED_STATUSES = ['active', 'waiting', 'paused', 'delayed', 'failed', 'completed'] as const
+/** Jobs one search request reads at most. */
+const MAX_SEARCHED_JOBS = 5000
 
 export class InvalidRequestError extends Error {
   readonly statusCode: number
@@ -232,6 +236,27 @@ function mapJobToJobData(job: any, queueName: string, knownStatus?: string, incl
   }
 }
 
+interface PageSource<R> {
+  count: number
+  /** Load the items at positions `start` to `end`, both included. */
+  load: (start: number, end: number) => Promise<R[]>
+}
+
+/** Load one page of several lists as if they were joined, reading only that page's items. */
+async function loadPage<R>(sources: Array<PageSource<R>>, offset: number, limit: number): Promise<R[]> {
+  const parts: Array<Promise<R[]>> = []
+  let skip = offset
+  let wanted = limit
+  for (const { count, load } of sources) {
+    if (wanted === 0) break
+    const take = Math.min(wanted, Math.max(0, count - skip))
+    if (take > 0) parts.push(load(skip, skip + take - 1))
+    skip = Math.max(0, skip - count)
+    wanted -= take
+  }
+  return (await Promise.all(parts)).flat()
+}
+
 function matchesSearchQuery(job: JobData, query: string): boolean {
   const needle = query.toLowerCase()
   return job.id.toLowerCase().includes(needle)
@@ -333,85 +358,39 @@ async function fetchJobsRealWithTotal(
     return { jobs: [], total: 0 }
   }
 
-  const statuses: string[] = (statusFilter && statusFilter !== 'all')
+  const statuses: readonly string[] = (statusFilter && statusFilter !== 'all')
     ? [statusFilter]
-    : ['waiting', 'active', 'completed', 'failed', 'delayed', 'paused']
+    : LISTED_STATUSES
 
   const limit = Math.min(options.limit ?? MAX_PAGE_LIMIT, MAX_PAGE_LIMIT)
   const offset = Math.max(0, options.offset ?? 0)
   const includeData = options.includeData !== false
-  const hasSearch = Boolean(options.q && options.q.trim().length > 0)
 
-  // Fast path: single queue + single status + no search -> exact Redis slice, zero N+1, no 500 ceiling
-  if (!hasSearch && filtered.length === 1 && statuses.length === 1) {
-    const q = filtered[0]
-    const status = statuses[0]
-    const counts = (await q.getJobCounts()) as Record<string, number>
-    const total = Number(counts[status] || 0)
-    if (total === 0 || offset >= total) {
-      return { jobs: [], total }
+  const withCounts = await Promise.all(filtered.map(async (q: any) => ({ q, counts: await q.getJobCounts() })))
+  // Whole lists one after the other, each in the queue's own order, so that pages never overlap
+  const sources = statuses.flatMap(status => withCounts.map(({ q, counts }): PageSource<JobData> => ({
+    count: Number(counts[status]) || 0,
+    load: async (start, end) => {
+      const jobs = await q.getJobs(status, start, end)
+      return jobs.map((job: any) => mapJobToJobData(job, String(q.name), status, includeData))
+    },
+  })))
+
+  const search = options.q?.trim()
+  if (!search) {
+    return { jobs: await loadPage(sources, offset, limit), total: sources.reduce((sum, source) => sum + source.count, 0) }
+  }
+
+  const matches: JobData[] = []
+  let budget = MAX_SEARCHED_JOBS
+  for (const { count, load } of sources) {
+    for (let start = 0; start < count && budget > 0; start += MAX_PAGE_LIMIT) {
+      const size = Math.min(MAX_PAGE_LIMIT, count - start, budget)
+      budget -= size
+      matches.push(...(await load(start, start + size - 1)).filter(job => matchesSearchQuery(job, search)))
     }
-    const rawJobs = await q.getJobs(status as any, offset, offset + limit - 1)
-    const mapped = (rawJobs || []).map((j: any) => mapJobToJobData(j, String(q.name), status, includeData))
-    return { jobs: mapped, total }
   }
-
-  // Fetch counts across filtered queues in parallel to skip empty status buckets cleanly
-  const queueCounts = await Promise.all(
-    filtered.map(async (q: any) => ({
-      q,
-      counts: (await q.getJobCounts().catch(() => ({}))) as Record<string, number>,
-    })),
-  )
-
-  const exactWindowEnd = offset + limit - 1
-  const searchScanCap = 2000
-
-  let totalAcrossBuckets = 0
-  const perQueueBatches = await Promise.all(
-    queueCounts.map(async ({ q, counts }) => {
-      const nonEmptyStatuses = statuses.filter(s => (counts[s] || 0) > 0)
-      for (const s of nonEmptyStatuses) {
-        totalAcrossBuckets += Number(counts[s] || 0)
-      }
-      if (nonEmptyStatuses.length === 0) return [] as JobData[]
-
-      const perStatus = await Promise.all(
-        nonEmptyStatuses.map(async (status) => {
-          try {
-            const bucketTotal = Number(counts[status] || 0)
-            const endIdx = hasSearch
-              ? Math.min(bucketTotal - 1, searchScanCap - 1)
-              : Math.min(bucketTotal - 1, exactWindowEnd)
-            if (endIdx < 0) return [] as JobData[]
-            const jobs = await q.getJobs(status as any, 0, endIdx)
-            return (jobs || []).map((j: any) => mapJobToJobData(j, String(q.name), status, includeData))
-          }
-          catch {
-            return [] as JobData[]
-          }
-        }),
-      )
-      return perStatus.flat()
-    }),
-  )
-
-  const seen = new Set<string>()
-  const allJobs: JobData[] = []
-  for (const job of perQueueBatches.flat()) {
-    const dedupKey = `${job.queue}:${job.id}`
-    if (seen.has(dedupKey)) continue
-    seen.add(dedupKey)
-    if (hasSearch && !matchesSearchQuery(job, options.q!)) continue
-    allJobs.push(job)
-  }
-
-  allJobs.sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''))
-  const total = hasSearch ? allJobs.length : Math.max(totalAcrossBuckets, allJobs.length)
-  return {
-    jobs: allJobs.slice(offset, offset + limit),
-    total,
-  }
+  return { jobs: matches.slice(offset, offset + limit), total: matches.length }
 }
 
 async function fetchJobByIdReal(config: DashboardConfig, id: string, queueName?: string): Promise<JobData | undefined> {
@@ -542,25 +521,14 @@ async function fetchGroupJobsReal(config: DashboardConfig, groupId: string, opti
     const memberSet = new Set(members)
     const groupQueues = queues.filter((q: any) => memberSet.has(String(q.name)))
 
-    const batches = await Promise.all(
-      groupQueues.map(async (q: any) => {
-        const perStatus = await Promise.all(
-          ['waiting', 'active', 'completed', 'failed', 'delayed', 'paused'].map(async (status) => {
-            try {
-              const list = await q.getJobs(status as any, 0, 49)
-              return list.map((j: any) => mapJobToJobData(j, String(q.name), status, includeData))
-            }
-            catch {
-              return [] as JobData[]
-            }
-          }),
-        )
-        return perStatus.flat()
-      }),
-    )
-
-    const all = batches.flat().sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''))
-    return all.slice(offset, offset + limit)
+    const withCounts = await Promise.all(groupQueues.map(async (q: any) => ({ q, counts: await q.getJobCounts() })))
+    return loadPage(LISTED_STATUSES.flatMap(status => withCounts.map(({ q, counts }) => ({
+      count: Number(counts[status]) || 0,
+      load: async (start: number, end: number) => {
+        const jobs = await q.getJobs(status, start, end)
+        return jobs.map((job: any) => mapJobToJobData(job, String(q.name), status, includeData)) as JobData[]
+      },
+    }))), offset, limit)
   }
   catch {
     return []
@@ -1132,53 +1100,14 @@ export async function fetchDlqJobsWithTotal(
     originalTimestamp: formatTimestamp(job.timestamp),
   })
 
-  // Compute exact counts per queue first so multi-queue offsets slice accurately without skipping queue N
-  const counts = await Promise.all(queues.map(async (q: any) => {
-    try {
-      if (typeof q.getDeadLetterQueue === 'function') {
-        return Number(await q.getDeadLetterQueue().count()) || 0
-      }
-      return Number(await q.redisClient.send('LLEN', [`${q.keyPrefix}:dlq:-dead-letter:list`])) || 0
-    }
-    catch {
-      return 0
-    }
-  }))
-
-  const total = counts.reduce((sum, n) => sum + n, 0)
-  if (total === 0 || boundedOffset >= total) {
-    return { jobs: [], total }
+  const sources = await Promise.all(queues.map(async (q: any): Promise<PageSource<DlqJobData>> => ({
+    count: await q.getDeadLetterQueue().count(),
+    load: async (start, end) => (await q.getDeadLetterJobs(start, end)).map((job: any) => mapDlqJob(job, String(q.name))),
+  })))
+  return {
+    jobs: await loadPage(sources, boundedOffset, boundedLimit),
+    total: sources.reduce((sum, source) => sum + source.count, 0),
   }
-
-  let skipRemaining = boundedOffset
-  let needRemaining = boundedLimit
-  const slices: Array<{ q: any, start: number, end: number }> = []
-
-  for (let i = 0; i < queues.length && needRemaining > 0; i++) {
-    const count = counts[i]
-    if (count === 0) continue
-    if (skipRemaining >= count) {
-      skipRemaining -= count
-      continue
-    }
-    const start = skipRemaining
-    const take = Math.min(needRemaining, count - start)
-    slices.push({ q: queues[i], start, end: start + take - 1 })
-    skipRemaining = 0
-    needRemaining -= take
-  }
-
-  const perSlice = await Promise.all(slices.map(async ({ q, start, end }) => {
-    try {
-      const jobs = await q.getDeadLetterJobs(start, end)
-      return (jobs || []).map((job: any) => mapDlqJob(job, String(q.name)))
-    }
-    catch {
-      return [] as DlqJobData[]
-    }
-  }))
-
-  return { jobs: perSlice.flat(), total }
 }
 
 export async function fetchDlqJobs(
