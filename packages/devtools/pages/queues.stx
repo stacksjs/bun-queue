@@ -37,6 +37,7 @@
   const errorMessage = derived<string>(() => queuesStore.error() || '')
 
   // Add Job modal state
+  const modalError = state<string>('')
   const showAddModal = state<boolean>(false)
   const targetQueue = state<string>('')
   const payloadJson = state<string>('{\n  "example": true\n}')
@@ -77,22 +78,25 @@
 
   function openAddModal(queueId: string): void {
     targetQueue.set(queueId)
-    actionError.set('')
+    modalError.set('')
     showAddModal.set(true)
+    // Keeps focus in the dialog, closes it with Escape and gives focus back afterwards
+    stx.overlays.open('add-job', { panel: '#add-job-dialog', onEscape: closeAddModal })
   }
 
   function closeAddModal(): void {
     showAddModal.set(false)
+    stx.overlays.close('add-job')
   }
 
   function submitAddJob(): void {
-    actionError.set('')
+    modalError.set('')
     let parsedData: unknown
     try {
       parsedData = JSON.parse(payloadJson() || '{}')
     }
     catch {
-      actionError.set('Payload must be valid JSON')
+      modalError.set('Payload must be valid JSON')
       return
     }
 
@@ -115,12 +119,12 @@
         return res.json()
       })
       .then((created: { id: string }) => {
-        showAddModal.set(false)
+        closeAddModal()
         actionMessage.set('Enqueued job ' + created.id + ' to ' + targetQueue())
         loadQueues()
       })
       .catch((err: unknown) => {
-        actionError.set(err instanceof Error ? err.message : 'Failed to add job')
+        modalError.set(err instanceof Error ? err.message : 'Failed to add job')
       })
       .finally(() => {
         submittingJob.set(false)
@@ -255,16 +259,18 @@
   </div>
 
   <!-- Add Job Modal -->
-  <div :if='showAddModal()' @keydown.escape='closeAddModal()' class='flex fixed inset-0 z-[150] items-center justify-center p-4 bg-black/70' role='dialog' aria-modal='true' aria-labelledby='add-job-modal-title'>
+  <div :if='showAddModal()' id='add-job-dialog' class='flex fixed inset-0 z-[150] items-center justify-center p-4 bg-black/70' role='dialog' aria-modal='true' aria-labelledby='add-job-modal-title'>
     <div class='p-6 max-w-md w-full bg-[#141419] border border-zinc-800 rounded-lg shadow-2xl'>
       <div class='flex items-center justify-between mb-4'>
         <h2 id='add-job-modal-title' class='font-semibold text-base text-zinc-50'>Add Job to {{ targetQueue() }}</h2>
         <button type='button' @click='closeAddModal()' class='text-zinc-400 hover:text-zinc-50 bg-transparent border-none cursor-pointer' aria-label='Close modal'>✕</button>
       </div>
+      <div :if='modalError()' role='alert' class='mb-3 px-3 py-2 text-red-300 text-xs bg-red-500/10 border border-red-500/30 rounded-md'>{{ modalError() }}</div>
       <div class='mb-3'>
         <label for='add-job-payload' class='block mb-1 font-medium text-xs text-zinc-300'>Payload (JSON)</label>
         <textarea
           id='add-job-payload'
+          autofocus
           rows='5'
           class='p-3 w-full font-mono text-xs text-zinc-100 bg-[#0a0a0f] border border-zinc-800 outline-none rounded-md focus:border-indigo-500'
           @input='payloadJson.set($event.target.value)'
