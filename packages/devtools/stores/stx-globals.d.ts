@@ -1,7 +1,7 @@
 declare function defineStore<T>(
   name: string,
   setup: () => T,
-  options?: { persist?: boolean },
+  options?: { persist?: boolean | { pick: string[] } },
 ): T
 
 declare function state<T>(initialValue: T): {

@@ -9,7 +9,7 @@ export interface SidebarStore {
 }
 
 /**
- * Sidebar collapse & mobile drawer state store with persistence.
+ * Whether the sidebar is collapsed, which is remembered, and whether the menu for phones is open.
  */
 export function useSidebar(): SidebarStore {
   return defineStore('sidebar', (): SidebarStore => {
@@ -19,5 +19,5 @@ export function useSidebar(): SidebarStore {
     function toggleMobile(): void { mobileOpen.set(!mobileOpen()) }
     function closeMobile(): void { mobileOpen.set(false) }
     return { collapsed, mobileOpen, toggle, toggleMobile, closeMobile }
-  }, { persist: true })
+  }, { persist: { pick: ['collapsed'] } })
 }
