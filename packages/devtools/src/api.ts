@@ -1,4 +1,4 @@
-import type { HistoryOptions, HistoryPoint } from '@stacksjs/bun-queue'
+import type { BatchRecord, HistoryOptions, HistoryPoint } from '@stacksjs/bun-queue'
 import type {
   Batch,
   CronScheduleData,
@@ -14,7 +14,7 @@ import type {
   QueueMetrics,
   WorkerClusterInfo,
 } from './types'
-import { normalizeHash } from '@stacksjs/bun-queue'
+import { findBusBatch, listBusBatches, normalizeHash } from '@stacksjs/bun-queue'
 import { getClientUrl } from './request-origin'
 import { JobStatus } from './types'
 
@@ -557,54 +557,73 @@ export async function fetchJobGroupJobs(config: DashboardConfig, groupId: string
   }))), offset, limit)
 }
 
-async function parseBatchSummary(q: any, batchId: string): Promise<Batch | null> {
+/** A batch of a `BatchProcessor`. */
+async function readProcessorBatch(q: any, batchId: string): Promise<Batch | undefined> {
   const [raw, listLen] = await Promise.all([
     q.redisClient.send('HGETALL', [`${q.keyPrefix}:batch:${batchId}`]),
     q.redisClient.send('LLEN', [`${q.keyPrefix}:batch:${batchId}:jobs`]),
   ])
   const data = normalizeHash(raw)
-  if (!data) return null
+  if (!data) return undefined
 
-  const totalJobs = Number.parseInt(data.totalJobs || String(Number(listLen) || 0), 10) || 0
-  const progress = Number.parseInt(data.progress || '0', 10) || 0
+  const totalJobs = Number(listLen) || 0
+  const progress = Number(data.progress) || 0
   const status = data.status || 'waiting'
-  const processedJobs = status === 'completed' ? totalJobs : Math.round((progress / 100) * totalJobs)
-  const pendingJobs = Math.max(0, totalJobs - processedJobs)
-  const failedJobs = status === 'failed' ? Math.max(1, totalJobs - processedJobs) : 0
+  const succeeded = status === 'completed' ? totalJobs : Math.round((progress / 100) * totalJobs)
+  // What is left when a batch fails, fails with it
+  const failedJobs = status === 'failed' ? totalJobs - succeeded : 0
 
   return {
     id: batchId,
     name: data.name || batchId,
     totalJobs,
-    pendingJobs,
-    processedJobs,
+    pendingJobs: totalJobs - succeeded - failedJobs,
+    processedJobs: succeeded + failedJobs,
     failedJobs,
     progress,
     status,
-    createdAt: formatTimestamp(Number.parseInt(data.timestamp || '0', 10) || undefined),
-    startedAt: data.processingAt ? formatTimestamp(Number.parseInt(data.processingAt, 10)) : undefined,
-    finishedAt: data.finishedAt ? formatTimestamp(Number.parseInt(data.finishedAt, 10)) : undefined,
+    createdAt: formatTimestamp(Number(data.timestamp)),
+    startedAt: data.processingAt ? formatTimestamp(Number(data.processingAt)) : undefined,
+    finishedAt: data.finishedAt ? formatTimestamp(Number(data.finishedAt)) : undefined,
+  }
+}
+
+/** A batch of `Bus.batch()`. */
+function mapBusBatch(batch: BatchRecord): Batch {
+  return {
+    id: batch.id,
+    name: batch.name || batch.id,
+    totalJobs: batch.totalJobs,
+    pendingJobs: batch.pendingJobs,
+    processedJobs: batch.processedJobs,
+    failedJobs: batch.failedJobs,
+    progress: batch.progress(),
+    status: batch.status,
+    createdAt: formatTimestamp(batch.createdAt.getTime()),
+    finishedAt: formatTimestamp(batch.finishedAt?.getTime()) || undefined,
   }
 }
 
 export async function fetchBatches(config: DashboardConfig): Promise<Batch[]> {
-  const queues = getQueuesFromConfig(config)
-  const perQueue = await Promise.all(queues.map(async (q: any) => {
-    const batchIds = (await q.redisClient.send('SMEMBERS', [`${q.keyPrefix}:batches`])) as string[]
-    if (!batchIds || batchIds.length === 0) return [] as Batch[]
-
-    const parsed = await Promise.all(batchIds.map(id => parseBatchSummary(q, id)))
-    return parsed.filter((b): b is Batch => b !== null)
+  const perQueue = await Promise.all(getQueuesFromConfig(config).map(async (q: any) => {
+    const [ids, busBatches] = await Promise.all([
+      q.redisClient.send('SMEMBERS', [`${q.keyPrefix}:batches`]) as Promise<string[] | null>,
+      listBusBatches(q),
+    ])
+    const batches = await Promise.all((ids ?? []).map(id => readProcessorBatch(q, id)))
+    return [...batches.filter(batch => batch !== undefined), ...busBatches.map(mapBusBatch)]
   }))
 
-  return perQueue.flat()
+  return perQueue.flat().sort((a, b) => b.createdAt.localeCompare(a.createdAt))
 }
 
 export async function fetchBatchById(config: DashboardConfig, batchId: string): Promise<Batch | undefined> {
   validateIdentifier(batchId, 'batch ID')
-  const queues = getQueuesFromConfig(config)
-  const results = await Promise.all(queues.map((q: any) => parseBatchSummary(q, batchId)))
-  return results.find((b): b is Batch => b !== null)
+  const results = await Promise.all(getQueuesFromConfig(config).map(async (q: any) => {
+    const [batch, busBatch] = await Promise.all([readProcessorBatch(q, batchId), findBusBatch(q, batchId)])
+    return batch ?? (busBatch && mapBusBatch(busBatch))
+  }))
+  return results.find(batch => batch) ?? undefined
 }
 
 export async function fetchBatchJobs(config: DashboardConfig, batchId: string, options: JobQueryOptions = {}): Promise<JobData[]> {
@@ -615,14 +634,22 @@ export async function fetchBatchJobs(config: DashboardConfig, batchId: string, o
   const includeData = options.includeData !== false
 
   for (const q of queues) {
-    const jobIds = (await q.redisClient.send('LRANGE', [
-      `${q.keyPrefix}:batch:${batchId}:jobs`,
-      String(offset),
-      String(offset + limit - 1),
-    ])) as string[]
-    if (jobIds && jobIds.length > 0) {
-      const hydrated = await hydrateJobsChunked(q, jobIds)
-      return hydrated.map((j: any) => mapJobToJobData(j, getQueueId(q), undefined, includeData))
+    const [ids, busIds] = await Promise.all(['batch', 'bus-batch'].map(kind =>
+      q.redisClient.send('LRANGE', [`${q.keyPrefix}:${kind}:${batchId}:jobs`, String(offset), String(offset + limit - 1)]) as Promise<string[]>,
+    ))
+    if (ids.length > 0) {
+      const jobs = await hydrateJobsChunked(q, ids)
+      return jobs.map((job: any) => mapJobToJobData(job, getQueueId(q), undefined, includeData))
+    }
+    if (busIds.length > 0) {
+      // Its jobs may be in several queues
+      const found = await Promise.all(busIds.map(async (entry) => {
+        const [, name, id] = JSON.parse(entry) as [string, string, string]
+        const queue = queues.find((other: any) => other.name === name && other.prefix === q.prefix)
+        const job = await queue?.getJob(id)
+        return job && mapJobToJobData(job, getQueueId(queue), await getJobStatus(job), includeData)
+      }))
+      return found.filter(job => job)
     }
   }
   return []

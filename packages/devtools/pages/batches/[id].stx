@@ -28,6 +28,8 @@
     processed?: number
     failedJobs?: number
     failed?: number
+    pendingJobs?: number
+    progress?: number
     createdAt?: string
     startedAt?: string
     finishedAt?: string
@@ -66,15 +68,8 @@
   let jobsSeq = 0
   let hasLoadedJobs = false
 
-  const pendingJobs = derived<number>(() =>
-    Math.max(0, totalJobs() - processedJobs() - failedJobs())
-  )
-
-  const progressPct = derived<number>(() => {
-    const total: number = totalJobs()
-    const processed: number = processedJobs()
-    return total > 0 ? Math.round((processed / total) * 100) : 0
-  })
+  const pendingJobs = state<number>(0)
+  const progressPct = state<number>(0)
 
   const ringOffset = derived<number>(() => {
     const circumference: number = 2 * Math.PI * 65
@@ -97,6 +92,8 @@
         totalJobs.set(batch.totalJobs || batch.total || 0)
         processedJobs.set(batch.processedJobs || batch.processed || 0)
         failedJobs.set(batch.failedJobs || batch.failed || 0)
+        pendingJobs.set(batch.pendingJobs || 0)
+        progressPct.set(batch.progress || 0)
 
         createdAt.set(formatTime(batch.createdAt))
         startedAt.set(formatTime(batch.startedAt))

@@ -26,6 +26,8 @@
     processed?: number
     failedJobs?: number
     failed?: number
+    pendingJobs?: number
+    progress?: number
     createdAt?: string
     finishedAt?: string
   }
@@ -57,12 +59,11 @@
   }
 
   function batchPending(b: Batch): number {
-    return Math.max(0, batchTotal(b) - batchProcessed(b) - batchFailed(b))
+    return b.pendingJobs || 0
   }
 
   function batchPct(b: Batch): number {
-    const total: number = batchTotal(b)
-    return total > 0 ? Math.round((batchProcessed(b) / total) * 100) : 0
+    return b.progress || 0
   }
 
   function loadBatches(): void {

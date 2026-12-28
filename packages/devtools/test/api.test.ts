@@ -1,4 +1,4 @@
-import { Queue } from '@stacksjs/bun-queue'
+import { batch, BatchProcessor, getQueueManager, JobBase, MemoryStore, Queue, QueueManager, setQueueManager } from '@stacksjs/bun-queue'
 import { afterEach, describe, expect, it, spyOn } from 'bun:test'
 import { dashboardRequestHandlers, relayQueueEvents } from '../src/serve-dashboard'
 
@@ -87,6 +87,82 @@ describe('groups', () => {
     expect((await call('/api/groups')).body.map((group: any) => [group.id, group.jobCount])).toEqual([['mobile', 2], ['notify', 4]])
     expect((await call('/api/groups/notify/jobs')).body.map((job: any) => job.queue).sort()).toEqual(['mail', 'push', 'push', 'sms'])
     expect((await call('/api/groups/nope')).status).toBe(404)
+  })
+})
+
+class Import extends JobBase {
+  override tries = 1
+
+  async handle(): Promise<void> {}
+}
+
+describe('batches', () => {
+  it('of both kinds are listed with their jobs', async () => {
+    const previous = getQueueManager()
+    const manager = new QueueManager({
+      default: 'main',
+      connections: { main: { driver: 'memory', memory: { store: new MemoryStore() }, prefix: 'batches', logLevel: 'silent' } },
+    })
+    setQueueManager(manager)
+    try {
+      const [files, mail] = [manager.queue('files'), manager.queue('mail')]
+      const call = client(files, mail, manager.queue('default'))
+      const bus = await batch([new Import().onQueue('files'), new Import().onQueue('mail'), new Import().onQueue('mail')])
+        .name('nightly')
+        .allowFailures()
+        .onConnection('main')
+        .dispatch()
+      expect(bus.totalJobs).toBe(3)
+      const [first, second] = await bus.getJobs()
+      await first.moveToCompleted(null)
+      await second.moveToFailed(new Error('no'))
+      const processor = await new BatchProcessor(files).createBatch([{ n: 1 }, { n: 2 }])
+
+      const listed = (await call('/api/batches')).body
+      expect(listed.length).toBe(2)
+      const found = (await call(`/api/batches/${bus.id}`)).body
+      expect(found).toMatchObject({ name: bus.name, totalJobs: 3, processedJobs: 2, failedJobs: 1, pendingJobs: 1, progress: 67, status: 'active' })
+      expect(listed).toContainEqual(found)
+      const jobs = (await call(`/api/batches/${bus.id}/jobs`)).body
+      expect(jobs.map((job: any) => [job.queue, job.status])).toEqual([['files', 'completed'], ['mail', 'failed'], ['mail', 'waiting']])
+      expect((await call(`/api/batches/${bus.id}/jobs?limit=1&offset=1`)).body.map((job: any) => job.id)).toEqual([second.id])
+
+      const processorId = processor.id
+      expect(listed.map((entry: any) => entry.id).sort()).toEqual([bus.id, processorId].sort())
+      expect((await call(`/api/batches/${processorId}`)).body).toMatchObject({ totalJobs: 2, pendingJobs: 2, failedJobs: 0 })
+      expect((await call(`/api/batches/${processorId}/jobs`)).body.length).toBe(2)
+      expect((await call('/api/batches/nope')).status).toBe(404)
+      expect((await call('/api/batches/nope/jobs')).body).toEqual([])
+    }
+    finally {
+      setQueueManager(previous)
+      await manager.close()
+    }
+  })
+})
+
+describe('schedules', () => {
+  it('can be paused, resumed, run now and deleted', async () => {
+    const queue = open('cron')
+    const id = await queue.scheduleCron({ cronExpression: '0 6 * * *', data: { report: 'daily' } })
+    const call = client(queue)
+    const path = `/api/schedules/cron/${encodeURIComponent(id)}`
+    const paused = async (): Promise<boolean> => (await call('/api/schedules')).body[0].paused
+
+    expect(await paused()).toBe(false)
+    expect((await call(`${path}/pause`, 'POST')).status).toBe(200)
+    expect(await paused()).toBe(true)
+    expect((await call(`${path}/resume`, 'POST')).status).toBe(200)
+    expect(await paused()).toBe(false)
+
+    const before = (await queue.getJobCounts()).waiting
+    expect((await call(`${path}/trigger`, 'POST')).status).toBe(201)
+    expect((await queue.getJobCounts()).waiting).toBe(before + 1)
+
+    expect((await call(path, 'DELETE')).status).toBe(200)
+    expect((await call('/api/schedules')).body).toEqual([])
+    for (const action of ['pause', 'resume', 'trigger']) expect((await call(`${path}/${action}`, 'POST')).status).toBe(404)
+    expect((await call(path, 'DELETE')).status).toBe(404)
   })
 })
 
