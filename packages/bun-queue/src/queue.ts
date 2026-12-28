@@ -42,6 +42,7 @@ import {
   scanKeys,
   toError,
 } from './utils'
+import { WorkSignals } from './work-signals'
 import { WorkCoordinator } from './work-coordinator'
 import { Worker } from './worker'
 
@@ -158,6 +159,8 @@ export class Queue<T = any> {
   private horizontalScalingEnabled = false
   private initialization: Promise<void>
   private initializationError: Error | null = null
+  private readonly workListeners = new Set<() => void>()
+  private readonly signals: WorkSignals | null = null
   private horizontalScalingStartPromise: Promise<void> | null = null
   private closed = false
   private registered = false
@@ -174,6 +177,7 @@ export class Queue<T = any> {
     this.logLevel = options.logLevel ?? 'info'
     this.events = new JobEvents(name, this.logLevel)
     const canPublish = !(this.redisClient instanceof MemoryRedisClient || this.redisClient instanceof DatabaseRedisClient)
+    if (canPublish) this.signals = WorkSignals.for(this.redisClient)
     if (canPublish && (options.publishEvents ?? true)) {
       this.events.publisher = (event, args) => this.publishEvent(event, args)
     }
@@ -253,14 +257,36 @@ export class Queue<T = any> {
     return this.hooks
   }
 
-  /** Told whenever there may be a job to run, without which workers would only find it a moment later. */
-  readonly workListeners: Set<() => void> = new Set()
+  /**
+   * Call `listener` whenever there may be a job to run. Returns a function that ends this.
+   * It is about jobs from this process, unless `noticesWork` is true.
+   */
+  onWork(listener: () => void): () => void {
+    this.workListeners.add(listener)
+    if (this.workListeners.size === 1) this.signals?.watch(this)
+    return () => {
+      if (this.workListeners.delete(listener) && this.workListeners.size === 0) this.signals?.unwatch(this)
+    }
+  }
+
+  /** Whether `onWork()` is also about jobs from other processes, so that workers need not poll. */
+  get noticesWork(): boolean {
+    return this.signals?.isLive(this) ?? false
+  }
 
   /**
    * Wake the workers in this process immediately when new work is ready.
    */
   wakeWorker(): void {
     for (const listener of this.workListeners) listener()
+  }
+
+  /** Wake the workers of other processes after a change that no script announces. */
+  private async announceWork(key: 'waiting' | 'delayed'): Promise<void> {
+    if (!this.signals) return
+    await this.redisClient.send('PUBLISH', [this.getKey(key), '']).catch((err) => {
+      this.logger.debug(`Could not wake the workers of ${this.name}: ${toError(err).message}`)
+    })
   }
 
   private publishEvent(event: string, args: unknown[]): void {
@@ -688,6 +714,7 @@ export class Queue<T = any> {
       await holder.updateData(data)
       if (delayMs > 0) {
         await this.redisClient.send('ZADD', [this.getKey('delayed'), 'XX', String(Date.now() + delayMs), holderId])
+        await this.announceWork('delayed')
       }
     }
     holder.deduplicated = true
@@ -1115,6 +1142,8 @@ export class Queue<T = any> {
     await this.redisClient.del(this.getKey('meta:paused'))
     this.events.emitQueueResumed(this.name)
     this.wakeWorker()
+    // Workers of other processes have seen that there are jobs, but not that they may run
+    await this.announceWork('waiting')
     this.logger.info(`Queue ${this.name} resumed`)
   }
 

@@ -39,6 +39,12 @@ const worker = new Worker(queue, 5, async (job, signal) => {
 worker.start()
 ```
 
+### How Idle Workers Find Jobs
+
+With Redis, an idle worker is told about new jobs through pub/sub, whichever process adds them. It starts them at once and wakes up by itself when a delayed job is due or the rate limit allows the next one. It also looks for jobs once a second, in case a message was lost.
+
+For this, all workers that share a Redis client open one more connection. If the Redis user may not subscribe to channels (`&*` in its ACL), workers look for jobs up to ten times a second instead. So they do with the memory and database drivers.
+
 ## Worker Configuration
 
 ### QueueWorker Configuration Options
@@ -56,7 +62,8 @@ interface WorkerOptions {
   memory?: number
   // Per-job timeout in milliseconds (0 = no timeout)
   timeout?: number
-  // Sleep time in milliseconds when queues are empty
+  // Time in milliseconds between two looks for jobs when queues are empty. With Redis, workers
+  // are told about new jobs, and only look for them this often if that is not possible
   sleep?: number
   // Attempts for jobs that set none, neither themselves nor in their queue's
   // defaultJobOptions (default: 3)

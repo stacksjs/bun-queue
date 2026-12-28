@@ -75,6 +75,23 @@ const LEAVE_IDLE_STATE = `
 export const REMEMBERED_OUTCOMES = 10_000
 
 /**
+ * Lua functions that tell idle workers about a job, see `WorkSignals`: `pushed(list)` after adding
+ * one to a list, `scored(zset, jobId)` after adding one to a sorted set. A Redis user who may not
+ * publish can still add jobs.
+ */
+const ANNOUNCE = `
+local function pushed(list)
+  if redis.call('LLEN', list) == 1 then
+    redis.pcall('PUBLISH', list, '')
+  end
+end
+local function scored(zset, jobId)
+  if redis.call('ZRANGE', zset, 0, 0)[1] == jobId then
+    redis.pcall('PUBLISH', zset, '')
+  end
+end`
+
+/**
  * Scores in the prioritized zset: the highest priority first, and jobs of the same priority in
  * the order they became ready. Redis hands out the order, so it holds across processes.
  */
@@ -237,6 +254,7 @@ return startAt
     name: 'addJob',
     numberOfKeys: 9,
     lua: `
+${ANNOUNCE}
 ${RANK}
 if redis.call('EXISTS', KEYS[1]) == 1 then
   return { 0 }
@@ -293,12 +311,16 @@ if mode == 'delay' then
     redis.call('HSET', KEYS[5], jobId, ARGV[4])
   end
   redis.call('ZADD', KEYS[3], tonumber(ARGV[3]), jobId)
+  scored(KEYS[3], jobId)
 elseif mode == 'priority' then
   redis.call('ZADD', KEYS[4], rank(KEYS[7], ARGV[4]), jobId)
+  scored(KEYS[4], jobId)
 elseif mode == 'lifo' then
   redis.call('LPUSH', KEYS[2], jobId)
+  pushed(KEYS[2])
 elseif mode == 'wait' then
   redis.call('RPUSH', KEYS[2], jobId)
+  pushed(KEYS[2])
 elseif dependencies > 0 then
   redis.call('SADD', KEYS[8], jobId)
   redis.call('SADD', KEYS[9], unpack(ARGV, 10, 9 + dependencies))
@@ -691,6 +713,7 @@ return attemptsMade
     name: 'moveToDelayedRetry',
     numberOfKeys: 5,
     lua: `
+${ANNOUNCE}
 local jobId = ARGV[1]
 local expectedToken = ARGV[5]
 local preserveAttempt = ARGV[6] == '1'
@@ -734,6 +757,7 @@ if ARGV[7] and ARGV[7] ~= '' then
   redis.call('HSET', KEYS[5], jobId, ARGV[7])
 end
 redis.call('ZADD', KEYS[2], tonumber(ARGV[2]), jobId)
+scored(KEYS[2], jobId)
 return preserveAttempt and math.max(1, attemptsMade) or attemptsMade
 `.trim(),
   },
@@ -759,6 +783,7 @@ return preserveAttempt and math.max(1, attemptsMade) or attemptsMade
     name: 'retryImmediate',
     numberOfKeys: 6,
     lua: `
+${ANNOUNCE}
 ${RANK}
 local jobId = ARGV[1]
 local expectedToken = ARGV[4]
@@ -802,8 +827,10 @@ end
 redis.call('LREM', KEYS[2], 0, jobId)
 if ARGV[6] and ARGV[6] ~= '' then
   redis.call('ZADD', KEYS[5], rank(KEYS[6], ARGV[6]), jobId)
+  scored(KEYS[5], jobId)
 else
   redis.call('RPUSH', KEYS[2], jobId)
+  pushed(KEYS[2])
 end
 return preserveAttempt and math.max(1, attemptsMade) or attemptsMade
 `.trim(),
@@ -825,6 +852,7 @@ return preserveAttempt and math.max(1, attemptsMade) or attemptsMade
     name: 'retryFailedJob',
     numberOfKeys: 5,
     lua: `
+${ANNOUNCE}
 ${RANK}
 local removed = redis.call('LREM', KEYS[1], 0, ARGV[1])
 if removed == 0 then
@@ -840,8 +868,10 @@ end
 redis.call('LREM', KEYS[2], 0, ARGV[1])
 if ARGV[2] and ARGV[2] ~= '' then
   redis.call('ZADD', KEYS[4], rank(KEYS[5], ARGV[2]), ARGV[1])
+  scored(KEYS[4], ARGV[1])
 else
   redis.call('RPUSH', KEYS[2], ARGV[1])
+  pushed(KEYS[2])
 end
 return 1
 `.trim(),
@@ -1017,6 +1047,7 @@ return 0
     name: 'bulkResumeJob',
     numberOfKeys: 6,
     lua: `
+${ANNOUNCE}
 local jobId = ARGV[1]
 local removed = redis.call('LREM', KEYS[1], 0, jobId)
 if removed == 0 then
@@ -1035,10 +1066,13 @@ if delayScore and (priority or delayScore > tonumber(ARGV[2])) then
     redis.call('HSET', KEYS[6], jobId, priority)
   end
   redis.call('ZADD', KEYS[3], delayScore, jobId)
+  scored(KEYS[3], jobId)
 elseif prioScore then
   redis.call('ZADD', KEYS[5], prioScore, jobId)
+  scored(KEYS[5], jobId)
 else
   redis.call('RPUSH', KEYS[2], jobId)
+  pushed(KEYS[2])
 end
 return 1
 `.trim(),
@@ -1068,6 +1102,7 @@ return 1
     name: 'resolveDependency',
     numberOfKeys: 8,
     lua: `
+${ANNOUNCE}
 ${RANK}
 local jobId = ARGV[1]
 if redis.call('SISMEMBER', KEYS[3], jobId) == 0 then
@@ -1098,12 +1133,16 @@ if processAt > 0 then
     redis.call('HSET', KEYS[7], jobId, ARGV[6])
   end
   redis.call('ZADD', KEYS[5], processAt, jobId)
+  scored(KEYS[5], jobId)
 elseif ARGV[6] ~= '' then
   redis.call('ZADD', KEYS[6], rank(KEYS[8], ARGV[6]), jobId)
+  scored(KEYS[6], jobId)
 elseif ARGV[5] == '1' then
   redis.call('LPUSH', KEYS[4], jobId)
+  pushed(KEYS[4])
 else
   redis.call('RPUSH', KEYS[4], jobId)
+  pushed(KEYS[4])
 end
 return 0
 `.trim(),
@@ -1135,6 +1174,7 @@ return 0
     name: 'stalledRecover',
     numberOfKeys: 9,
     lua: `
+${ANNOUNCE}
 ${RANK}
 ${REMEMBER}
 local jobId = ARGV[1]
@@ -1185,8 +1225,10 @@ if stalledCount < maxStalled then
   redis.call('HINCRBY', KEYS[4], 'attemptsMade', 1)
   if ARGV[7] and ARGV[7] ~= '' then
     redis.call('ZADD', KEYS[6], rank(KEYS[8], ARGV[7]), jobId)
+    scored(KEYS[6], jobId)
   else
     redis.call('RPUSH', KEYS[2], jobId)
+    pushed(KEYS[2])
   end
   return wantEvicted and { 1 } or 1
 end
@@ -1615,6 +1657,7 @@ return popped
     name: 'updatePriority',
     numberOfKeys: 7,
     lua: `
+${ANNOUNCE}
 ${RANK}
 local jobId = ARGV[1]
 if redis.call('EXISTS', KEYS[2]) == 0 then
@@ -1623,8 +1666,10 @@ end
 if redis.call('ZREM', KEYS[1], jobId) == 1 or redis.call('LREM', KEYS[3], 0, jobId) > 0 then
   if ARGV[2] ~= '' then
     redis.call('ZADD', KEYS[1], rank(KEYS[7], ARGV[2]), jobId)
+    scored(KEYS[1], jobId)
   else
     redis.call('RPUSH', KEYS[3], jobId)
+    pushed(KEYS[3])
   end
 elseif redis.call('ZSCORE', KEYS[4], jobId) then
   if ARGV[2] ~= '' then

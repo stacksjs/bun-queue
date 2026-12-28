@@ -1,6 +1,6 @@
 import type { Queue } from './queue'
 import type { Job } from './job'
-import { claimJobs, drainRunningJobs, executeJob, untilAborted } from './job-execution'
+import { claimJobs, drainRunningJobs, executeJob, idleTime, untilAborted } from './job-execution'
 import { createLogger } from './logger'
 import { toError } from './utils'
 
@@ -21,7 +21,8 @@ export class Worker<T = any> {
   private readonly minPollDelayMs = 10
   private readonly maxPollDelayMs = 100
   private wakePending = false
-  private readonly onWork = (): void => this.wake()
+  /** Ends being woken for the jobs of a queue. */
+  private readonly unlisten = new Map<Queue<T>, () => void>()
   private readonly logger = createLogger('worker')
 
   /** With several queues, they take turns, and `concurrency` is for all of them together. */
@@ -49,21 +50,26 @@ export class Worker<T = any> {
     if (this.running)
       return
     this.running = true
-    for (const queue of this.queues) queue.workListeners.add(this.onWork)
+    for (const queue of this.queues) this.listen(queue)
     this.idleDelayMs = this.minPollDelayMs
     this.scheduleNextTick(0)
   }
 
   addQueue(queue: Queue<T>): void {
     this.queues.add(queue)
-    if (this.running) queue.workListeners.add(this.onWork)
+    if (this.running) this.listen(queue)
     this.wake()
+  }
+
+  private listen(queue: Queue<T>): void {
+    if (!this.unlisten.has(queue)) this.unlisten.set(queue, queue.onWork(() => this.wake()))
   }
 
   /** Take no more jobs from `queue` once this resolves. Those that are running finish. */
   async removeQueue(queue: Queue<T>): Promise<void> {
     this.queues.delete(queue)
-    queue.workListeners.delete(this.onWork)
+    this.unlisten.get(queue)?.()
+    this.unlisten.delete(queue)
     // It may be claiming from the queue right now
     await this.inFlightPoll?.catch(() => {})
   }
@@ -89,7 +95,8 @@ export class Worker<T = any> {
    */
   async stop(timeout = 10000): Promise<void> {
     this.running = false
-    for (const queue of this.queues) queue.workListeners.delete(this.onWork)
+    for (const end of this.unlisten.values()) end()
+    this.unlisten.clear()
     this.wakePending = false
     this.microtaskQueued = false
     this.microtaskBurst = 0
@@ -136,9 +143,11 @@ export class Worker<T = any> {
     if (!this.running) return
 
     let claimedCount = 0
+    let idleMs: number | null = null
     const pollPromise = (async () => {
       if (this.processing.size < this.concurrency) {
         claimedCount = await this.processJobs()
+        if (claimedCount === 0 && this.running) idleMs = await idleTime(this.queues).catch(() => null)
       }
     })()
 
@@ -160,6 +169,9 @@ export class Worker<T = any> {
         else if (woke || claimedCount > 0) {
           this.idleDelayMs = this.minPollDelayMs
           this.scheduleNextTick(0)
+        }
+        else if (idleMs !== null) {
+          this.scheduleNextTick(idleMs)
         }
         else {
           const nextDelay = this.idleDelayMs

@@ -51,6 +51,10 @@ const SKIPPED = { status: 'skipped' } as const
 /** How long a stopping worker waits for the jobs it aborted to be back in the queue. */
 const REQUEUE_GRACE_MS = 5000
 
+function claimLimitKey(queue: Queue<any>): string {
+  return `${queue.getKey('limit-starts')}:${queue.name}`
+}
+
 /**
  * Promote due delayed jobs, then claim up to `count` jobs under one lease token, fewer if the queue has a rate limit.
  */
@@ -70,11 +74,35 @@ export async function claimJobs(queue: Queue<any>, count: number): Promise<{ ids
       queue.getKey('prioritized'),
       queue.getKey('delayed-priorities'),
       queue.getKey('priority-seq'),
-      `${queue.getKey('limit-starts')}:${queue.name}`,
+      claimLimitKey(queue),
     ],
     [count.toString(), claimedAt.toString(), leaseToken, '100', limit ? String(limit.max) : '', limit ? String(limit.duration) : ''],
   ) as string[] | null
   return { ids: ids ?? [], leaseToken, claimedAt }
+}
+
+/**
+ * How long a worker that found no jobs in `queues` can wait before it looks again (ms): until a
+ * job is due or the rate limit allows one. It is woken for new jobs, but looks at least every
+ * `longest` ms, in case a message was lost. Null if it is not woken, and so has to poll.
+ */
+export async function idleTime(queues: Iterable<Queue<any>>, longest = 1000): Promise<number | null> {
+  const all = [...queues]
+  if (!all.every(queue => queue.noticesWork)) return null
+  const waits = await Promise.all(all.flatMap((queue) => {
+    const firstScore = async (key: string): Promise<number> => {
+      const first = await queue.redisClient.send('ZRANGE', [key, '0', '0', 'WITHSCORES']) as unknown[]
+      const score = first.flat()[1]
+      return score === undefined ? Number.POSITIVE_INFINITY : Number(score)
+    }
+    const now = Date.now()
+    const limit = queue.limiter?.claimLimit
+    return [
+      firstScore(queue.getKey('delayed')).then(due => due - now),
+      ...limit ? [firstScore(claimLimitKey(queue)).then(start => start + limit.duration - now)] : [],
+    ]
+  }))
+  return Math.max(1, Math.min(longest, ...waits))
 }
 
 /** Whether all of `work` settled within `ms`. */

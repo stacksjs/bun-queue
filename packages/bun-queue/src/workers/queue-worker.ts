@@ -7,7 +7,7 @@ import { EventEmitter } from 'node:events'
 import process from 'node:process'
 import { emitSafely } from '../events'
 import { FailedJobManager } from '../failed'
-import { claimJobs, drainRunningJobs, executeJob } from '../job-execution'
+import { claimJobs, drainRunningJobs, executeJob, idleTime } from '../job-execution'
 import { JobProcessor } from '../job-processor'
 import { createLogger } from '../logger'
 import { createWorkerManager, getQueueManager } from '../queue-manager'
@@ -25,7 +25,7 @@ export interface WorkerOptions {
   delay?: number
   memory?: number // Memory limit in MB
   timeout?: number // Job timeout in ms
-  sleep?: number // Sleep time when no jobs in ms
+  sleep?: number // Time between two looks for jobs in ms when there are none, where Redis can't tell about new ones
   /** Attempts for a job that sets none (default: 3). */
   maxTries?: number
   force?: boolean
@@ -111,6 +111,8 @@ export class QueueWorker {
   private stopStatus = 0
   private workPromise: Promise<void> | null = null
   private sleepCancel: (() => void) | null = null
+  /** Whether there may be new jobs since the last look for them. */
+  private workPending = false
   private readonly activeTasks = new Set<Promise<void>>()
   private readonly activeControllers = new Set<AbortController>()
   private queueCursor = 0
@@ -219,6 +221,11 @@ export class QueueWorker {
 
     this.logger.info(`Starting worker "${this.options.name}" on ${this.options.connection} (${this.options.queues.join(', ')})`)
 
+    const listening = this.getQueues().map(queue => queue.onWork(() => {
+      this.workPending = true
+      this.sleepCancel?.()
+    }))
+
     const loop = (async () => {
       try {
         while (!this.shouldStop) {
@@ -237,6 +244,7 @@ export class QueueWorker {
           }
 
           let claimed = 0
+          this.workPending = false
           try {
             claimed = await this.claimAndLaunchJobs()
           }
@@ -250,7 +258,7 @@ export class QueueWorker {
             if (this.activeTasks.size > 0) {
               await Promise.race([
                 Promise.race(this.activeTasks),
-                this.sleep(this.options.sleep),
+                this.waitForWork(),
               ])
               continue
             }
@@ -258,7 +266,7 @@ export class QueueWorker {
               this.logger.info('No jobs available, stopping worker (stopWhenEmpty)')
               break
             }
-            await this.sleep(this.options.sleep)
+            await this.waitForWork()
           }
           else if (this.options.concurrency === 1 && this.activeTasks.size > 0) {
             await Promise.allSettled(this.activeTasks)
@@ -276,6 +284,7 @@ export class QueueWorker {
         }
       }
       finally {
+        for (const end of listening) end()
         this.isRunning = false
         this.workPromise = null
         this.emit('workerStopping', this.stopStatus)
@@ -463,6 +472,21 @@ export class QueueWorker {
     }
 
     return false
+  }
+
+  private getQueues(): Queue<any>[] {
+    const connection = this.manager.connection(this.options.connection)
+    return this.options.queues.map(name => connection.queue(name))
+  }
+
+  /** Wait until there may be a job to run, or a limit of this worker is reached. */
+  private async waitForWork(): Promise<void> {
+    const idleMs = await idleTime(this.getQueues(), Math.max(1000, this.options.sleep)).catch(() => null)
+    if (this.workPending || this.shouldStop) return
+    const timeLeft = this.options.maxTime > 0
+      ? this.startTime.getTime() + this.options.maxTime * 1000 - Date.now()
+      : Number.POSITIVE_INFINITY
+    await this.sleep(Math.min(idleMs ?? this.options.sleep, timeLeft))
   }
 
   /** Wait for `ms`, or until `sleepCancel()`. Keeps the process alive, as a waiting worker must. */
