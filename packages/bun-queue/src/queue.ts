@@ -12,6 +12,7 @@ import { config } from './config'
 import { CronScheduler } from './cron-scheduler'
 import { DeadLetterQueue } from './dead-letter-queue'
 import { DistributedLock } from './distributed-lock'
+import { DatabaseRedisClient, MemoryRedisClient } from './drivers'
 import { escapeGlob } from './drivers/glob'
 import { JobCancelledError, LockContentionError } from './errors'
 import { JobEvents } from './events'
@@ -20,7 +21,9 @@ import { createJobProcessor } from './job-processor'
 import { LeaderElection } from './leader-election'
 import { createLogger } from './logger'
 import { Metrics } from './metrics'
+import { registerQueue, unregisterQueue } from './queue-registry'
 import { RateLimiter } from './rate-limiter'
+import { encodeEvent, eventsChannel } from './remote-events'
 import { StalledJobChecker } from './stalled-checker'
 import {
   encodePriorityScore,
@@ -29,6 +32,7 @@ import {
   hasExternalClient,
   mergeOptions,
   normalizeHash,
+  queueKeyPrefix,
   safeSerializeJobData,
   scanKeys,
   toError,
@@ -139,6 +143,7 @@ export class Queue<T = any> {
   private initializationError: Error | null = null
   private horizontalScalingStartPromise: Promise<void> | null = null
   private closed = false
+  private registered = false
   private jobProcessor: JobProcessor
   private _horizontalScalingInterval: ReturnType<typeof setInterval> | null = null
 
@@ -147,10 +152,13 @@ export class Queue<T = any> {
     this.prefix = options?.prefix ?? config.prefix ?? 'queue'
     this.ownsRedisClient = !hasExternalClient(options)
     this.redisClient = getRedisClient(options)
-    const useHashTags = options?.clusterHashTags ?? config.clusterHashTags ?? false
-    this.keyPrefix = useHashTags ? `${this.prefix}:{${this.name}}` : `${this.prefix}:${this.name}`
+    this.keyPrefix = queueKeyPrefix(name, options)
     this.logLevel = options?.logLevel ?? config.logLevel ?? 'info'
     this.events = new JobEvents(name, this.logLevel)
+    const canPublish = !(this.redisClient instanceof MemoryRedisClient || this.redisClient instanceof DatabaseRedisClient)
+    if (canPublish && (options?.publishEvents ?? config.publishEvents ?? true)) {
+      this.events.publisher = (event, args) => this.publishEvent(event, args)
+    }
     this.defaultJobOptions = options?.defaultJobOptions
     this.cleanupConfig = options?.cleanup ?? config.cleanup
     this.maxQueueSize = options?.maxQueueSize && Number.isFinite(options.maxQueueSize) && options.maxQueueSize > 0
@@ -228,6 +236,24 @@ export class Queue<T = any> {
    */
   wakeWorker(): void {
     this.worker?.wake()
+  }
+
+  private publishEvent(event: string, args: unknown[]): void {
+    const message = encodeEvent(event, args)
+    if (!message || !this.redisClient.connected) return
+    this.redisClient.publish(eventsChannel(this.keyPrefix), message).catch((err) => {
+      this.logger.debug(`Could not publish ${event}: ${toError(err).message}`)
+    })
+  }
+
+  /** List this queue for `listQueues()` once it is put to use. */
+  private register(): void {
+    if (this.registered) return
+    this.registered = true
+    registerQueue(this.redisClient, this.prefix, this.name, this.keyPrefix).catch((err) => {
+      this.registered = false
+      this.logger.debug(`Could not register queue ${this.name}: ${toError(err).message}`)
+    })
   }
 
   private initializeHorizontalScaling(options: QueueConfig): void {
@@ -374,6 +400,7 @@ export class Queue<T = any> {
   ): Promise<Job<T>> {
     try {
       await this.ensureReady()
+      this.register()
 
       const opts = mergeOptions(options, this.defaultJobOptions)
 
@@ -971,6 +998,7 @@ export class Queue<T = any> {
   ): void {
     if (this.closed) return
     const prevWorker = this.worker
+    this.register()
     const nextWorker = new Worker<T>(this, concurrency, handler)
     this.worker = nextWorker
 
@@ -1482,6 +1510,8 @@ export class Queue<T = any> {
       }
     }
     await this.deleteKeysChunked(await this.findOwnKeys())
+    await unregisterQueue(this.redisClient, this.prefix, this.name)
+    this.registered = false
     this.events.emitQueueObliterated(this.name)
     this.logger.info(`Queue ${this.name} obliterated`)
   }
@@ -1595,6 +1625,7 @@ export class Queue<T = any> {
 
   async scheduleCron(options: CronJobOptions<T>): Promise<string> {
     await this.ensureReady()
+    this.register()
     return this.cronScheduler.schedule(options)
   }
 

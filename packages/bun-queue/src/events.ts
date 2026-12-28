@@ -21,9 +21,15 @@ export function emitSafely(emitter: EventEmitter, event: string, args: unknown[]
   }
 }
 
+export interface EventPublisher {
+  (event: string, args: unknown[]): void
+}
+
 export class JobEvents extends EventEmitter {
   private readonly logger = createLogger('events')
   private readonly queueName: string
+  /** Also told about every event, to pass it on to other processes. */
+  publisher: EventPublisher | null = null
 
   constructor(queueName: string, logLevel?: LogLevel) {
     super()
@@ -64,8 +70,14 @@ export class JobEvents extends EventEmitter {
     return super.removeListener(event, listener)
   }
 
-  private safeEmit(event: string, ...args: any[]): void {
+  /** Call the listeners of this instance only. */
+  protected dispatch(event: string, args: unknown[]): void {
     emitSafely(this, event, args, this.logger)
+  }
+
+  private safeEmit(event: string, ...args: any[]): void {
+    this.publisher?.(event, args)
+    this.dispatch(event, args)
   }
 
   emitJobAdded(jobId: string, name: string): void {

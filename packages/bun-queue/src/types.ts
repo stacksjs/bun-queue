@@ -73,6 +73,11 @@ export interface QueueConfig {
    * queue hash to the same slot in Redis Cluster (prevents CROSSSLOT errors).
    */
   clusterHashTags?: boolean
+  /**
+   * Publish the events of this queue to other processes, which receive them through
+   * `RemoteQueueEvents`. Default true; only Redis-compatible drivers can do this.
+   */
+  publishEvents?: boolean
   defaultJobOptions?: JobOptions
   limiter?: RateLimiter
   metrics?: {

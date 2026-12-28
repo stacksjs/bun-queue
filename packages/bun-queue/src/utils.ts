@@ -55,6 +55,13 @@ export function resolveRedisUrl(queueConfig?: QueueConfig): string {
   )
 }
 
+/** The start of every key a queue stores. */
+export function queueKeyPrefix(name: string, options?: Pick<QueueConfig, 'prefix' | 'clusterHashTags'>): string {
+  const prefix = options?.prefix ?? config.prefix ?? 'queue'
+  const useHashTags = options?.clusterHashTags ?? config.clusterHashTags ?? false
+  return useHashTags ? `${prefix}:{${name}}` : `${prefix}:${name}`
+}
+
 /**
  * Checks whether the config supplies a caller-owned client instance.
  */

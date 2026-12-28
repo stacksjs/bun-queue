@@ -26,6 +26,8 @@ export {
 export { DistributedLock, type FencedLockResult, type LockOptions } from './distributed-lock'
 export { DatabaseRedisClient, executeBundledScriptSync, getDefaultMemoryStore, MemoryRedisClient, MemoryStore } from './drivers'
 export { JobEvents } from './events'
+export { listQueues, type QueueListing } from './queue-registry'
+export { RemoteQueueEvents } from './remote-events'
 export {
   DatabaseFailedJobProvider,
   type FailedJob,
