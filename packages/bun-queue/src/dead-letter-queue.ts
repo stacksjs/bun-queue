@@ -29,7 +29,6 @@ export class DeadLetterQueue<T = any> {
     this.options = {
       queueSuffix: options.queueSuffix ?? '-dead-letter',
       maxRetries: options.maxRetries ?? 3,
-      processFailed: options.processFailed ?? false,
       removeFromOriginalQueue: options.removeFromOriginalQueue ?? true,
       enabled: options.enabled ?? true,
       ttlSeconds: options.ttlSeconds,

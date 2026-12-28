@@ -41,7 +41,6 @@ export class QueueManager {
         ...config?.connections,
       },
       failed: config?.failed,
-      batching: config?.batching,
     }
     const defaultConn = this.config.connections?.[this.config.default || 'redis']
     const logLevel = defaultConn?.logLevel ?? globalConfig.logLevel

@@ -165,11 +165,6 @@ export interface QueueManagerConfig {
     /** Keep only this many records, the newest ones. */
     maxCount?: number
   }
-  batching?: {
-    driver: QueueDriverName
-    table?: string
-    prefix?: string
-  }
 }
 
 export interface QueueConnectionConfig extends QueueConfig {
@@ -379,7 +374,6 @@ export interface PriorityQueueOptions {
 export interface DeadLetterQueueOptions {
   queueSuffix?: string // Suffix to append to the queue name for the dead letter queue, defaults to '-dead-letter'
   maxRetries?: number // Maximum number of retries before moving to dead letter queue, defaults to 3
-  processFailed?: boolean // Whether to automatically process failed jobs, defaults to false
   removeFromOriginalQueue?: boolean // Whether to remove the job from the original queue's failed list, defaults to true
   enabled?: boolean // Whether the dead letter queue is enabled by default, defaults to false
   ttlSeconds?: number // Optional TTL in seconds for dead-lettered job hashes

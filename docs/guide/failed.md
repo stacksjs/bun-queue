@@ -214,7 +214,6 @@ const mainQueue = new Queue('tasks')
 const dlq = new DeadLetterQueue(mainQueue, {
   queueSuffix: '-dlq',
   maxRetries: 3,
-  processFailed: false,
 })
 
 // Move a failed job to DLQ manually

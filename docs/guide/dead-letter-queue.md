@@ -33,7 +33,6 @@ const queue = new Queue('emails', {
 interface DeadLetterQueueOptions {
   queueSuffix?: string           // Suffix for DLQ name (default: '-dead-letter')
   maxRetries?: number            // Max retries before moving to DLQ (default: 3)
-  processFailed?: boolean        // Auto-process failed jobs (default: false)
   removeFromOriginalQueue?: boolean  // Remove from failed list (default: true)
   enabled?: boolean              // Enable DLQ (default: false)
 }
