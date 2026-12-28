@@ -1,6 +1,8 @@
 import type { Job } from './job'
 import type { BackoffOptions, JobOptions } from './types'
 import { JobTimeoutError } from './errors'
+import { untilAborted } from './job-execution'
+import { middlewareOf } from './job-middleware'
 import { type JobConstructor, registerJob } from './job-registry'
 import { JobMiddlewareStack } from './middleware'
 import { getQueueManager } from './queue-manager'
@@ -73,6 +75,23 @@ function cloneJobPreservingPrototype<T extends object>(instance: T): T {
   return Object.assign(Object.create(Object.getPrototypeOf(instance)), instance)
 }
 
+/** Run a job here and now, with its middleware and timeout. */
+export async function executeSync(job: JobContract, args: any[]): Promise<any> {
+  const run = async (): Promise<any> => new JobMiddlewareStack(job, middlewareOf(job)).execute(async () => job.handle(...args))
+  const timeout = Number(job.timeout)
+  if (!Number.isFinite(timeout) || timeout <= 0) return run()
+
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(new JobTimeoutError(timeout)), timeout)
+  timer.unref?.()
+  try {
+    return await untilAborted(controller.signal, run())
+  }
+  finally {
+    clearTimeout(timer)
+  }
+}
+
 /**
  * Base class for Laravel-inspired job classes.
  * Automatically registers subclasses in `JobRegistry` so workers can rehydrate
@@ -122,31 +141,7 @@ implements JobContract<TArgs, TResult>, InteractsWithQueue, Dispatchable<TArgs, 
    * Execute this job synchronously right now (running its middleware stack and timeout).
    */
   async dispatchSync(...args: TArgs): Promise<TResult> {
-    const execute = async (): Promise<TResult> => {
-      const rawMw = typeof this.middleware === 'function' ? this.middleware() : this.middleware
-      const middlewares = Array.isArray(rawMw) ? rawMw : []
-      if (middlewares.length > 0) {
-        const stack = new JobMiddlewareStack(this, middlewares)
-        return stack.execute(async () => this.handle(...args))
-      }
-      return this.handle(...args)
-    }
-
-    if (this.timeout && this.timeout > 0) {
-      let handle: ReturnType<typeof setTimeout> | null = null
-      try {
-        const timeoutPromise = new Promise<never>((_, reject) => {
-          handle = setTimeout(() => reject(new JobTimeoutError(this.timeout!)), this.timeout)
-          if (typeof handle.unref === 'function') handle.unref()
-        })
-        return await Promise.race([execute(), timeoutPromise])
-      }
-      finally {
-        if (handle) clearTimeout(handle)
-      }
-    }
-
-    return execute()
+    return executeSync(this, args)
   }
 
   async dispatchIf(condition: boolean, ...args: TArgs): Promise<Job<any> | null> {
@@ -208,8 +203,7 @@ implements JobContract<TArgs, TResult>, InteractsWithQueue, Dispatchable<TArgs, 
   }
 
   withMiddleware(...middleware: JobMiddleware[]): this {
-    const existing = typeof this.middleware === 'function' ? this.middleware() : (this.middleware || [])
-    this.middleware = [...existing, ...middleware]
+    this.middleware = [...middlewareOf(this), ...middleware]
     return this
   }
 

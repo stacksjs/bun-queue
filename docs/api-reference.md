@@ -604,6 +604,23 @@ class MyJob extends JobBase {
 }
 ```
 
+A job gets the middleware of its class, from a field like this one, a `static middleware()` method or `withMiddleware()` on the single job. In a queue, middleware is stored as its class and settings, so it reaches the worker in all of these cases. Two kinds can't be stored and have to come from the class, which the worker has too; dispatching throws if they don't:
+
+- middleware with functions in it, such as `skipIf` or a key that is a function
+- your own classes, unless you register them in every process. Their fields must be plain data
+
+```typescript
+class ForTenant implements JobMiddleware {
+  constructor(private readonly tenant: string) {}
+  async handle(job, next) { /* ... */ return next() }
+}
+registerMiddleware(ForTenant)
+
+await new MyJob().withMiddleware(new ForTenant('acme')).dispatch()
+```
+
+`rateLimit`, `throttle`, `throttlesExceptions` and `withoutOverlapping` put a job that has to wait back in the queue without using up an attempt: until the window ends, or for one second when another job is running. `releaseAfter(seconds)` changes that, `backoff(seconds)` for `throttlesExceptions`. With `dontRelease()`, `rateLimit`, `throttle` and `withoutOverlapping` let the attempt fail instead.
+
 ### Available Middleware
 
 | Middleware | Factory | Description |
@@ -613,7 +630,7 @@ class MyJob extends JobBase {
 | `ThrottleMiddleware` | `middleware.throttle(max, everySeconds?, keyPrefix?)` | Throttle execution (interval in seconds) |
 | `WithoutOverlappingMiddleware` | `middleware.withoutOverlapping(keyOrExpire?, expireAfterSeconds?)` | Prevent concurrent execution (lock TTL in seconds) |
 | `CircuitBreakerMiddleware` | `middleware.circuitBreaker(keyName, failureThreshold?, cooldownSeconds?, windowSeconds?)` | Open/half-open circuit breaker |
-| `ThrottlesExceptionsMiddleware` | `middleware.throttlesExceptions(maxAttempts?, decaySeconds?)` | Back off repeated exceptions (window in seconds) |
+| `ThrottlesExceptionsMiddleware` | `middleware.throttlesExceptions(maxAttempts?, decaySeconds?)` | Pause jobs after repeated exceptions (window in seconds) |
 | `SkipIfMiddleware` | `middleware.skipIf(condition)` | Conditionally skip execution |
 | `SkipIfBatchCancelledMiddleware` | `middleware.skipIfBatchCancelled()` | Skip when parent batch is cancelled |
 | `LoggingMiddleware` | `middleware.logging(onLog?)` | Structured lifecycle logging |

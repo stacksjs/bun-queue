@@ -17,6 +17,8 @@ import { escapeGlob } from './drivers/glob'
 import { JobCancelledError, LockContentionError } from './errors'
 import { JobEvents } from './events'
 import { Job } from './job'
+import { storeMiddleware } from './job-middleware'
+import { getJobName, type JobConstructor } from './job-registry'
 import { recordBatchOutcome } from './jobs/batch-store'
 import { createJobProcessor } from './job-processor'
 import { LeaderElection } from './leader-election'
@@ -53,11 +55,13 @@ export function serializeJobContract(
     if (key === 'job' || key === 'middleware' || typeof value === 'function') continue
     payload[key] = value
   }
+  const middleware = storeMiddleware(job)
   return {
-    class: job.constructor.name,
+    class: getJobName(job.constructor as JobConstructor),
     method: 'handle',
     args,
     payload,
+    ...(middleware && { middleware }),
     ...extra,
   }
 }
@@ -1699,7 +1703,7 @@ export class Queue<T = any> {
   async dispatchJob(job: JobContract, ...args: any[]): Promise<Job<any>> {
     await this.ensureReady()
     const uniqueId = job.uniqueId?.()
-    const extra: Record<string, any> = {}
+    const jobData = serializeJobContract(job, args)
     let uniqueLockKey: string | undefined
     let uniqueLockToken: string | undefined
 
@@ -1734,11 +1738,10 @@ export class Queue<T = any> {
         }
       }
 
-      extra._uniqueKey = uniqueLockKey
-      extra._uniqueToken = uniqueLockToken
+      jobData._uniqueKey = uniqueLockKey
+      jobData._uniqueToken = uniqueLockToken
     }
 
-    const jobData = serializeJobContract(job, args, extra)
     const jobOptions: JobOptions = {
       delay: job.delay,
       attempts: job.tries,

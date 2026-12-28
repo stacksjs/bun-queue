@@ -1,8 +1,8 @@
 import type { Job } from './job'
 import type { JobContract } from './job-base'
 import type { BackoffOptions } from './types'
+import { executeSync } from './job-base'
 import { registerHandler, unregisterHandler } from './job-registry'
-import { JobMiddlewareStack } from './middleware'
 import { serializeJobContract } from './queue'
 import { getQueueManager } from './queue-manager'
 import { generateId } from './utils'
@@ -139,7 +139,7 @@ export class DispatchableChain implements DispatchChain {
     if (typeof job.dispatchSync === 'function') {
       return job.dispatchSync(...this.args)
     }
-    return executeContractSync(job, this.args)
+    return executeSync(job, this.args)
   }
 
   async dispatchIf(condition: boolean): Promise<Job<any> | null> {
@@ -166,42 +166,11 @@ export async function dispatch(job: JobContract, ...args: any[]): Promise<Job<an
   return queue.dispatchJob(job, ...args)
 }
 
-async function executeContractSync(job: JobContract, args: any[]): Promise<any> {
-  const run = async (): Promise<any> => {
-    const mwProp = (job as any).middleware
-    const rawMw = typeof mwProp === 'function' ? mwProp.call(job) : mwProp
-    const middlewares = Array.isArray(rawMw) ? rawMw : []
-    if (middlewares.length > 0) {
-      return new JobMiddlewareStack(job, middlewares).execute(() => Promise.resolve(job.handle(...args)))
-    }
-    return job.handle(...args)
-  }
-
-  const timeoutMs = Number(job.timeout)
-  if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
-    let timer: ReturnType<typeof setTimeout> | null = null
-    try {
-      return await Promise.race([
-        run(),
-        new Promise<never>((_, reject) => {
-          timer = setTimeout(() => reject(new Error(`Job timed out after ${timeoutMs}ms`)), timeoutMs)
-          if (typeof timer.unref === 'function') timer.unref()
-        }),
-      ])
-    }
-    finally {
-      if (timer) clearTimeout(timer)
-    }
-  }
-
-  return run()
-}
-
 export async function dispatchSync(job: JobContract, ...args: any[]): Promise<any> {
   if (typeof job.dispatchSync === 'function') {
     return job.dispatchSync(...args)
   }
-  return executeContractSync(job, args)
+  return executeSync(job, args)
 }
 
 export async function dispatchIf(condition: boolean, job: JobContract, ...args: any[]): Promise<Job<any> | null> {

@@ -3,6 +3,7 @@ import type { JobContract, JobMiddleware } from './job-base'
 import type { LogLevel } from './types'
 import { JobManualFailError, JobManualReleaseError, JobTimeoutError, UnprocessableJobError } from './errors'
 import { isFinalFailure, untilAborted } from './job-execution'
+import { middlewareOf, restoreMiddleware } from './job-middleware'
 import { getRegisteredHandler, getRegisteredJob, unregisterHandler } from './job-registry'
 import { createLogger } from './logger'
 import { JobMiddlewareStack } from './middleware'
@@ -63,56 +64,12 @@ export class JobProcessor {
     )
   }
 
-  private resolveInstanceMiddleware(instance: JobContract, JobClass?: any): JobMiddleware[] {
-    const rawProp = (instance as any).middleware
-    if (typeof rawProp === 'function') {
-      try {
-        const res = rawProp.call(instance)
-        return Array.isArray(res) ? res : []
-      }
-      catch {
-        return []
-      }
-    }
-    if (Array.isArray(rawProp) && rawProp.length > 0) {
-      return rawProp
-    }
-
-    if (JobClass) {
-      const staticMw = (JobClass as { middleware?: () => JobMiddleware[] }).middleware
-      if (typeof staticMw === 'function') {
-        try {
-          const res = staticMw()
-          return Array.isArray(res) ? res : []
-        }
-        catch {
-          return []
-        }
-      }
-      // Only instantiate 0-arg class as last resort if class actually has no required constructor args
-      if (typeof JobClass === 'function' && JobClass.length === 0) {
-        try {
-          const defaults = new JobClass()
-          const defMw = typeof defaults.middleware === 'function' ? defaults.middleware() : defaults.middleware
-          if (Array.isArray(defMw) && defMw.length > 0) {
-            return defMw
-          }
-        }
-        catch {
-          return []
-        }
-      }
-    }
-
-    return []
-  }
-
   /**
    * Rehydrate a `JobBase` class instance from the registry and copy serialized payload properties.
    */
-  private rehydrateJobInstance(jobData: any): { instance: JobContract, JobClass?: any } {
+  private rehydrateJobInstance(jobData: any): { instance: JobContract, middleware: () => JobMiddleware[] } {
     if (jobData.job && typeof jobData.job.handle === 'function') {
-      return { instance: jobData.job as JobContract }
+      return { instance: jobData.job, middleware: () => middlewareOf(jobData.job) }
     }
 
     const JobClass = getRegisteredJob(jobData.class)
@@ -128,11 +85,11 @@ export class JobProcessor {
       Object.assign(instance, sourcePayload)
     }
 
-    return { instance, JobClass }
+    return { instance, middleware: () => restoreMiddleware(jobData.middleware, instance, JobClass) }
   }
 
   private async processJobClass(queueJob: Job<any>, jobData: any, ctx: ProcessExecutionContext = {}): Promise<any> {
-    const { instance: jobInstance, JobClass } = this.rehydrateJobInstance(jobData)
+    const { instance: jobInstance, middleware } = this.rehydrateJobInstance(jobData)
     const args: any[] = Array.isArray(jobData.args) ? jobData.args : []
     const methodName: string = jobData.method || 'handle'
 
@@ -143,13 +100,8 @@ export class JobProcessor {
 
     this.logger.debug(`Processing job class ${jobData.class}.${methodName} (job ${queueJob.id})`)
 
-    const instanceMw = this.resolveInstanceMiddleware(jobInstance, JobClass)
-    const allMiddleware: JobMiddleware[] = [
-      ...(ctx.workerMiddleware || []),
-      ...instanceMw,
-    ]
-
     try {
+      const allMiddleware = [...(ctx.workerMiddleware || []), ...middleware()]
       const invokeHandler = async (j: JobContract): Promise<any> => {
         const fn = (j as Record<string, any>)[methodName]
         if (typeof fn !== 'function') {

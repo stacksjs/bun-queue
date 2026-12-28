@@ -62,6 +62,7 @@ export {
   type ShouldBeUnique,
   type ShouldQueue,
 } from './job-base'
+export { registerMiddleware } from './job-middleware'
 export {
   createJobProcessor,
   getGlobalJobProcessor,

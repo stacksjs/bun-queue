@@ -24,6 +24,15 @@ export function getRegisteredJob(name: string): JobConstructor | undefined {
   return jobClassRegistry.get(name)
 }
 
+/** The name that a job class is registered under, by default the one of the class. */
+export function getJobName(JobClass: JobConstructor): string {
+  if (jobClassRegistry.get(JobClass.name) === JobClass) return JobClass.name
+  for (const [name, registered] of jobClassRegistry) {
+    if (registered === JobClass) return name
+  }
+  return JobClass.name
+}
+
 export function getRegisteredJobs(): string[] {
   return Array.from(jobClassRegistry.keys())
 }
