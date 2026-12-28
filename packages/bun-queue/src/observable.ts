@@ -108,7 +108,8 @@ export class QueueObservable {
       if (!fromRedis) {
         throw new Error(`Observable ${observableId} not found`)
       }
-      observable = fromRedis
+      // It may say that it is running, but if so in another process, which may have died
+      observable = { ...fromRedis, running: false }
       this.observables.set(observableId, observable)
     }
 
