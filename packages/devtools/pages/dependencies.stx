@@ -15,8 +15,11 @@
 
 @section('content')
 <script client>
-  useHead({ title: 'Dependencies — bun-queue' })
+  import { connectDashboardSocket } from '../functions/realtime'
   import { useDependencies } from '../stores/dependencies'
+
+  useHead({ title: 'Dependencies — bun-queue' })
+
 
   const STATUS_COLORS: Record<string, string> = {
     completed: '#10b981',
@@ -66,7 +69,6 @@
   }
 
   const depsStore = useDependencies()
-  const { connectDashboardSocket } = stx.helpers
 
   let simulation: any = null
 

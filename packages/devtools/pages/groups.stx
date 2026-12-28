@@ -6,8 +6,11 @@
 
 @section('content')
 <script client>
-  useHead({ title: 'Groups — bun-queue' })
+  import { connectDashboardSocket } from '../functions/realtime'
   import { useGroups } from '../stores/groups'
+
+  useHead({ title: 'Groups — bun-queue' })
+
 
   interface Group {
     id: string
@@ -23,7 +26,6 @@
   }
 
   const groupsStore = useGroups()
-  const { connectDashboardSocket } = stx.helpers
   const allGroups = groupsStore.data
   const loading = groupsStore.loading
   const errorMessage = derived<string>(() => groupsStore.error() || '')
@@ -115,36 +117,34 @@
 
     <!-- Group cards grid -->
     <div :show='!loading() && !errorMessage() && filteredGroups().length > 0' class='grid gap-4 grid-cols-1 md:grid-cols-2 lg:grid-cols-3'>
-      <template @for='group in filteredGroups()'>
-        <div class='flex flex-col p-5 bg-[#141419] border border-zinc-800 rounded-lg hover:border-indigo-500 duration-150 transition-colors'>
-          <div class='flex items-center justify-between mb-4'>
-            <span class='font-semibold text-[0.9375rem] text-zinc-50'>{{ group.name || group.id || 'Unknown' }}</span>
-            <span class='px-2 py-0.5 font-semibold tabular-nums text-[0.6875rem] text-indigo-400 bg-indigo-500/15 rounded-full'>{{ groupJobCount(group) }} jobs</span>
-          </div>
+      <div @for='group in filteredGroups()' class='flex flex-col p-5 bg-[#141419] border border-zinc-800 rounded-lg hover:border-indigo-500 duration-150 transition-colors'>
+        <div class='flex items-center justify-between mb-4'>
+          <span class='font-semibold text-[0.9375rem] text-zinc-50'>{{ group.name || group.id || 'Unknown' }}</span>
+          <span class='px-2 py-0.5 font-semibold tabular-nums text-[0.6875rem] text-indigo-400 bg-indigo-500/15 rounded-full'>{{ groupJobCount(group) }} jobs</span>
+        </div>
 
-          <div class='flex flex-wrap gap-4 mb-4'>
-            <div class='flex gap-1.5 items-center text-xs'>
-              <span class='shrink-0 h-1.5 w-1.5 bg-indigo-500 rounded-full'></span>
-              <span class='text-zinc-400'>Active</span>
-              <span class='font-semibold tabular-nums text-zinc-200'>{{ group.active || group.activeJobs || 0 }}</span>
-            </div>
-            <div class='flex gap-1.5 items-center text-xs'>
-              <span class='shrink-0 h-1.5 w-1.5 bg-emerald-500 rounded-full'></span>
-              <span class='text-zinc-400'>Completed</span>
-              <span class='font-semibold tabular-nums text-zinc-200'>{{ group.completed || group.completedJobs || 0 }}</span>
-            </div>
-            <div class='flex gap-1.5 items-center text-xs'>
-              <span class='shrink-0 h-1.5 w-1.5 bg-red-500 rounded-full'></span>
-              <span class='text-zinc-400'>Failed</span>
-              <span class='font-semibold tabular-nums text-zinc-200'>{{ group.failed || group.failedJobs || 0 }}</span>
-            </div>
+        <div class='flex flex-wrap gap-4 mb-4'>
+          <div class='flex gap-1.5 items-center text-xs'>
+            <span class='shrink-0 h-1.5 w-1.5 bg-indigo-500 rounded-full'></span>
+            <span class='text-zinc-400'>Active</span>
+            <span class='font-semibold tabular-nums text-zinc-200'>{{ group.active || group.activeJobs || 0 }}</span>
           </div>
-
-          <div class='flex justify-end mt-auto pt-3 border-t border-zinc-800'>
-            <StxLink :to='"/groups/" + encodeURIComponent(group.id || group.name)' class='font-medium no-underline text-[0.8125rem] text-indigo-400 hover:text-indigo-300 hover:underline duration-150 transition-colors'>View Details &rarr;</StxLink>
+          <div class='flex gap-1.5 items-center text-xs'>
+            <span class='shrink-0 h-1.5 w-1.5 bg-emerald-500 rounded-full'></span>
+            <span class='text-zinc-400'>Completed</span>
+            <span class='font-semibold tabular-nums text-zinc-200'>{{ group.completed || group.completedJobs || 0 }}</span>
+          </div>
+          <div class='flex gap-1.5 items-center text-xs'>
+            <span class='shrink-0 h-1.5 w-1.5 bg-red-500 rounded-full'></span>
+            <span class='text-zinc-400'>Failed</span>
+            <span class='font-semibold tabular-nums text-zinc-200'>{{ group.failed || group.failedJobs || 0 }}</span>
           </div>
         </div>
-      </template>
+
+        <div class='flex justify-end mt-auto pt-3 border-t border-zinc-800'>
+          <StxLink :to='"/groups/" + encodeURIComponent(group.id || group.name)' class='font-medium no-underline text-[0.8125rem] text-indigo-400 hover:text-indigo-300 hover:underline duration-150 transition-colors'>View Details &rarr;</StxLink>
+        </div>
+      </div>
     </div>
   </div>
 </div>

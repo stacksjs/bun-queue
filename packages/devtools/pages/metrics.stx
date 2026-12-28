@@ -11,10 +11,11 @@
 
 @section('content')
 <script client>
-  useHead({ title: 'Metrics — bun-queue' })
+  import { chartOptions, countLabel, createLineDataset, timeLabels, upsertChart } from '../functions/charts'
   import { useStats } from '../stores/stats'
 
-  const { chartOptions, countLabel, createLineDataset, timeLabels, upsertChart } = stx.helpers
+  useHead({ title: 'Metrics — bun-queue' })
+
 
   interface MetricsData {
     interval: number
@@ -129,15 +130,13 @@
       <p class='mt-1 text-sm text-zinc-400'>Job throughput, processing time, and error analysis</p>
     </div>
     <div class='flex gap-1 p-1 bg-[#141419] border border-zinc-800 rounded-md' role='group' aria-label='Metrics time range'>
-      <template @for='range in timeRanges()'>
-        <button
-          type='button'
-          class='px-3.5 py-1.5 font-medium text-sm text-zinc-400 hover:text-zinc-50 hover:bg-[#1e1e26] border-none rounded duration-150 transition-all cursor-pointer time-range-btn'
-          :class='{ active: activeRange() === range }'
-          :aria-pressed='String(activeRange() === range)'
-          @click='selectRange(range)'
-        >{{ range }}</button>
-      </template>
+      <button @for='range in timeRanges()'
+        type='button'
+        class='px-3.5 py-1.5 font-medium text-sm text-zinc-400 hover:text-zinc-50 hover:bg-[#1e1e26] border-none rounded duration-150 transition-all cursor-pointer time-range-btn'
+        :class='{ active: activeRange() === range }'
+        :aria-pressed='String(activeRange() === range)'
+        @click='selectRange(range)'
+      >{{ range }}</button>
     </div>
   </div>
 

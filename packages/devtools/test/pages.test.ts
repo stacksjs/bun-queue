@@ -32,7 +32,12 @@ describe('dashboard pages', () => {
       if (status !== 200) continue
       // Everything but the chart libraries is part of the document
       expect(html).toContain('</html>')
-      expect(html).not.toMatch(/import\s*\{[^}]*\}\s*from/)
+      expect(html).not.toMatch(/import\s*\{[\w$\s,]*\}\s*from/)
+      // One syntax error leaves the page empty, though it still answers with 200
+      for (const [, attributes, code] of html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/g)) {
+        if (/\btype="(?!module|text\/javascript)/.test(attributes)) continue
+        expect(() => new Bun.Transpiler({ loader: 'js' }).transformSync(code)).not.toThrow()
+      }
       expect(Array.from(html.matchAll(/<(?:script|link)\s[^>]*(?:src|href)="([^"]+)"/g), match => new URL(match[1], 'http://local').host))
         .toEqual(['cdn.jsdelivr.net', 'cdn.jsdelivr.net'])
     }

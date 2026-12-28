@@ -54,6 +54,6 @@
   },
   "devDependencies": {
     "@cwcss/crosswind": "^0.2.6",
-    "@stacksjs/stx": "^0.2.82"
+    "@stacksjs/stx": "^0.2.1094"
   }
 }

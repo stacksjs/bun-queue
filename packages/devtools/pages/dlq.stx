@@ -4,10 +4,11 @@
 
 @section('content')
 <script client>
-  useHead({ title: 'Dead Letter Queue — bun-queue' })
+  import { connectDashboardSocket } from '../functions/realtime'
   import { useQueues } from '../stores/queues'
 
-  const { connectDashboardSocket } = stx.helpers
+  useHead({ title: 'Dead Letter Queue — bun-queue' })
+
 
   interface DlqJob {
     id: string
@@ -181,9 +182,7 @@
         @change='onQueueChange($event.target.value)'
       >
         <option value=''>All Queues</option>
-        <template @for='q in queuesStore.data()'>
-          <option :value='q.name'>{{ q.name }}</option>
-        </template>
+        <option @for='q in queuesStore.data()' :value='q.name'>{{ q.name }}</option>
       </select>
       <button type='button' @click='loadDlq()' class='px-3 py-2 text-sm text-zinc-300 hover:text-zinc-50 bg-[#1e1e26] border border-zinc-800 rounded-md hover:border-indigo-500 cursor-pointer'>
         Refresh
@@ -220,25 +219,23 @@
           </tr>
         </thead>
         <tbody>
-          <template @for='job in jobs()'>
-            <tr class='hover:bg-[#1e1e26]'>
-              <td class='px-4 py-2.5 font-mono text-xs text-zinc-200 border-b border-zinc-800'>{{ job.id }}</td>
-              <td class='px-4 py-2.5 text-sm text-zinc-300 border-b border-zinc-800'>
-                <StxLink :to='"/queues/" + encodeURIComponent(job.queue)' class='no-underline text-zinc-300 hover:text-indigo-400 hover:underline'>{{ job.queue }}</StxLink>
-              </td>
-              <td class='px-4 py-2.5 max-w-[320px] text-red-300 text-xs truncate border-b border-zinc-800'>{{ job.failedReason || 'Unknown failure' }}</td>
-              <td class='px-4 py-2.5 tabular-nums text-right text-xs text-zinc-400 border-b border-zinc-800'>{{ job.attemptsMade }}</td>
-              <td class='px-4 py-2.5 text-xs text-zinc-400 border-b border-zinc-800'>{{ formatTime(job.movedAt) }}</td>
-              <td class='px-4 py-2.5 text-right whitespace-nowrap border-b border-zinc-800'>
-                <button type='button' @click='republish(job)' class='mr-3 font-medium text-emerald-400 text-xs hover:text-emerald-300 bg-transparent border-none cursor-pointer'>Republish</button>
-                <button :if='confirmDeleteKey() !== dlqKey(job)' type='button' @click='confirmDeleteKey.set(dlqKey(job))' class='font-medium text-red-400 text-xs hover:text-red-300 bg-transparent border-none cursor-pointer'>Delete</button>
-                <span :if='confirmDeleteKey() === dlqKey(job)' class='inline-flex gap-1.5 items-center text-xs'>
-                  <button type='button' @click='confirmRemoveJob(job)' class='px-2 py-0.5 text-white bg-red-600 border-none rounded cursor-pointer'>Confirm</button>
-                  <button type='button' @click='confirmDeleteKey.set("")' class='px-2 py-0.5 text-zinc-300 bg-zinc-800 border-none rounded cursor-pointer'>Cancel</button>
-                </span>
-              </td>
-            </tr>
-          </template>
+          <tr @for='job in jobs()' class='hover:bg-[#1e1e26]'>
+            <td class='px-4 py-2.5 font-mono text-xs text-zinc-200 border-b border-zinc-800'>{{ job.id }}</td>
+            <td class='px-4 py-2.5 text-sm text-zinc-300 border-b border-zinc-800'>
+              <StxLink :to='"/queues/" + encodeURIComponent(job.queue)' class='no-underline text-zinc-300 hover:text-indigo-400 hover:underline'>{{ job.queue }}</StxLink>
+            </td>
+            <td class='px-4 py-2.5 max-w-[320px] text-red-300 text-xs truncate border-b border-zinc-800'>{{ job.failedReason || 'Unknown failure' }}</td>
+            <td class='px-4 py-2.5 tabular-nums text-right text-xs text-zinc-400 border-b border-zinc-800'>{{ job.attemptsMade }}</td>
+            <td class='px-4 py-2.5 text-xs text-zinc-400 border-b border-zinc-800'>{{ formatTime(job.movedAt) }}</td>
+            <td class='px-4 py-2.5 text-right whitespace-nowrap border-b border-zinc-800'>
+              <button type='button' @click='republish(job)' class='mr-3 font-medium text-emerald-400 text-xs hover:text-emerald-300 bg-transparent border-none cursor-pointer'>Republish</button>
+              <button :if='confirmDeleteKey() !== dlqKey(job)' type='button' @click='confirmDeleteKey.set(dlqKey(job))' class='font-medium text-red-400 text-xs hover:text-red-300 bg-transparent border-none cursor-pointer'>Delete</button>
+              <span :if='confirmDeleteKey() === dlqKey(job)' class='inline-flex gap-1.5 items-center text-xs'>
+                <button type='button' @click='confirmRemoveJob(job)' class='px-2 py-0.5 text-white bg-red-600 border-none rounded cursor-pointer'>Confirm</button>
+                <button type='button' @click='confirmDeleteKey.set("")' class='px-2 py-0.5 text-zinc-300 bg-zinc-800 border-none rounded cursor-pointer'>Cancel</button>
+              </span>
+            </td>
+          </tr>
         </tbody>
       </table>
     </div>

@@ -10,8 +10,11 @@
 
 @section('content')
 <script client>
-  useHead({ title: 'Batches — bun-queue' })
+  import { connectDashboardSocket } from '../functions/realtime'
   import { useBatches } from '../stores/batches'
+
+  useHead({ title: 'Batches — bun-queue' })
+
 
   interface Batch {
     id: string
@@ -28,7 +31,6 @@
   }
 
   const batchesStore = useBatches()
-  const { connectDashboardSocket } = stx.helpers
   const batches = batchesStore.data
   const loading = batchesStore.loading
   const wsStatus = state<string>('CLOSED')
@@ -124,66 +126,64 @@
 
     <!-- Batch cards grid -->
     <div :show='!loading() && !errorMessage() && batches().length > 0' class='grid gap-4 grid-cols-1 md:grid-cols-2'>
-      <template @for='batch in batches()'>
-        <div class='p-5 bg-[#141419] border border-zinc-800 rounded-lg hover:border-indigo-500 duration-150 transition-colors'>
-          <!-- Header: name + status badge -->
-          <div class='flex items-center justify-between mb-4'>
-            <span class='font-semibold text-[0.9375rem] text-zinc-50'>{{ batchName(batch) }}</span>
-            <span
-              class='inline-flex items-center px-2 py-0.5 font-medium text-[0.6875rem] rounded-full'
-              :class='badgeClass(batchStatus(batch))'
-            >
-              {{ batchStatus(batch) }}
-            </span>
-          </div>
+      <div @for='batch in batches()' class='p-5 bg-[#141419] border border-zinc-800 rounded-lg hover:border-indigo-500 duration-150 transition-colors'>
+        <!-- Header: name + status badge -->
+        <div class='flex items-center justify-between mb-4'>
+          <span class='font-semibold text-[0.9375rem] text-zinc-50'>{{ batchName(batch) }}</span>
+          <span
+            class='inline-flex items-center px-2 py-0.5 font-medium text-[0.6875rem] rounded-full'
+            :class='badgeClass(batchStatus(batch))'
+          >
+            {{ batchStatus(batch) }}
+          </span>
+        </div>
 
-          <!-- Progress bar -->
-          <div class='overflow-hidden mb-2 h-1.5 w-full bg-[#1e1e26] rounded-full'>
-            <div
-              class='h-full rounded-full progress-bar-fill'
-              :class='progressBarColorClass(batchStatus(batch))'
-              :style='"width: " + batchPct(batch) + "%"'
-            ></div>
-          </div>
-          <div class='mb-3 tabular-nums text-right text-xs text-zinc-400'>{{ batchPct(batch) }}% complete</div>
+        <!-- Progress bar -->
+        <div class='overflow-hidden mb-2 h-1.5 w-full bg-[#1e1e26] rounded-full'>
+          <div
+            class='h-full rounded-full progress-bar-fill'
+            :class='progressBarColorClass(batchStatus(batch))'
+            :style='"width: " + batchPct(batch) + "%"'
+          ></div>
+        </div>
+        <div class='mb-3 tabular-nums text-right text-xs text-zinc-400'>{{ batchPct(batch) }}% complete</div>
 
-          <!-- Stats grid -->
-          <div class='grid gap-2 grid-cols-4 mb-3'>
-            <div class='text-center'>
-              <div class='font-bold tabular-nums text-lg text-zinc-50'>{{ batchTotal(batch) }}</div>
-              <div class='text-[0.6875rem] text-zinc-400 tracking-wider uppercase'>Total</div>
-            </div>
-            <div class='text-center'>
-              <div class='font-bold tabular-nums text-emerald-400 text-lg'>{{ batchProcessed(batch) }}</div>
-              <div class='text-[0.6875rem] text-zinc-400 tracking-wider uppercase'>Processed</div>
-            </div>
-            <div class='text-center'>
-              <div class='font-bold tabular-nums text-lg text-red-400'>{{ batchFailed(batch) }}</div>
-              <div class='text-[0.6875rem] text-zinc-400 tracking-wider uppercase'>Failed</div>
-            </div>
-            <div class='text-center'>
-              <div class='font-bold tabular-nums text-amber-400 text-lg'>{{ batchPending(batch) }}</div>
-              <div class='text-[0.6875rem] text-zinc-400 tracking-wider uppercase'>Pending</div>
-            </div>
+        <!-- Stats grid -->
+        <div class='grid gap-2 grid-cols-4 mb-3'>
+          <div class='text-center'>
+            <div class='font-bold tabular-nums text-lg text-zinc-50'>{{ batchTotal(batch) }}</div>
+            <div class='text-[0.6875rem] text-zinc-400 tracking-wider uppercase'>Total</div>
           </div>
-
-          <!-- Timestamps -->
-          <div class='flex flex-wrap gap-4 mb-3 text-xs text-zinc-400'>
-            <span class='whitespace-nowrap'>Created: {{ formatTime(batch.createdAt) }}</span>
-            <span :show='batch.finishedAt' class='whitespace-nowrap'>Finished: {{ formatTime(batch.finishedAt) }}</span>
+          <div class='text-center'>
+            <div class='font-bold tabular-nums text-emerald-400 text-lg'>{{ batchProcessed(batch) }}</div>
+            <div class='text-[0.6875rem] text-zinc-400 tracking-wider uppercase'>Processed</div>
           </div>
-
-          <!-- View Details link -->
-          <div class='flex justify-end'>
-            <StxLink
-              :to='"/batches/" + encodeURIComponent(batch.id)'
-              class='font-medium no-underline text-[0.8125rem] text-indigo-400 hover:text-indigo-300 hover:underline duration-150 transition-colors'
-            >
-              View Details &rarr;
-            </StxLink>
+          <div class='text-center'>
+            <div class='font-bold tabular-nums text-lg text-red-400'>{{ batchFailed(batch) }}</div>
+            <div class='text-[0.6875rem] text-zinc-400 tracking-wider uppercase'>Failed</div>
+          </div>
+          <div class='text-center'>
+            <div class='font-bold tabular-nums text-amber-400 text-lg'>{{ batchPending(batch) }}</div>
+            <div class='text-[0.6875rem] text-zinc-400 tracking-wider uppercase'>Pending</div>
           </div>
         </div>
-      </template>
+
+        <!-- Timestamps -->
+        <div class='flex flex-wrap gap-4 mb-3 text-xs text-zinc-400'>
+          <span class='whitespace-nowrap'>Created: {{ formatTime(batch.createdAt) }}</span>
+          <span :show='batch.finishedAt' class='whitespace-nowrap'>Finished: {{ formatTime(batch.finishedAt) }}</span>
+        </div>
+
+        <!-- View Details link -->
+        <div class='flex justify-end'>
+          <StxLink
+            :to='"/batches/" + encodeURIComponent(batch.id)'
+            class='font-medium no-underline text-[0.8125rem] text-indigo-400 hover:text-indigo-300 hover:underline duration-150 transition-colors'
+          >
+            View Details &rarr;
+          </StxLink>
+        </div>
+      </div>
     </div>
   </div>
 </div>

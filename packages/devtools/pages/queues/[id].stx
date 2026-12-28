@@ -10,8 +10,12 @@
 
 @section('content')
 <script client>
+  import { chartOptions, createLineDataset, timeLabels, upsertChart } from '../../functions/charts'
+  import { safeDecodeParam } from '../../functions/formatting'
+  import { connectDashboardSocket } from '../../functions/realtime'
+
   useHead({ title: 'Queue Details — bun-queue' })
-  const { chartOptions, connectDashboardSocket, createLineDataset, safeDecodeParam, timeLabels, upsertChart } = stx.helpers
+
 
   interface QueueData {
     id: string
@@ -386,21 +390,19 @@
           </tr>
         </thead>
         <tbody>
-          <template @for='job in jobs()'>
-            <tr class='hover:bg-[#1e1e26]'>
-              <td class='px-3 py-2.5 font-mono text-xs text-zinc-400 border-b border-zinc-800'>{{ job.id }}</td>
-              <td class='px-3 py-2.5 font-medium text-[0.8125rem] text-zinc-50 border-b border-zinc-800'>{{ job.name || '—' }}</td>
-              <td class='px-3 py-2.5 text-[0.8125rem] text-zinc-400 border-b border-zinc-800'>
-                <span class='inline-flex items-center px-2 py-0.5 font-medium text-[0.6875rem] rounded-full' :class='badgeClass(job.status)'>{{ job.status }}</span>
-              </td>
-              <td class='px-3 py-2.5 tabular-nums text-[0.8125rem] text-right text-zinc-400 border-b border-zinc-800'>{{ (job.attempts || 0) + '/' + (job.maxAttempts || 3) }}</td>
-              <td class='px-3 py-2.5 text-xs text-zinc-400 border-b border-zinc-800'>{{ formatTime(job.createdAt) }}</td>
-              <td class='px-3 py-2.5 font-mono tabular-nums text-right text-xs text-zinc-400 border-b border-zinc-800'>{{ formatDuration(job.duration) }}</td>
-              <td class='px-3 py-2.5 text-[0.8125rem] border-b border-zinc-800'>
-                <StxLink :to='"/jobs/" + encodeURIComponent(job.id) + "?queue=" + encodeURIComponent(activeQueueId())' class='no-underline text-indigo-400 hover:underline'>View</StxLink>
-              </td>
-            </tr>
-          </template>
+          <tr @for='job in jobs()' class='hover:bg-[#1e1e26]'>
+            <td class='px-3 py-2.5 font-mono text-xs text-zinc-400 border-b border-zinc-800'>{{ job.id }}</td>
+            <td class='px-3 py-2.5 font-medium text-[0.8125rem] text-zinc-50 border-b border-zinc-800'>{{ job.name || '—' }}</td>
+            <td class='px-3 py-2.5 text-[0.8125rem] text-zinc-400 border-b border-zinc-800'>
+              <span class='inline-flex items-center px-2 py-0.5 font-medium text-[0.6875rem] rounded-full' :class='badgeClass(job.status)'>{{ job.status }}</span>
+            </td>
+            <td class='px-3 py-2.5 tabular-nums text-[0.8125rem] text-right text-zinc-400 border-b border-zinc-800'>{{ (job.attempts || 0) + '/' + (job.maxAttempts || 3) }}</td>
+            <td class='px-3 py-2.5 text-xs text-zinc-400 border-b border-zinc-800'>{{ formatTime(job.createdAt) }}</td>
+            <td class='px-3 py-2.5 font-mono tabular-nums text-right text-xs text-zinc-400 border-b border-zinc-800'>{{ formatDuration(job.duration) }}</td>
+            <td class='px-3 py-2.5 text-[0.8125rem] border-b border-zinc-800'>
+              <StxLink :to='"/jobs/" + encodeURIComponent(job.id) + "?queue=" + encodeURIComponent(activeQueueId())' class='no-underline text-indigo-400 hover:underline'>View</StxLink>
+            </td>
+          </tr>
         </tbody>
       </table>
     </div>

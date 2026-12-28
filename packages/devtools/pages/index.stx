@@ -11,12 +11,14 @@
 
 @section('content')
 <script client>
-  useHead({ title: 'Dashboard — bun-queue' })
-  import { useStats } from '../stores/stats'
+  import { chartOptions, createLineDataset, timeLabels, upsertChart } from '../functions/charts'
+  import { connectDashboardSocket } from '../functions/realtime'
   import { useJobs } from '../stores/jobs'
   import { useQueues } from '../stores/queues'
+  import { useStats } from '../stores/stats'
 
-  const { chartOptions, connectDashboardSocket, createLineDataset, timeLabels, upsertChart } = stx.helpers
+  useHead({ title: 'Dashboard — bun-queue' })
+
 
   interface DashboardStats {
     totalQueues: number
@@ -275,18 +277,16 @@
             </tr>
           </thead>
           <tbody>
-            <template @for='job in recentJobs()'>
-              <tr class='hover:bg-[#1e1e26]'>
-                <td class='px-3 py-2.5 font-medium text-sm text-zinc-50 border-b border-zinc-800'>
-                  <StxLink :to='"/jobs/" + encodeURIComponent(job.id) + "?queue=" + encodeURIComponent(job.queue)' class='no-underline text-zinc-50 hover:text-indigo-400'>{{ job.name }}</StxLink>
-                </td>
-                <td class='px-3 py-2.5 text-xs text-zinc-400 border-b border-zinc-800'>{{ job.queue }}</td>
-                <td class='px-3 py-2.5 border-b border-zinc-800'>
-                  <span class='inline-flex items-center px-2 py-0.5 font-medium text-[0.6875rem] rounded-full' :class='badgeClass(job.status)'>{{ job.status }}</span>
-                </td>
-                <td class='px-3 py-2.5 font-mono tabular-nums text-right text-xs text-zinc-400 border-b border-zinc-800'>{{ formatDuration(job.duration) }}</td>
-              </tr>
-            </template>
+            <tr @for='job in recentJobs()' class='hover:bg-[#1e1e26]'>
+              <td class='px-3 py-2.5 font-medium text-sm text-zinc-50 border-b border-zinc-800'>
+                <StxLink :to='"/jobs/" + encodeURIComponent(job.id) + "?queue=" + encodeURIComponent(job.queue)' class='no-underline text-zinc-50 hover:text-indigo-400'>{{ job.name }}</StxLink>
+              </td>
+              <td class='px-3 py-2.5 text-xs text-zinc-400 border-b border-zinc-800'>{{ job.queue }}</td>
+              <td class='px-3 py-2.5 border-b border-zinc-800'>
+                <span class='inline-flex items-center px-2 py-0.5 font-medium text-[0.6875rem] rounded-full' :class='badgeClass(job.status)'>{{ job.status }}</span>
+              </td>
+              <td class='px-3 py-2.5 font-mono tabular-nums text-right text-xs text-zinc-400 border-b border-zinc-800'>{{ formatDuration(job.duration) }}</td>
+            </tr>
           </tbody>
         </table>
       </div>
@@ -306,16 +306,14 @@
       </div>
 
       <div :show='!loading() && queues().length > 0' class='flex flex-col gap-3'>
-        <template @for='q in queues()'>
-          <StxLink :to='"/queues/" + encodeURIComponent(q.id)' class='flex flex-wrap gap-2 items-center justify-between px-4 py-3 no-underline bg-[#1e1e26] hover:bg-indigo-500/[0.08] rounded-md duration-150 transition-colors'>
-            <div class='font-medium text-sm text-zinc-50'>{{ q.name }}</div>
-            <div class='flex gap-4 tabular-nums text-xs text-zinc-400'>
-              <span>Active <strong class='text-zinc-200'>{{ q.activeJobs }}</strong></span>
-              <span>Pending <strong class='text-zinc-200'>{{ q.pendingJobs }}</strong></span>
-              <span>Failed <strong class='text-zinc-200'>{{ q.failedJobs }}</strong></span>
-            </div>
-          </StxLink>
-        </template>
+        <StxLink @for='q in queues()' :to='"/queues/" + encodeURIComponent(q.id)' class='flex flex-wrap gap-2 items-center justify-between px-4 py-3 no-underline bg-[#1e1e26] hover:bg-indigo-500/[0.08] rounded-md duration-150 transition-colors'>
+          <div class='font-medium text-sm text-zinc-50'>{{ q.name }}</div>
+          <div class='flex gap-4 tabular-nums text-xs text-zinc-400'>
+            <span>Active <strong class='text-zinc-200'>{{ q.activeJobs }}</strong></span>
+            <span>Pending <strong class='text-zinc-200'>{{ q.pendingJobs }}</strong></span>
+            <span>Failed <strong class='text-zinc-200'>{{ q.failedJobs }}</strong></span>
+          </div>
+        </StxLink>
       </div>
     </div>
   </div>

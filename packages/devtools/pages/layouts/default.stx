@@ -1,15 +1,12 @@
 <script client>
   import { badgeClass, queueBadgeClass, progressBarColorClass, dotColor, healthColor } from '../../functions/statusColors'
-  import { formatTime, formatDuration, formatEventTime, safeDecodeParam, statusLabel } from '../../functions/formatting'
-  import { chartOptions, countLabel, createLineDataset, timeLabels, upsertChart } from '../../functions/charts'
-  import { connectDashboardSocket } from '../../functions/realtime'
-  import { responseError } from '../../functions/requests'
+  import { formatDuration, formatTime, statusLabel } from '../../functions/formatting'
   import { useSidebar } from '../../stores/sidebar'
 
   // Initialize and read sidebar store (desktop collapse + mobile drawer)
   const { collapsed, mobileOpen, toggle, toggleMobile, closeMobile } = useSidebar()
 
-  // Register shared helpers on stx.helpers — available in all template expressions
+  // What templates of all pages call; page scripts import what they need
   Object.assign(stx.helpers, {
     badgeClass,
     queueBadgeClass,
@@ -19,15 +16,6 @@
     statusLabel,
     formatTime,
     formatDuration,
-    formatEventTime,
-    safeDecodeParam,
-    chartOptions,
-    countLabel,
-    createLineDataset,
-    timeLabels,
-    upsertChart,
-    connectDashboardSocket,
-    responseError,
   })
 </script>
 

@@ -10,8 +10,11 @@
 
 @section('content')
 <script client>
-  useHead({ title: 'Queues — bun-queue' })
+  import { connectDashboardSocket } from '../functions/realtime'
   import { useQueues } from '../stores/queues'
+
+  useHead({ title: 'Queues — bun-queue' })
+
 
   interface QueueItem {
     id: string
@@ -25,7 +28,6 @@
   }
 
   const queuesStore = useQueues()
-  const { connectDashboardSocket } = stx.helpers
   const allQueues = queuesStore.data
   const loading = queuesStore.loading
   const searchQuery = state<string>('')
@@ -197,60 +199,58 @@
     </div>
 
     <div :show='!loading() && !errorMessage() && filteredQueues().length > 0' class='grid gap-4 grid-cols-[repeat(auto-fill,minmax(320px,1fr))]'>
-      <template @for='q in filteredQueues()'>
-        <div class='p-5 bg-[#141419] border border-zinc-800 rounded-lg hover:border-indigo-500 duration-150 transition-colors'>
-          <div class='flex items-center justify-between mb-4'>
-            <span class='font-semibold text-[0.9375rem] text-zinc-50'>{{ q.name }}</span>
-            <span
-              class='inline-flex items-center px-2 py-0.5 font-medium text-[0.6875rem] rounded-full'
-              :class='queueBadgeClass(q.status)'
-            >
-              {{ statusLabel(q.status) }}
-            </span>
+      <div @for='q in filteredQueues()' class='p-5 bg-[#141419] border border-zinc-800 rounded-lg hover:border-indigo-500 duration-150 transition-colors'>
+        <div class='flex items-center justify-between mb-4'>
+          <span class='font-semibold text-[0.9375rem] text-zinc-50'>{{ q.name }}</span>
+          <span
+            class='inline-flex items-center px-2 py-0.5 font-medium text-[0.6875rem] rounded-full'
+            :class='queueBadgeClass(q.status)'
+          >
+            {{ statusLabel(q.status) }}
+          </span>
+        </div>
+        <div class='grid gap-3 grid-cols-3 mb-4'>
+          <div class='flex flex-col'>
+            <span class='font-medium text-[0.6875rem] text-zinc-400 tracking-wide uppercase'>Total</span>
+            <span class='font-bold tabular-nums text-lg text-zinc-50'>{{ q.jobCount }}</span>
           </div>
-          <div class='grid gap-3 grid-cols-3 mb-4'>
-            <div class='flex flex-col'>
-              <span class='font-medium text-[0.6875rem] text-zinc-400 tracking-wide uppercase'>Total</span>
-              <span class='font-bold tabular-nums text-lg text-zinc-50'>{{ q.jobCount }}</span>
-            </div>
-            <div class='flex flex-col'>
-              <span class='font-medium text-[0.6875rem] text-zinc-400 tracking-wide uppercase'>Pending</span>
-              <span class='font-bold tabular-nums text-amber-400 text-lg'>{{ q.pendingJobs }}</span>
-            </div>
-            <div class='flex flex-col'>
-              <span class='font-medium text-[0.6875rem] text-zinc-400 tracking-wide uppercase'>Active</span>
-              <span class='font-bold tabular-nums text-indigo-400 text-lg'>{{ q.activeJobs }}</span>
-            </div>
-            <div class='flex flex-col'>
-              <span class='font-medium text-[0.6875rem] text-zinc-400 tracking-wide uppercase'>Completed</span>
-              <span class='font-bold tabular-nums text-emerald-400 text-lg'>{{ q.completedJobs }}</span>
-            </div>
-            <div class='flex flex-col'>
-              <span class='font-medium text-[0.6875rem] text-zinc-400 tracking-wide uppercase'>Failed</span>
-              <span class='font-bold tabular-nums text-lg text-red-400'>{{ q.failedJobs || 0 }}</span>
-            </div>
+          <div class='flex flex-col'>
+            <span class='font-medium text-[0.6875rem] text-zinc-400 tracking-wide uppercase'>Pending</span>
+            <span class='font-bold tabular-nums text-amber-400 text-lg'>{{ q.pendingJobs }}</span>
           </div>
-          <div class='flex flex-wrap gap-2 items-center justify-between pt-3 border-t border-zinc-800'>
-            <div class='flex gap-2 items-center'>
-              <button
-                type='button'
-                @click='togglePause(q)'
-                class='px-2.5 py-1 font-medium text-xs text-zinc-300 hover:text-zinc-50 bg-[#1e1e26] border border-zinc-700 rounded hover:border-indigo-500 cursor-pointer'
-              >
-                {{ q.status === 'paused' ? 'Resume' : 'Pause' }}
-              </button>
-              <button
-                type='button'
-                @click='openAddModal(q.id)'
-                class='px-2.5 py-1 font-medium text-indigo-300 text-xs hover:text-white bg-indigo-500/15 hover:bg-indigo-500/30 border border-indigo-500/30 rounded cursor-pointer'
-              >
-                + Add Job
-              </button>
-            </div>
-            <StxLink :to='"/queues/" + encodeURIComponent(q.id)' class='font-medium no-underline text-indigo-400 text-sm hover:text-indigo-300 hover:underline duration-150 transition-colors'>Details &rarr;</StxLink>
+          <div class='flex flex-col'>
+            <span class='font-medium text-[0.6875rem] text-zinc-400 tracking-wide uppercase'>Active</span>
+            <span class='font-bold tabular-nums text-indigo-400 text-lg'>{{ q.activeJobs }}</span>
+          </div>
+          <div class='flex flex-col'>
+            <span class='font-medium text-[0.6875rem] text-zinc-400 tracking-wide uppercase'>Completed</span>
+            <span class='font-bold tabular-nums text-emerald-400 text-lg'>{{ q.completedJobs }}</span>
+          </div>
+          <div class='flex flex-col'>
+            <span class='font-medium text-[0.6875rem] text-zinc-400 tracking-wide uppercase'>Failed</span>
+            <span class='font-bold tabular-nums text-lg text-red-400'>{{ q.failedJobs || 0 }}</span>
           </div>
         </div>
-      </template>
+        <div class='flex flex-wrap gap-2 items-center justify-between pt-3 border-t border-zinc-800'>
+          <div class='flex gap-2 items-center'>
+            <button
+              type='button'
+              @click='togglePause(q)'
+              class='px-2.5 py-1 font-medium text-xs text-zinc-300 hover:text-zinc-50 bg-[#1e1e26] border border-zinc-700 rounded hover:border-indigo-500 cursor-pointer'
+            >
+              {{ q.status === 'paused' ? 'Resume' : 'Pause' }}
+            </button>
+            <button
+              type='button'
+              @click='openAddModal(q.id)'
+              class='px-2.5 py-1 font-medium text-indigo-300 text-xs hover:text-white bg-indigo-500/15 hover:bg-indigo-500/30 border border-indigo-500/30 rounded cursor-pointer'
+            >
+              + Add Job
+            </button>
+          </div>
+          <StxLink :to='"/queues/" + encodeURIComponent(q.id)' class='font-medium no-underline text-indigo-400 text-sm hover:text-indigo-300 hover:underline duration-150 transition-colors'>Details &rarr;</StxLink>
+        </div>
+      </div>
     </div>
   </div>
 

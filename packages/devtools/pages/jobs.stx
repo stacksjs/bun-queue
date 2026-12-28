@@ -11,10 +11,12 @@
 
 @section('content')
 <script client>
-  useHead({ title: 'Jobs — bun-queue' })
+  import { connectDashboardSocket } from '../functions/realtime'
+  import { responseError } from '../functions/requests'
   import { useQueues } from '../stores/queues'
 
-  const { connectDashboardSocket, responseError } = stx.helpers
+  useHead({ title: 'Jobs — bun-queue' })
+
 
   interface Job {
     id: string
@@ -358,9 +360,7 @@
       @change='onQueueFilterChange($event.target.value)'
     >
       <option value=''>All Queues</option>
-      <template @for='q in queuesStore.data()'>
-        <option :value='q.name'>{{ q.name }}</option>
-      </template>
+      <option @for='q in queuesStore.data()' :value='q.name'>{{ q.name }}</option>
     </select>
 
     <div class='relative flex-1 max-w-[260px] min-w-[180px]'>
@@ -406,27 +406,25 @@
           </tr>
         </thead>
         <tbody>
-          <template @for='job in jobs()'>
-            <tr class='hover:bg-[#1e1e26]'>
-              <td class='px-3 py-2.5 border-b border-zinc-800'>
-                <input type='checkbox' :aria-label='"Select job " + job.id' :checked='isSelected(job)' @change='toggleSelect(job)'>
-              </td>
-              <td class='px-4 py-2.5 font-medium text-sm text-zinc-50 border-b border-zinc-800'>{{ job.name }}</td>
-              <td class='px-4 py-2.5 font-mono text-xs text-zinc-400 border-b border-zinc-800'>{{ job.id }}</td>
-              <td class='px-4 py-2.5 text-sm text-zinc-300 border-b border-zinc-800'>
-                <StxLink :to='"/queues/" + encodeURIComponent(job.queue)' class='no-underline text-zinc-300 hover:text-indigo-400 hover:underline'>{{ job.queue }}</StxLink>
-              </td>
-              <td class='px-4 py-2.5 border-b border-zinc-800'>
-                <span class='inline-flex items-center px-2 py-0.5 font-medium text-[0.6875rem] rounded-full' :class='badgeClass(job.status)'>{{ job.status }}</span>
-              </td>
-              <td class='px-4 py-2.5 text-xs text-zinc-400 border-b border-zinc-800'>{{ formatTime(job.createdAt) }}</td>
-              <td class='px-4 py-2.5 text-xs text-zinc-400 border-b border-zinc-800'>{{ formatTime(job.completedAt || job.failedAt || job.processedAt || job.createdAt) }}</td>
-              <td class='px-4 py-2.5 text-right whitespace-nowrap border-b border-zinc-800'>
-                <button :if='job.status === "failed" || job.status === "stalled"' type='button' @click='retryJob(job)' class='mr-3 font-medium text-amber-400 text-xs hover:text-amber-300 bg-transparent border-none duration-150 transition-colors cursor-pointer'>Retry</button>
-                <StxLink :to='jobDetailUrl(job)' class='font-medium no-underline text-indigo-400 text-xs hover:text-indigo-300 hover:underline duration-150 transition-colors'>View Details</StxLink>
-              </td>
-            </tr>
-          </template>
+          <tr @for='job in jobs()' class='hover:bg-[#1e1e26]'>
+            <td class='px-3 py-2.5 border-b border-zinc-800'>
+              <input type='checkbox' :aria-label='"Select job " + job.id' :checked='isSelected(job)' @change='toggleSelect(job)'>
+            </td>
+            <td class='px-4 py-2.5 font-medium text-sm text-zinc-50 border-b border-zinc-800'>{{ job.name }}</td>
+            <td class='px-4 py-2.5 font-mono text-xs text-zinc-400 border-b border-zinc-800'>{{ job.id }}</td>
+            <td class='px-4 py-2.5 text-sm text-zinc-300 border-b border-zinc-800'>
+              <StxLink :to='"/queues/" + encodeURIComponent(job.queue)' class='no-underline text-zinc-300 hover:text-indigo-400 hover:underline'>{{ job.queue }}</StxLink>
+            </td>
+            <td class='px-4 py-2.5 border-b border-zinc-800'>
+              <span class='inline-flex items-center px-2 py-0.5 font-medium text-[0.6875rem] rounded-full' :class='badgeClass(job.status)'>{{ job.status }}</span>
+            </td>
+            <td class='px-4 py-2.5 text-xs text-zinc-400 border-b border-zinc-800'>{{ formatTime(job.createdAt) }}</td>
+            <td class='px-4 py-2.5 text-xs text-zinc-400 border-b border-zinc-800'>{{ formatTime(job.completedAt || job.failedAt || job.processedAt || job.createdAt) }}</td>
+            <td class='px-4 py-2.5 text-right whitespace-nowrap border-b border-zinc-800'>
+              <button :if='job.status === "failed" || job.status === "stalled"' type='button' @click='retryJob(job)' class='mr-3 font-medium text-amber-400 text-xs hover:text-amber-300 bg-transparent border-none duration-150 transition-colors cursor-pointer'>Retry</button>
+              <StxLink :to='jobDetailUrl(job)' class='font-medium no-underline text-indigo-400 text-xs hover:text-indigo-300 hover:underline duration-150 transition-colors'>View Details</StxLink>
+            </td>
+          </tr>
         </tbody>
       </table>
     </div>

@@ -4,8 +4,12 @@
 
 @section('content')
 <script client>
+  import { formatDuration, formatTime, safeDecodeParam } from '../../functions/formatting'
+  import { connectDashboardSocket } from '../../functions/realtime'
+  import { responseError } from '../../functions/requests'
+
   useHead({ title: 'Job Details — bun-queue' })
-  const { formatTime, formatDuration, safeDecodeParam, connectDashboardSocket, responseError } = stx.helpers
+
 
   interface JobDetail {
     id: string
@@ -356,9 +360,7 @@
     <div class='break-words font-mono text-[0.8125rem] text-red-300 whitespace-pre-wrap'>{{ errorMessage() }}</div>
     <div :if='stacktrace().length > 0' class='mt-4 pt-4 border-red-500/20 border-t'>
       <div class='mb-2 font-medium text-red-300 text-xs tracking-wider uppercase'>Stacktrace</div>
-      <template @for='trace in stacktrace()'>
-        <pre class='overflow-x-auto mb-2 p-3 font-mono text-red-200 text-xs whitespace-pre-wrap bg-[#0a0a0f] border border-red-500/20 rounded-md'>{{ trace }}</pre>
-      </template>
+      <pre @for='trace in stacktrace()' class='overflow-x-auto mb-2 p-3 font-mono text-red-200 text-xs whitespace-pre-wrap bg-[#0a0a0f] border border-red-500/20 rounded-md'>{{ trace }}</pre>
     </div>
   </div>
 
@@ -409,11 +411,9 @@
   <div :if='dependencies().length > 0' class='mb-6 p-6 bg-[#141419] border border-zinc-800 rounded-lg'>
     <div class='mb-3 font-semibold text-sm text-zinc-50'>Dependencies</div>
     <div class='flex flex-wrap gap-2'>
-      <template @for='depId in dependencies()'>
-        <StxLink :to='depLink(depId)' class='px-2.5 py-1 font-mono no-underline text-indigo-300 text-xs bg-indigo-500/10 hover:bg-indigo-500/20 border border-indigo-500/30 rounded-md'>
-          {{ depId }}
-        </StxLink>
-      </template>
+      <StxLink @for='depId in dependencies()' :to='depLink(depId)' class='px-2.5 py-1 font-mono no-underline text-indigo-300 text-xs bg-indigo-500/10 hover:bg-indigo-500/20 border border-indigo-500/30 rounded-md'>
+        {{ depId }}
+      </StxLink>
     </div>
   </div>
 
@@ -458,9 +458,7 @@
     </div>
     <div :if='jobLogs().length === 0' class='py-6 text-center text-xs text-zinc-400'>No logs recorded for this job.</div>
     <div :if='jobLogs().length > 0' class='overflow-y-auto p-4 max-h-[300px] font-mono text-xs text-zinc-300 bg-[#0a0a0f] border border-zinc-800 rounded-md'>
-      <template @for='line in jobLogs()'>
-        <div class='py-0.5 break-words border-b border-zinc-900 last:border-b-0'>{{ line }}</div>
-      </template>
+      <div @for='line in jobLogs()' class='py-0.5 break-words border-b border-zinc-900 last:border-b-0'>{{ line }}</div>
     </div>
   </div>
 

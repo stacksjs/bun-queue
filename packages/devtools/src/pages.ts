@@ -68,13 +68,12 @@ async function renderPage(file: string): Promise<string> {
     storesDir: join(packageRoot, 'stores'),
     layoutsDir,
     autoShell: true,
-    buildMode: 'serve',
     ssr: true,
     app: stxConfig.app,
     router: stxConfig.router,
   }, new Set<string>())
   // stx only logs a failed bundle and leaves the imports in, which no browser can run
-  const unbundled = html.match(/import\s*\{[^}]*\}\s*from\s*['"][^'"]+['"]/)
+  const unbundled = html.match(/import\s*\{[\w$\s,]*\}\s*from\s*['"][^'"]+['"]/)
   if (unbundled) throw new Error(`Could not bundle the scripts of ${file}: ${unbundled[0]}`)
   return stx.injectRouterScript(html, { container: stxConfig.router.container })
 }

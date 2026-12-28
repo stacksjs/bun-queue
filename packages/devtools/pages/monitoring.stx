@@ -41,10 +41,13 @@
 
 @section('content')
 <script client>
-  useHead({ title: 'Monitoring — bun-queue' })
+  import { formatEventTime } from '../functions/formatting'
+  import { connectDashboardSocket } from '../functions/realtime'
   import { useStats } from '../stores/stats'
 
-  const { formatEventTime, connectDashboardSocket } = stx.helpers
+  useHead({ title: 'Monitoring — bun-queue' })
+
+
   const MAX_EVENTS = 50
 
   interface MonitoringStats {
@@ -256,13 +259,11 @@
     </div>
     <div class='flex overflow-y-auto flex-col gap-1 max-h-[360px] event-log-scroll' aria-live='polite'>
       <div :if='events().length === 0' class='py-8 text-center text-xs text-zinc-400'>Waiting for live events...</div>
-      <template @for='event in events()'>
-        <div class='flex gap-3 items-center px-3 py-2 text-sm hover:bg-[#1e1e26] rounded-md duration-100 transition-colors'>
-          <div class='shrink-0 h-1.5 w-1.5 rounded-full' :class='dotColor(event.dot)'></div>
-          <div class='flex-1 text-zinc-300'>{{ event.message }}</div>
-          <div class='font-mono text-[0.6875rem] text-zinc-400 whitespace-nowrap'>{{ event.time }}</div>
-        </div>
-      </template>
+      <div @for='event in events()' class='flex gap-3 items-center px-3 py-2 text-sm hover:bg-[#1e1e26] rounded-md duration-100 transition-colors'>
+        <div class='shrink-0 h-1.5 w-1.5 rounded-full' :class='dotColor(event.dot)'></div>
+        <div class='flex-1 text-zinc-300'>{{ event.message }}</div>
+        <div class='font-mono text-[0.6875rem] text-zinc-400 whitespace-nowrap'>{{ event.time }}</div>
+      </div>
     </div>
   </div>
 
@@ -272,24 +273,22 @@
       <span class='font-semibold text-sm text-zinc-50'>Queue Health</span>
     </div>
     <div class='grid gap-3 grid-cols-[repeat(auto-fill,minmax(220px,1fr))]'>
-      <template @for='queue in queues()'>
-        <div class='p-4 bg-[#1e1e26] rounded-md'>
-          <div class='flex items-center justify-between mb-3'>
-            <span class='font-medium text-sm text-zinc-50'>{{ queue.name }}</span>
-            <div class='h-2 w-2 rounded-full' :class='healthColor(queue.errorRate)'></div>
-          </div>
-          <div class='grid gap-2 grid-cols-2 text-xs'>
-            <span class='text-zinc-400'>Active</span>
-            <span class='font-medium tabular-nums text-right text-zinc-200'>{{ queue.active }}</span>
-            <span class='text-zinc-400'>Waiting</span>
-            <span class='font-medium tabular-nums text-right text-zinc-200'>{{ queue.waiting }}</span>
-            <span class='text-zinc-400'>Throughput</span>
-            <span class='font-medium tabular-nums text-right text-zinc-200'>{{ queue.throughput }}/min</span>
-            <span class='text-zinc-400'>Avg Time</span>
-            <span class='font-medium tabular-nums text-right text-zinc-200'>{{ queue.avgProcessingTime }}ms</span>
-          </div>
+      <div @for='queue in queues()' class='p-4 bg-[#1e1e26] rounded-md'>
+        <div class='flex items-center justify-between mb-3'>
+          <span class='font-medium text-sm text-zinc-50'>{{ queue.name }}</span>
+          <div class='h-2 w-2 rounded-full' :class='healthColor(queue.errorRate)'></div>
         </div>
-      </template>
+        <div class='grid gap-2 grid-cols-2 text-xs'>
+          <span class='text-zinc-400'>Active</span>
+          <span class='font-medium tabular-nums text-right text-zinc-200'>{{ queue.active }}</span>
+          <span class='text-zinc-400'>Waiting</span>
+          <span class='font-medium tabular-nums text-right text-zinc-200'>{{ queue.waiting }}</span>
+          <span class='text-zinc-400'>Throughput</span>
+          <span class='font-medium tabular-nums text-right text-zinc-200'>{{ queue.throughput }}/min</span>
+          <span class='text-zinc-400'>Avg Time</span>
+          <span class='font-medium tabular-nums text-right text-zinc-200'>{{ queue.avgProcessingTime }}ms</span>
+        </div>
+      </div>
     </div>
   </div>
 
@@ -299,22 +298,20 @@
       <span class='font-semibold text-sm text-zinc-50'>Cluster &amp; Workers</span>
     </div>
     <div class='grid gap-3 grid-cols-[repeat(auto-fill,minmax(240px,1fr))]'>
-      <template @for='w in workers()'>
-        <div class='p-4 bg-[#1e1e26] rounded-md'>
-          <div class='flex items-center justify-between mb-2'>
-            <span class='font-medium text-sm text-zinc-50'>{{ w.queue }}</span>
-            <span class='px-2 py-0.5 font-medium text-[0.6875rem] rounded-full' :class='w.enabled ? "bg-emerald-500/15 text-emerald-400" : "bg-zinc-500/15 text-zinc-400"'>
-              {{ w.enabled ? 'Clustered' : 'Standalone' }}
-            </span>
-          </div>
-          <div class='grid gap-1.5 grid-cols-2 text-xs'>
-            <span class='text-zinc-400'>Instances</span>
-            <span class='font-medium tabular-nums text-right text-zinc-200'>{{ w.instanceCount || 0 }}</span>
-            <span class='text-zinc-400'>Leader</span>
-            <span class='font-mono text-right text-zinc-300 truncate'>{{ w.leaderId || '—' }}</span>
-          </div>
+      <div @for='w in workers()' class='p-4 bg-[#1e1e26] rounded-md'>
+        <div class='flex items-center justify-between mb-2'>
+          <span class='font-medium text-sm text-zinc-50'>{{ w.queue }}</span>
+          <span class='px-2 py-0.5 font-medium text-[0.6875rem] rounded-full' :class='w.enabled ? "bg-emerald-500/15 text-emerald-400" : "bg-zinc-500/15 text-zinc-400"'>
+            {{ w.enabled ? 'Clustered' : 'Standalone' }}
+          </span>
         </div>
-      </template>
+        <div class='grid gap-1.5 grid-cols-2 text-xs'>
+          <span class='text-zinc-400'>Instances</span>
+          <span class='font-medium tabular-nums text-right text-zinc-200'>{{ w.instanceCount || 0 }}</span>
+          <span class='text-zinc-400'>Leader</span>
+          <span class='font-mono text-right text-zinc-300 truncate'>{{ w.leaderId || '—' }}</span>
+        </div>
+      </div>
     </div>
   </div>
 </div>
