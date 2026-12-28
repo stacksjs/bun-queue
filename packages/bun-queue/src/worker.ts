@@ -375,6 +375,8 @@ export class Worker<T = any> {
           }
         }
 
+        await this.queue.onJobStarted(loadedJob)
+
         const startedAt = Date.now()
         let result: any
         try {

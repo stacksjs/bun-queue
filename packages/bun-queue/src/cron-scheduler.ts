@@ -1,6 +1,7 @@
 import type { Job } from './job'
 import type { Queue } from './queue'
 import type { JobOptions } from './types'
+import { scriptLoader } from './commands'
 import { createLogger } from './logger'
 import { generateId, normalizeHash, toError } from './utils'
 
@@ -12,7 +13,10 @@ export interface CronSchedule {
   dayOfWeek: number[] | null
 }
 
-export interface CronJobOptions<T = any> extends Omit<JobOptions, 'repeat'> {
+/** Options that tie a job to one submission, which a recurring schedule does not have. */
+type SubmissionOption = 'delay' | 'dependsOn' | 'deduplication' | 'expiresAt'
+
+export interface CronJobOptions<T = any> extends Omit<JobOptions, 'repeat' | SubmissionOption> {
   cronExpression?: string
   /** Fixed repeat interval in milliseconds (alternative to `cronExpression`). */
   every?: number
@@ -23,7 +27,10 @@ export interface CronJobOptions<T = any> extends Omit<JobOptions, 'repeat'> {
   limit?: number
   /** Stop recurring if a run fails permanently (default: false — keeps schedule alive). */
   stopOnFailure?: boolean
-  /** Allow overlapping runs if the previous occurrence is still pending/active (default: true). */
+  /**
+   * Start a run even while the previous one is still running (default: true). When false,
+   * the next run is planned only once the current one has finished.
+   */
   allowOverlap?: boolean
 }
 
@@ -40,6 +47,29 @@ export interface CronScheduleInfo {
   lastJobId?: string
   nextRunAt?: number
   allowOverlap?: boolean
+}
+
+/** A schedule as stored in Redis; every run is created from it. */
+interface ScheduleRecord {
+  id: string
+  cron: string
+  every?: number
+  timezone?: string
+  active: boolean
+  paused: boolean
+  /** Runs planned before the current one. */
+  count: number
+  limit?: number
+  endDate?: number
+  /** Job id and time of the run that is pending, or running when `allowOverlap` is off. */
+  currentJobId: string
+  nextRunAt: number
+  /** The run that last started; tells a run that finished from one that got lost. */
+  startedJobId?: string
+  data: any
+  jobOptions: JobOptions
+  stopOnFailure: boolean
+  allowOverlap: boolean
 }
 
 interface WallClockParts {
@@ -200,14 +230,30 @@ function wallClockToUtcCandidates(
   return Array.from(validCandidates).sort((a, b) => a - b)
 }
 
-function validateTimezone(timezone?: string): string | undefined {
-  if (!timezone) return undefined
+function assertTimezone(timezone: string): void {
   try {
     getTzFormatter(timezone)
-    return timezone
   }
   catch {
-    return undefined
+    throw new Error(`Invalid timezone: "${timezone}"`)
+  }
+}
+
+function parseJson<T>(raw: string | undefined, fallback: T): T {
+  if (!raw) return fallback
+  try {
+    return JSON.parse(raw) as T
+  }
+  catch {
+    return fallback
+  }
+}
+
+function assertRecurringOptions(options: JobOptions): void {
+  for (const name of ['dependsOn', 'deduplication', 'expiresAt'] as const) {
+    if (options[name] !== undefined) {
+      throw new Error(`"${name}" cannot be combined with a recurring schedule`)
+    }
   }
 }
 
@@ -224,7 +270,6 @@ function toEpochMs(d?: Date | number): number | undefined {
 export class CronScheduler {
   private readonly queue: Queue
   private readonly logger = createLogger('cron')
-  private readonly activeSchedules = new Set<string>()
 
   constructor(queue: Queue) {
     this.queue = queue
@@ -235,251 +280,347 @@ export class CronScheduler {
 
   /**
    * Schedule a recurring cron or fixed-interval (`every`) job.
+   *
+   * Scheduling an existing `jobId` again updates it. With unchanged timing it keeps its
+   * planned run and run count, so calling this on every startup never skips or delays a run.
    */
   async schedule<T = any>(options: CronJobOptions<T>): Promise<string> {
-    const scheduleId = options.jobId || generateId()
-    const cronExpression = options.cronExpression?.trim() || ''
-    const every = options.every
-    const limit = options.limit
-    const startMs = toEpochMs(options.startDate)
-    const endMs = toEpochMs(options.endDate)
-    const allowOverlap = options.allowOverlap !== false
+    const {
+      jobId,
+      cronExpression,
+      every,
+      timezone,
+      data,
+      startDate,
+      endDate,
+      limit,
+      stopOnFailure,
+      allowOverlap,
+      ...jobOptions
+    } = options
+    const record = await this.register({
+      id: jobId || generateId(),
+      cron: cronExpression?.trim() || '',
+      every,
+      timezone,
+      count: 0,
+      limit,
+      endDate: toEpochMs(endDate),
+      data,
+      jobOptions,
+      stopOnFailure: Boolean(stopOnFailure),
+      allowOverlap: allowOverlap !== false,
+    }, toEpochMs(startDate))
+    return record.id
+  }
 
-    if (!cronExpression && !(typeof every === 'number' && Number.isFinite(every) && every > 0)) {
+  /**
+   * Register `queue.add(data, { repeat })` as a schedule and return its first run. Interval
+   * schedules start right away; cron schedules wait for their first matching time.
+   */
+  async scheduleRepeat<T = any>(data: T, options: JobOptions): Promise<Job<T>> {
+    const { repeat, jobId, delay, ...jobOptions } = options
+    const { cron, every, tz, startDate, endDate, limit, count } = repeat!
+    const now = Date.now()
+    const earliest = now + (delay ?? 0)
+    const record = await this.register({
+      id: jobId || generateId(),
+      cron: cron?.trim() || '',
+      every,
+      timezone: tz,
+      count: Math.max(0, (count ?? 1) - 1),
+      limit,
+      endDate: toEpochMs(endDate),
+      data,
+      jobOptions,
+      stopOnFailure: false,
+      allowOverlap: true,
+    }, Math.max(earliest, toEpochMs(startDate) ?? 0), now)
+    return (await this.queue.getJob(record.currentJobId))!
+  }
+
+  private async register(
+    input: Omit<ScheduleRecord, 'active' | 'paused' | 'currentJobId' | 'nextRunAt' | 'startedJobId'>,
+    startAt?: number,
+    now: number = Date.now(),
+  ): Promise<ScheduleRecord> {
+    const { id, cron, every, timezone, limit, endDate } = input
+    if (!cron && !(typeof every === 'number' && Number.isFinite(every) && every > 0)) {
       throw new Error('Cron schedule requires either a valid cronExpression or a positive every interval (ms)')
     }
     if (limit !== undefined && limit <= 0) {
       throw new Error('Cron job limit must be greater than 0')
     }
+    if (timezone) assertTimezone(timezone)
+    assertRecurringOptions(input.jobOptions)
 
-    const schedule = cronExpression ? this.parseCronExpression(cronExpression) : null
-    const validTz = options.timezone ? validateTimezone(options.timezone) : undefined
-    if (options.timezone && !validTz) {
-      this.logger.warn(`Invalid timezone "${options.timezone}", falling back to UTC`)
+    const existing = await this.load(id)
+    const pending = existing && await this.queue.getJob(existing.currentJobId)
+    const sameTiming = existing?.cron === cron && existing.every === every && (existing.timezone || '') === (timezone || '')
+    const keepsRun = existing?.active && !existing.paused && sameTiming
+      && pending && !pending.finishedOn && existing.nextRunAt >= (startAt ?? 0)
+
+    const nextRunAt = keepsRun ? existing.nextRunAt : this.firstRunAt(input, startAt, now)
+    if (nextRunAt === null) {
+      throw new Error(`Could not compute next execution time for cron expression: ${cron}`)
+    }
+    if (endDate !== undefined && nextRunAt > endDate) {
+      throw new Error(`Next execution time (${new Date(nextRunAt).toISOString()}) exceeds endDate`)
     }
 
-    const nowMs = Date.now()
-    let nextRunMs: number
-
-    if (schedule) {
-      const minRunMs = startMs !== undefined && startMs > nowMs ? startMs : nowMs
-      const searchFromMs = startMs !== undefined && startMs > nowMs ? startMs - 1 : nowMs
-      const nextRun = this.getNextExecutionTime(schedule, new Date(searchFromMs), validTz, minRunMs)
-      if (!nextRun) {
-        throw new Error(`Could not compute next execution time for cron expression: ${cronExpression}`)
-      }
-      nextRunMs = nextRun.getTime()
-    }
-    else {
-      nextRunMs = startMs !== undefined && startMs > nowMs ? startMs : nowMs + every!
+    const record: ScheduleRecord = {
+      ...input,
+      active: true,
+      paused: false,
+      count: keepsRun ? existing.count : input.count,
+      startedJobId: keepsRun ? existing.startedJobId : undefined,
+      currentJobId: keepsRun ? existing.currentJobId : this.runJobId(id, nextRunAt),
+      nextRunAt,
     }
 
-    if (endMs !== undefined && nextRunMs > endMs) {
-      throw new Error(`Next execution time (${new Date(nextRunMs).toISOString()}) exceeds endDate`)
+    // Drop the planned run so it is created again with the new data; a running one finishes undisturbed
+    if (existing) {
+      await this.queue.removeJob(existing.currentJobId, { unlessActive: true })
+    }
+    const leftover = await this.queue.getJob(record.currentJobId)
+    if (leftover?.finishedOn) {
+      await this.queue.removeJob(record.currentJobId)
     }
 
-    // If re-scheduling an existing scheduleId, clean up BOTH the root job AND previous `:run:N`
-    const scheduleKey = this.getScheduleKey(scheduleId)
-    if (options.jobId) {
-      const prevLastJobId = await this.queue.redisClient.send('HGET', [scheduleKey, 'lastJobId']) as string | null
-      if (await this.queue.redisClient.exists(this.queue.getJobKey(scheduleId))) {
-        await this.queue.removeJob(scheduleId)
-      }
-      if (prevLastJobId && prevLastJobId !== scheduleId) {
-        await this.queue.removeJob(prevLastJobId)
-      }
+    await this.save(record)
+    try {
+      await this.enqueueRun(record)
     }
-
-    const persistedJobOptions: Omit<JobOptions, 'jobId' | 'delay' | 'repeat'> = {
-      attempts: options.attempts,
-      backoff: options.backoff,
-      removeOnComplete: options.removeOnComplete,
-      removeOnFail: options.removeOnFail,
-      priority: options.priority,
-      lifo: options.lifo,
-      timeout: options.timeout,
-      keepJobs: options.keepJobs,
-      deadLetter: options.deadLetter,
-      lease: options.lease,
+    catch (err) {
+      if (!existing) await this.unschedule(id)
+      throw err
     }
-
-    // Store full schedule metadata & persistent index in Redis
-    await this.queue.redisClient.send('HSET', [
-      scheduleKey,
-      'id',
-      scheduleId,
-      'cronExpression',
-      cronExpression,
-      'every',
-      every !== undefined ? String(every) : '',
-      'timezone',
-      validTz || '',
-      'active',
-      '1',
-      'paused',
-      '0',
-      'count',
-      '0',
-      'limit',
-      limit !== undefined ? String(limit) : '',
-      'endDate',
-      endMs !== undefined ? String(endMs) : '',
-      'nextRunAt',
-      String(nextRunMs),
-      'lastJobId',
-      scheduleId,
-      'data',
-      JSON.stringify(options.data ?? null),
-      'jobOptions',
-      JSON.stringify(persistedJobOptions),
-      'stopOnFailure',
-      options.stopOnFailure ? '1' : '0',
-      'allowOverlap',
-      allowOverlap ? '1' : '0',
-    ])
-    await this.queue.redisClient.send('SADD', [this.getSchedulesSetKey(), scheduleId])
-    this.activeSchedules.add(scheduleId)
-
-    const jobOptions: JobOptions = {
-      ...persistedJobOptions,
-      jobId: scheduleId,
-      delay: Math.max(0, nextRunMs - nowMs),
-      repeat: {
-        cron: cronExpression || undefined,
-        every: every || undefined,
-        tz: validTz,
-        startDate: startMs,
-        endDate: endMs,
-        limit,
-        count: 1,
-        key: scheduleId,
-      },
-    }
-
-    await this.queue.add(options.data, jobOptions)
-    this.queue.events?.emitCronScheduled(scheduleId, nextRunMs)
-    this.logger.info(`Scheduled cron job ${scheduleId} ("${cronExpression || `every ${every}ms`}"), next run at ${new Date(nextRunMs).toISOString()}`)
-    return scheduleId
+    this.logger.info(`Scheduled cron job ${id} ("${cron || `every ${every}ms`}"), next run at ${new Date(nextRunAt).toISOString()}`)
+    return record
   }
 
   /**
-   * Called by Queue after a repeatable job finishes to schedule its next occurrence.
-   * Supports both registered CronScheduler schedules (honoring pause/unschedule/stopOnFailure)
-   * AND ad-hoc `queue.add(data, { repeat: { cron | every } })` jobs.
+   * Internal callback invoked right before a run's handler starts. Overlapping schedules plan
+   * their next run here, so it does not depend on how, or whether, this one ends.
    */
-  async scheduleNextOccurrence(job: Job<any>): Promise<string | null> {
+  async onRunStarted(job: Job<any>): Promise<void> {
+    const scheduleId = job.opts.repeat?.key
+    if (!scheduleId) return
+    const record = await this.load(scheduleId)
+    if (!record || record.currentJobId !== job.id) return
+
+    if (record.allowOverlap) {
+      await this.advance(record)
+    }
+    else {
+      await this.queue.redisClient.send('HSET', [this.getScheduleKey(scheduleId), 'startedJobId', job.id])
+    }
+  }
+
+  /**
+   * Called by Queue after a recurring job finishes to plan its next run, unless that already
+   * happened when it started. Returns the job id of the run it planned.
+   */
+  async scheduleNextOccurrence(job: Job<any>, failed = false): Promise<string | null> {
     const repeat = job.opts.repeat
     if (!repeat) return null
+    if (!repeat.key) return this.adoptUnregisteredRepeat(job)
 
-    const scheduleId = repeat.key || this.extractScheduleId(job.id)
-    const scheduleKey = this.getScheduleKey(scheduleId)
-
-    const rawMeta = await this.queue.redisClient.send('HGETALL', [scheduleKey])
-    const meta = normalizeHash(rawMeta)
-
-    // Registered schedules (tagged with `repeat.key`) MUST be active and not paused.
-    // Ad-hoc `queue.add(data, { repeat: { cron | every } })` without `repeat.key` recurs automatically.
-    if (repeat.key) {
-      if (!meta || meta.active !== '1' || meta.paused === '1') {
-        return null
-      }
-      if (job.failedReason && meta.stopOnFailure === '1') {
-        await this.unschedule(scheduleId)
-        return null
-      }
-    }
-    else if (meta && (meta.active !== '1' || meta.paused === '1')) {
+    const record = await this.load(repeat.key)
+    if (!record?.active) return null
+    if (failed && record.stopOnFailure) {
+      await this.unschedule(record.id)
       return null
     }
+    return record.currentJobId === job.id ? this.advance(record) : null
+  }
 
-    const currentCount = repeat.count ?? 1
-    if (repeat.limit !== undefined && currentCount >= repeat.limit) {
-      if (meta) {
-        await this.queue.redisClient.send('DEL', [scheduleKey])
-        await this.queue.redisClient.send('SREM', [this.getSchedulesSetKey(), scheduleId])
-        this.activeSchedules.delete(scheduleId)
+  /**
+   * Keep every schedule going: plan the run after one that ended without doing so, and
+   * enqueue again a planned run that went missing. Safe to run in several processes at once.
+   */
+  async reconcile(): Promise<void> {
+    const ids = await this.queue.redisClient.send('SMEMBERS', [this.getSchedulesSetKey()]) as string[]
+    for (const id of ids ?? []) {
+      const record = await this.load(id)
+      if (!record?.active || record.paused) continue
+
+      const run = await this.queue.getJob(record.currentJobId)
+      if (run ? run.finishedOn : record.startedJobId === record.currentJobId) {
+        await this.advance(record)
       }
-      return null
-    }
-
-    const nowMs = Date.now()
-    let nextRunMs: number | null = null
-
-    if (repeat.cron) {
-      const parsed = this.parseCronExpression(repeat.cron)
-      const next = this.getNextExecutionTime(parsed, new Date(nowMs), repeat.tz)
-      nextRunMs = next ? next.getTime() : null
-    }
-    else if (repeat.every && repeat.every > 0) {
-      nextRunMs = nowMs + repeat.every
-    }
-
-    if (nextRunMs === null) return null
-
-    const endMs = toEpochMs(repeat.endDate)
-    if (endMs !== undefined && nextRunMs > endMs) {
-      if (meta) {
-        await this.queue.redisClient.send('DEL', [scheduleKey])
-        await this.queue.redisClient.send('SREM', [this.getSchedulesSetKey(), scheduleId])
-        this.activeSchedules.delete(scheduleId)
-      }
-      return null
-    }
-
-    // Re-check active/paused right before enqueuing to prevent TOCTOU zombie resurrection on concurrent unschedule
-    if (repeat.key) {
-      const [stillActive, stillPaused] = await this.queue.redisClient.send('HMGET', [scheduleKey, 'active', 'paused']) as Array<string | null>
-      if (stillActive !== '1' || stillPaused === '1') {
-        return null
+      else if (!run) {
+        await this.enqueueRun(record)
       }
     }
+  }
 
-    const nextCount = currentCount + 1
-    const nextJobId = `${scheduleId}:run:${nextCount}`
+  /** Plan the run after the current one, or end the schedule if there is none. */
+  private async advance(record: ScheduleRecord): Promise<string | null> {
+    const nextRunAt = this.runAfter(record, record.nextRunAt)
+    const isOver = nextRunAt === null
+      || (record.limit !== undefined && record.count + 1 >= record.limit)
+      || (record.endDate !== undefined && nextRunAt > record.endDate)
+    const nextJobId = isOver ? '' : this.runJobId(record.id, nextRunAt)
 
-    if (meta) {
-      // If allowOverlap is false and previous lastJobId is a different job still active/waiting, skip duplicate
-      if (meta.allowOverlap === '0' && meta.lastJobId && meta.lastJobId !== job.id) {
-        const existingLast = await this.queue.getJob(meta.lastJobId)
-        if (existingLast && !existingLast.finishedOn) {
-          return null
-        }
-      }
+    const advanced = await scriptLoader.execCommand(
+      this.queue.redisClient,
+      'advanceSchedule',
+      [this.getScheduleKey(record.id), this.getSchedulesSetKey()],
+      [record.id, record.currentJobId, nextJobId, String(nextRunAt ?? 0)],
+    )
+    if (Number(advanced) !== 1 || isOver) return null
 
-      await this.queue.redisClient.send('HSET', [
-        scheduleKey,
-        'count',
-        String(currentCount),
-        'lastJobId',
-        nextJobId,
-        'nextRunAt',
-        String(nextRunMs),
-      ])
-    }
+    await this.enqueueRun({ ...record, count: record.count + 1, currentJobId: nextJobId, nextRunAt })
+    return nextJobId
+  }
 
-    const nextOpts: JobOptions = {
-      ...job.opts,
-      jobId: nextJobId,
-      delay: Math.max(0, nextRunMs - nowMs),
+  /** Enqueue a schedule's current run. Does nothing when that run is already enqueued. */
+  private async enqueueRun(record: ScheduleRecord): Promise<void> {
+    const { ttl, ...jobOptions } = record.jobOptions
+    await this.queue.add(record.data, {
+      ...jobOptions,
+      deduplication: undefined,
+      jobId: record.currentJobId,
+      delay: Math.max(0, record.nextRunAt - Date.now()),
+      // A run's TTL counts from when it is due, not from when it was planned
+      ttl: undefined,
+      expiresAt: ttl === undefined ? undefined : Math.max(record.nextRunAt, Date.now()) + ttl,
       repeat: {
-        ...repeat,
-        count: nextCount,
+        cron: record.cron || undefined,
+        every: record.every,
+        tz: record.timezone,
+        limit: record.limit,
+        endDate: record.endDate,
+        count: record.count + 1,
+        key: record.id,
       },
+    })
+
+    // Unscheduled or paused while this run was being added
+    const [active, paused] = await this.queue.redisClient.send('HMGET', [this.getScheduleKey(record.id), 'active', 'paused']) as Array<string | null>
+    if (active !== '1' || paused === '1') {
+      await this.queue.removeJob(record.currentJobId, { unlessActive: true })
+      return
     }
+    this.queue.events?.emitCronScheduled(record.id, record.nextRunAt)
+  }
 
-    const nextJob = await this.queue.add(job.data, nextOpts)
+  /** Register the schedule of a repeatable job that bun-queue 0.1.12 or older enqueued. */
+  private async adoptUnregisteredRepeat(job: Job<any>): Promise<string | null> {
+    const { repeat, jobId: _jobId, delay: _delay, dependsOn: _dependsOn, deduplication: _dedup, expiresAt: _expiresAt, ...jobOptions } = job.opts
+    const { cron, every, tz, endDate, limit, count = 1 } = repeat!
+    if (limit !== undefined && count >= limit) return null
 
-    // Post-enqueue fence: if schedule was unscheduled/paused mid-flight, clean up the newly added occurrence
-    if (repeat.key) {
-      const [stillActive, stillPaused] = await this.queue.redisClient.send('HMGET', [scheduleKey, 'active', 'paused']) as Array<string | null>
-      if (stillActive !== '1' || stillPaused === '1') {
-        await this.queue.removeJob(nextJob.id).catch(() => {})
-        return null
-      }
+    const id = this.extractScheduleId(job.id)
+    const input = {
+      id,
+      cron: cron || '',
+      every,
+      timezone: tz,
+      count,
+      limit,
+      endDate: endDate === undefined ? undefined : new Date(endDate).getTime(),
+      data: job.data,
+      jobOptions,
+      stopOnFailure: false,
+      allowOverlap: true,
     }
+    const nextRunAt = this.firstRunAt(input)
+    if (nextRunAt === null || (input.endDate !== undefined && nextRunAt > input.endDate)) return null
+    return (await this.register(input)).currentJobId
+  }
 
-    this.queue.events?.emitCronScheduled(scheduleId, nextRunMs)
-    return nextJob.id
+  private firstRunAt(timing: Pick<ScheduleRecord, 'cron' | 'every' | 'timezone'>, startAt?: number, now: number = Date.now()): number | null {
+    if (!timing.cron) {
+      return startAt !== undefined && startAt >= now ? startAt : now + timing.every!
+    }
+    const from = Math.max(now, startAt ?? 0)
+    // A start date that itself matches the expression is a valid first run
+    return this.nextCronRun(timing, from > now ? from - 1 : now, from)
+  }
+
+  private runAfter(timing: Pick<ScheduleRecord, 'cron' | 'every' | 'timezone'>, runAt: number): number | null {
+    const now = Date.now()
+    if (timing.cron) {
+      return this.nextCronRun(timing, Math.max(now, runAt))
+    }
+    // Keep the cadence, skipping the intervals that have already passed
+    const missed = Math.max(0, Math.floor((now - runAt) / timing.every!))
+    return runAt + (missed + 1) * timing.every!
+  }
+
+  private nextCronRun(timing: Pick<ScheduleRecord, 'cron' | 'timezone'>, after: number, earliest?: number): number | null {
+    const next = this.getNextExecutionTime(this.parseCronExpression(timing.cron), new Date(after), timing.timezone, earliest)
+    return next ? next.getTime() : null
+  }
+
+  /** Runs are named after their time, so planning the same run twice yields one job. */
+  private runJobId(scheduleId: string, runAt: number): string {
+    return `${scheduleId}:run:${runAt}`
+  }
+
+  private async load(id: string): Promise<ScheduleRecord | null> {
+    const meta = normalizeHash(await this.queue.redisClient.send('HGETALL', [this.getScheduleKey(id)]))
+    if (!meta) return null
+    const int = (raw?: string): number | undefined => (raw ? Number.parseInt(raw, 10) : undefined)
+    return {
+      id,
+      cron: meta.cronExpression || '',
+      every: int(meta.every),
+      timezone: meta.timezone || undefined,
+      active: meta.active === '1',
+      paused: meta.paused === '1',
+      count: int(meta.count) || 0,
+      limit: int(meta.limit),
+      endDate: int(meta.endDate),
+      currentJobId: meta.lastJobId || id,
+      nextRunAt: int(meta.nextRunAt) || 0,
+      startedJobId: meta.startedJobId || undefined,
+      data: parseJson(meta.data, {}),
+      jobOptions: parseJson<JobOptions>(meta.jobOptions, {}),
+      stopOnFailure: meta.stopOnFailure === '1',
+      allowOverlap: meta.allowOverlap !== '0',
+    }
+  }
+
+  private async save(record: ScheduleRecord): Promise<void> {
+    await this.queue.redisClient.send('HSET', [
+      this.getScheduleKey(record.id),
+      'id',
+      record.id,
+      'cronExpression',
+      record.cron,
+      'every',
+      String(record.every ?? ''),
+      'timezone',
+      record.timezone ?? '',
+      'active',
+      record.active ? '1' : '0',
+      'paused',
+      record.paused ? '1' : '0',
+      'count',
+      String(record.count),
+      'limit',
+      String(record.limit ?? ''),
+      'endDate',
+      String(record.endDate ?? ''),
+      'nextRunAt',
+      String(record.nextRunAt),
+      'lastJobId',
+      record.currentJobId,
+      'startedJobId',
+      record.startedJobId ?? '',
+      'data',
+      JSON.stringify(record.data ?? null),
+      'jobOptions',
+      JSON.stringify(record.jobOptions),
+      'stopOnFailure',
+      record.stopOnFailure ? '1' : '0',
+      'allowOverlap',
+      record.allowOverlap ? '1' : '0',
+    ])
+    await this.queue.redisClient.send('SADD', [this.getSchedulesSetKey(), record.id])
   }
 
   /**
@@ -496,119 +637,52 @@ export class CronScheduler {
    * Get metadata for a specific cron schedule.
    */
   async getSchedule(scheduleId: string): Promise<CronScheduleInfo | null> {
-    const id = this.extractScheduleId(scheduleId)
-    const raw = await this.queue.redisClient.send('HGETALL', [this.getScheduleKey(id)])
-    const meta = normalizeHash(raw)
-    if (!meta) return null
+    const record = await this.load(this.extractScheduleId(scheduleId))
+    if (!record) return null
 
     return {
-      id,
-      cronExpression: meta.cronExpression || '',
-      every: meta.every ? Number.parseInt(meta.every, 10) : undefined,
-      timezone: meta.timezone || undefined,
-      active: meta.active === '1',
-      paused: meta.paused === '1',
-      count: Number.parseInt(meta.count || '0', 10) || 0,
-      limit: meta.limit ? Number.parseInt(meta.limit, 10) : undefined,
-      endDate: meta.endDate ? Number.parseInt(meta.endDate, 10) : undefined,
-      lastJobId: meta.lastJobId || undefined,
-      nextRunAt: meta.nextRunAt ? Number.parseInt(meta.nextRunAt, 10) : undefined,
-      allowOverlap: meta.allowOverlap !== '0',
+      id: record.id,
+      cronExpression: record.cron,
+      every: record.every,
+      timezone: record.timezone,
+      active: record.active,
+      paused: record.paused,
+      count: record.count,
+      limit: record.limit,
+      endDate: record.endDate,
+      lastJobId: record.currentJobId,
+      nextRunAt: record.nextRunAt,
+      allowOverlap: record.allowOverlap,
     }
   }
 
   /**
-   * Pause a recurring schedule (stops future occurrences without deleting metadata).
+   * Pause a recurring schedule: drops its planned run and plans no more until resumed.
+   * A run that is already executing finishes normally.
    */
   async pauseSchedule(scheduleId: string): Promise<boolean> {
-    const id = this.extractScheduleId(scheduleId)
-    const key = this.getScheduleKey(id)
-    if (!(await this.queue.redisClient.exists(key))) return false
-    const lastJobId = await this.queue.redisClient.send('HGET', [key, 'lastJobId']) as string | null
-    await this.queue.redisClient.send('HSET', [key, 'paused', '1'])
-    await this.queue.removeJob(id)
-    if (lastJobId && lastJobId !== id) {
-      await this.queue.removeJob(lastJobId)
-    }
+    const record = await this.load(this.extractScheduleId(scheduleId))
+    if (!record) return false
+    await this.queue.redisClient.send('HSET', [this.getScheduleKey(record.id), 'paused', '1'])
+    await this.queue.removeJob(record.currentJobId, { unlessActive: true })
     return true
   }
 
   /**
-   * Resume a paused schedule and enqueue its next execution (restoring persisted jobOptions,
-   * limit, endDate, and every/cron settings). No-ops and returns false if not currently paused.
+   * Resume a paused schedule and enqueue its next run. No-ops and returns false if not
+   * currently paused, or if its limit or end date leaves no runs.
    */
   async resumeSchedule(scheduleId: string): Promise<boolean> {
-    const id = this.extractScheduleId(scheduleId)
-    const key = this.getScheduleKey(id)
-    const raw = await this.queue.redisClient.send('HGETALL', [key])
-    const meta = normalizeHash(raw)
-    if (!meta || meta.active !== '1' || meta.paused !== '1') return false
+    const record = await this.load(this.extractScheduleId(scheduleId))
+    if (!record?.active || !record.paused) return false
 
-    const nowMs = Date.now()
-    const every = meta.every ? Number.parseInt(meta.every, 10) : undefined
-    let nextRunMs: number | null = null
+    const nextRunAt = this.firstRunAt(record)
+    if (nextRunAt === null || (record.endDate !== undefined && nextRunAt > record.endDate)) return false
+    if (record.limit !== undefined && record.count >= record.limit) return false
 
-    if (meta.cronExpression) {
-      const parsed = this.parseCronExpression(meta.cronExpression)
-      const nextRun = this.getNextExecutionTime(parsed, new Date(nowMs), meta.timezone || undefined)
-      nextRunMs = nextRun ? nextRun.getTime() : null
-    }
-    else if (every && every > 0) {
-      nextRunMs = nowMs + every
-    }
-    if (nextRunMs === null) return false
-
-    const endDate = meta.endDate ? Number.parseInt(meta.endDate, 10) : undefined
-    if (endDate !== undefined && nextRunMs > endDate) {
-      return false
-    }
-
-    const limit = meta.limit ? Number.parseInt(meta.limit, 10) : undefined
-    const nextCount = (Number.parseInt(meta.count || '0', 10) || 0) + 1
-    if (limit !== undefined && nextCount > limit) {
-      return false
-    }
-
-    const nextJobId = `${id}:run:${nextCount}`
-    let data: any = {}
-    let persistedOpts: Partial<JobOptions> = {}
-    try {
-      data = meta.data ? JSON.parse(meta.data) : {}
-    }
-    catch {
-      data = {}
-    }
-    try {
-      persistedOpts = meta.jobOptions ? JSON.parse(meta.jobOptions) : {}
-    }
-    catch {
-      persistedOpts = {}
-    }
-
-    await this.queue.redisClient.send('HSET', [
-      key,
-      'paused',
-      '0',
-      'lastJobId',
-      nextJobId,
-      'nextRunAt',
-      String(nextRunMs),
-    ])
-
-    await this.queue.add(data, {
-      ...persistedOpts,
-      jobId: nextJobId,
-      delay: Math.max(0, nextRunMs - nowMs),
-      repeat: {
-        cron: meta.cronExpression || undefined,
-        every,
-        tz: meta.timezone || undefined,
-        limit,
-        endDate,
-        count: nextCount,
-        key: id,
-      },
-    })
+    const resumed = { ...record, paused: false, nextRunAt, currentJobId: this.runJobId(record.id, nextRunAt), startedJobId: undefined }
+    await this.save(resumed)
+    await this.enqueueRun(resumed)
     return true
   }
 
@@ -616,27 +690,9 @@ export class CronScheduler {
    * Immediately trigger a one-off run of a scheduled cron job without disrupting its schedule.
    */
   async triggerNow(scheduleId: string): Promise<string | null> {
-    const id = this.extractScheduleId(scheduleId)
-    const raw = await this.queue.redisClient.send('HGETALL', [this.getScheduleKey(id)])
-    const meta = normalizeHash(raw)
-    if (!meta) return null
-
-    let data: any = {}
-    let persistedOpts: Partial<JobOptions> = {}
-    try {
-      data = meta.data ? JSON.parse(meta.data) : {}
-    }
-    catch {
-      data = {}
-    }
-    try {
-      persistedOpts = meta.jobOptions ? JSON.parse(meta.jobOptions) : {}
-    }
-    catch {
-      persistedOpts = {}
-    }
-    const { delay: _ignoredDelay, repeat: _ignoredRepeat, jobId: _ignoredJobId, ...cleanOpts } = persistedOpts
-    const job = await this.queue.add(data, { ...cleanOpts, delay: 0 })
+    const record = await this.load(this.extractScheduleId(scheduleId))
+    if (!record) return null
+    const job = await this.queue.add(record.data, record.jobOptions)
     return job.id
   }
 
@@ -903,25 +959,20 @@ export class CronScheduler {
   }
 
   /**
-   * Unschedule a cron job by ID, removing the schedule record, index entry, and any pending job.
+   * Unschedule a cron job by its schedule ID or the job ID of one of its runs, removing the
+   * schedule and its planned run. A run that is already executing finishes normally.
    */
   async unschedule(jobId: string): Promise<boolean> {
     try {
       const scheduleId = this.extractScheduleId(jobId)
-      const scheduleKey = this.getScheduleKey(scheduleId)
-      const lastJobId = await this.queue.redisClient.send('HGET', [scheduleKey, 'lastJobId']) as string | null
-      const existed = Boolean(
-        await this.queue.redisClient.exists(scheduleKey)
-        || await this.queue.redisClient.exists(this.queue.getJobKey(jobId)),
-      )
+      const record = await this.load(scheduleId)
+      const existed = Boolean(record || await this.queue.redisClient.exists(this.queue.getJobKey(jobId)))
 
-      await this.queue.redisClient.send('DEL', [scheduleKey])
+      await this.queue.redisClient.send('DEL', [this.getScheduleKey(scheduleId)])
       await this.queue.redisClient.send('SREM', [this.getSchedulesSetKey(), scheduleId])
-      await this.queue.removeJob(jobId)
-      if (lastJobId && lastJobId !== jobId) {
-        await this.queue.removeJob(lastJobId)
+      for (const id of new Set([jobId, record?.currentJobId ?? jobId])) {
+        await this.queue.removeJob(id, { unlessActive: true })
       }
-      this.activeSchedules.delete(scheduleId)
 
       this.logger.info(`Unscheduled cron job ${jobId}`)
       return existed
@@ -932,9 +983,8 @@ export class CronScheduler {
     }
   }
 
-  stopAll(): void {
-    this.activeSchedules.clear()
-  }
+  /** Schedules live in the queue's storage, so there is nothing to stop in this process. */
+  stopAll(): void {}
 
   [Symbol.dispose](): void {
     this.stopAll()

@@ -549,7 +549,10 @@ export function executeBundledScriptSync(
         dedupKey,
         uniqueKey,
       ] = keys
-      const [jobId] = args
+      const [jobId, keepIfRunning] = args
+      if (keepIfRunning === '1' && ops.hexists(leasesKey, jobId) === 1) {
+        return 0
+      }
       ops.lrem(activeKey, 0, jobId)
       ops.lrem(waitingKey, 0, jobId)
       ops.lrem(completedKey, 0, jobId)
@@ -569,6 +572,26 @@ export function executeBundledScriptSync(
       if (pendingDepsKey) delKeys.push(pendingDepsKey)
       ops.del(...delKeys)
       return dependents
+    }
+
+    case 'advanceSchedule': {
+      const [scheduleKey, schedulesKey] = keys
+      const [scheduleId, currentJobId, nextJobId, nextRunAt] = args
+      if (
+        ops.hget(scheduleKey, 'active') !== '1'
+        || ops.hget(scheduleKey, 'paused') === '1'
+        || ops.hget(scheduleKey, 'lastJobId') !== currentJobId
+      ) {
+        return 0
+      }
+      if (nextJobId === '') {
+        ops.del(scheduleKey)
+        ops.srem(schedulesKey, scheduleId)
+        return 1
+      }
+      ops.hincrby(scheduleKey, 'count', 1)
+      ops.hset(scheduleKey, 'lastJobId', nextJobId, 'nextRunAt', nextRunAt)
+      return 1
     }
 
     case 'discardJob': {

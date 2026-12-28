@@ -464,6 +464,7 @@ export class QueueWorker {
     if (typeof beatTimer.unref === 'function') beatTimer.unref()
 
     try {
+      await queueJob.queue.onJobStarted(queueJob)
       const result = await this.processor.processWithTimeout(queueJob, timeout, {
         abortController,
         maxTries: this.options.maxTries,

@@ -91,7 +91,7 @@ export class Queue<T = any> {
   private limiter: RateLimiter | null = null
   private defaultJobOptions: JobOptions | undefined
   private lock: DistributedLock | null = null
-  private cronScheduler: CronScheduler | null = null
+  private readonly cronScheduler: CronScheduler
   private deadLetterQueue: DeadLetterQueue<T> | null = null
   private defaultDeadLetterOptions: DeadLetterQueueOptions | undefined
   private leaderElection: LeaderElection | null = null
@@ -339,6 +339,10 @@ export class Queue<T = any> {
       await this.ensureReady()
 
       const opts = mergeOptions(options, this.defaultJobOptions)
+
+      if (enqueue && opts.repeat && !opts.repeat.key) {
+        return await this.cronScheduler.scheduleRepeat(data, opts)
+      }
 
       // Run optional onBeforeAdd hook (may inject traceparent/tracestate or metadata)
       if (this.hooks?.onBeforeAdd) {
@@ -776,9 +780,7 @@ export class Queue<T = any> {
     await this.releaseDedupKeyIfPresent(job)
     await this.recordBusBatchIfPresent(job, false)
     await this.dispatchChainContinuationIfPresent(job)
-    if (job.opts.repeat && this.cronScheduler) {
-      await this.cronScheduler.scheduleNextOccurrence(job)
-    }
+    await this.advanceRecurringJob(job, false)
   }
 
   /**
@@ -791,11 +793,25 @@ export class Queue<T = any> {
     await this.releaseDedupKeyIfPresent(job)
     await this.recordBusBatchIfPresent(job, true)
     // Keep recurring cron/repeat schedules alive even after a single terminal failure
-    if (job.opts.repeat && this.cronScheduler) {
-      await this.cronScheduler.scheduleNextOccurrence(job).catch((err) => {
-        this.logger.warn(`Failed to schedule next repeat occurrence after failure for job ${job.id}: ${toError(err).message}`)
-      })
-    }
+    await this.advanceRecurringJob(job, true)
+  }
+
+  /**
+   * Internal callback invoked by workers right before a claimed job's handler runs.
+   */
+  async onJobStarted(job: Job<T>): Promise<void> {
+    if (!job.opts.repeat) return
+    await this.cronScheduler.onRunStarted(job).catch((err) => {
+      this.logger.warn(`Failed to record the start of recurring job ${job.id}: ${toError(err).message}`)
+    })
+  }
+
+  /** A failure here never affects the finished job: the stalled job checker restores the schedule. */
+  private async advanceRecurringJob(job: Job<T>, failed: boolean): Promise<void> {
+    if (!job.opts.repeat) return
+    await this.cronScheduler.scheduleNextOccurrence(job, failed).catch((err) => {
+      this.logger.warn(`Failed to schedule the run after recurring job ${job.id}: ${toError(err).message}`)
+    })
   }
 
   /**
@@ -1013,10 +1029,6 @@ export class Queue<T = any> {
       tasks.push(checker.stop())
     }
 
-    if (this.cronScheduler) {
-      this.cronScheduler.stopAll()
-    }
-
     const results = await Promise.allSettled(tasks)
     for (const r of results) {
       if (r.status === 'rejected') {
@@ -1177,8 +1189,9 @@ export class Queue<T = any> {
   /**
    * Atomically remove a job from all state collections without WRONGTYPE errors.
    * Does NOT falsely unblock dependents as if the removed prerequisite succeeded.
+   * With `unlessActive`, a running job is left alone. Returns whether the job was removed.
    */
-  async removeJob(jobId: string): Promise<void> {
+  async removeJob(jobId: string, options?: { unlessActive?: boolean }): Promise<boolean> {
     await this.ensureReady()
     const jobKey = this.getJobKey(jobId)
     const dependentKey = `${jobKey}:dependents`
@@ -1190,24 +1203,7 @@ export class Queue<T = any> {
       this.redisClient.send('HGET', [jobKey, 'dependencies']),
     ])
 
-    // Clean this job out of its prerequisites' :dependents sets so they never leak
-    try {
-      if (typeof rawDeps === 'string' && rawDeps.length > 2) {
-        const parsedDeps = JSON.parse(rawDeps)
-        if (Array.isArray(parsedDeps)) {
-          await Promise.all(
-            parsedDeps.map(depId =>
-              this.redisClient.send('SREM', [`${this.getJobKey(String(depId))}:dependents`, jobId]).catch(() => {}),
-            ),
-          )
-        }
-      }
-    }
-    catch {
-      // ignore malformed dependencies JSON during removal
-    }
-
-    await scriptLoader.execCommand(
+    const removed = await scriptLoader.execCommand(
       this.redisClient,
       'removeJob',
       [
@@ -1227,11 +1223,30 @@ export class Queue<T = any> {
         this.getKey('delayed-priorities'),
         ...heldKeys,
       ],
-      [jobId],
+      [jobId, options?.unlessActive ? '1' : '0'],
     )
+    if (!Array.isArray(removed)) return false
+
+    // Clean this job out of its prerequisites' :dependents sets so they never leak
+    try {
+      if (typeof rawDeps === 'string' && rawDeps.length > 2) {
+        const parsedDeps = JSON.parse(rawDeps)
+        if (Array.isArray(parsedDeps)) {
+          await Promise.all(
+            parsedDeps.map(depId =>
+              this.redisClient.send('SREM', [`${this.getJobKey(String(depId))}:dependents`, jobId]).catch(() => {}),
+            ),
+          )
+        }
+      }
+    }
+    catch {
+      // ignore malformed dependencies JSON during removal
+    }
 
     this.events.emitJobRemoved(jobId)
     this.logger.debug(`Job ${jobId} removed from queue ${this.name}`)
+    return true
   }
 
   async getMetrics(): Promise<MetricsData | null> {
@@ -1377,6 +1392,8 @@ export class Queue<T = any> {
       }
       if (popped.length < batchSize) break
     }
+    // Draining drops pending jobs, not schedules: give each one its upcoming run back
+    if (includeDelayed) await this.cronScheduler.reconcile()
     this.events.emitQueueDrained(this.name)
     this.logger.info(`Queue ${this.name} drained`)
   }
@@ -1507,23 +1524,17 @@ export class Queue<T = any> {
     return this.lock
   }
 
-  getCronScheduler(): CronScheduler | null {
+  getCronScheduler(): CronScheduler {
     return this.cronScheduler
   }
 
   async scheduleCron(options: CronJobOptions<T>): Promise<string> {
     await this.ensureReady()
-    if (!this.cronScheduler) {
-      throw new Error('Cron scheduler not initialized')
-    }
     return this.cronScheduler.schedule(options)
   }
 
   async unscheduleCron(jobId: string): Promise<boolean> {
     await this.ensureReady()
-    if (!this.cronScheduler) {
-      throw new Error('Cron scheduler not initialized')
-    }
     return this.cronScheduler.unschedule(jobId)
   }
 

@@ -3,7 +3,7 @@ import type { DeadLetterQueueOptions, LogLevel } from './types'
 import { scriptLoader } from './commands'
 import { encodeRemoveMode } from './job'
 import { createLogger } from './logger'
-import { encodePriorityScore, normalizeHash } from './utils'
+import { encodePriorityScore, normalizeHash, toError } from './utils'
 
 class StalledJobChecker {
   private readonly queue: Queue
@@ -38,7 +38,7 @@ class StalledJobChecker {
 
     this.timer = setInterval(() => {
       if (!this.running || this.inFlight) return
-      const run = this.checkStalledJobs(true).finally(() => {
+      const run = Promise.all([this.checkStalledJobs(true), this.restoreSchedules()]).then(() => {
         if (this.inFlight === run) {
           this.inFlight = null
         }
@@ -70,6 +70,17 @@ class StalledJobChecker {
     }
 
     this.logger.info(`Stopped stalled job checker for queue ${this.queue.name}`)
+  }
+
+  /**
+   * Bring back recurring schedules whose next run was lost, such as when a process died
+   * between two runs.
+   */
+  private async restoreSchedules(): Promise<void> {
+    if (!this.queue.isLeader()) return
+    await this.queue.getCronScheduler().reconcile().catch((err) => {
+      this.logger.error(`Error restoring schedules: ${toError(err).message}`)
+    })
   }
 
   /**

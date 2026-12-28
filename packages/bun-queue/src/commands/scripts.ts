@@ -27,6 +27,7 @@ export type ScriptName =
   | 'retryFailedJob'
   | 'removeJob'
   | 'discardJob'
+  | 'advanceSchedule'
   | 'bulkPauseJob'
   | 'bulkResumeJob'
   | 'unblockDependent'
@@ -807,13 +808,17 @@ return 1
    * KEYS[15] = dedup key the job may hold
    * KEYS[16] = unique lock the job may hold
    * ARGV[1] = jobId
-   * Returns: array of dependent jobIds
+   * ARGV[2] = '1' to leave a running job alone
+   * Returns: array of dependent jobIds, or 0 if the job is running and was left alone
    */
   removeJob: {
     name: 'removeJob',
     numberOfKeys: 16,
     lua: `
 local jobId = ARGV[1]
+if ARGV[2] == '1' and redis.call('HEXISTS', KEYS[10], jobId) == 1 then
+  return 0
+end
 redis.call('LREM', KEYS[1], 0, jobId)
 redis.call('LREM', KEYS[2], 0, jobId)
 redis.call('LREM', KEYS[3], 0, jobId)
@@ -832,6 +837,36 @@ end
 local dependents = redis.call('SMEMBERS', KEYS[9])
 redis.call('DEL', KEYS[8], KEYS[9], KEYS[12], KEYS[13])
 return dependents
+`.trim(),
+  },
+
+  /**
+   * Move a recurring schedule on from one run to the next. Only the caller that names the
+   * schedule's current run succeeds, so a run is never followed by two others.
+   * KEYS[1] = schedule hash
+   * KEYS[2] = set of schedule ids
+   * ARGV[1] = schedule id
+   * ARGV[2] = job id of the current run
+   * ARGV[3] = job id of the next run ('' = the schedule is over)
+   * ARGV[4] = time of the next run (ms)
+   * Returns: 1 if the schedule moved on or ended, 0 if it is inactive, paused or already on another run
+   */
+  advanceSchedule: {
+    name: 'advanceSchedule',
+    numberOfKeys: 2,
+    lua: `
+local schedule = redis.call('HMGET', KEYS[1], 'active', 'paused', 'lastJobId')
+if schedule[1] ~= '1' or schedule[2] == '1' or schedule[3] ~= ARGV[2] then
+  return 0
+end
+if ARGV[3] == '' then
+  redis.call('DEL', KEYS[1])
+  redis.call('SREM', KEYS[2], ARGV[1])
+  return 1
+end
+redis.call('HINCRBY', KEYS[1], 'count', 1)
+redis.call('HSET', KEYS[1], 'lastJobId', ARGV[3], 'nextRunAt', ARGV[4])
+return 1
 `.trim(),
   },
 

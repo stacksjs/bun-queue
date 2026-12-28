@@ -79,12 +79,13 @@ describe('CronScheduler', () => {
       limit: 2,
     })
 
-    const firstJob = await q.getJob(id)
+    const firstJob = await q.getJob((await scheduler.getSchedule(id))!.lastJobId!)
     expect(firstJob).not.toBeNull()
     expect(firstJob!.opts.repeat?.count).toBe(1)
 
     const secondId = await scheduler.scheduleNextOccurrence(firstJob!)
-    expect(secondId).toBe(`${id}:run:2`)
+    expect(secondId).toStartWith(`${id}:run:`)
+    expect(secondId).not.toBe(firstJob!.id)
 
     const secondJob = await q.getJob(secondId!)
     expect(secondJob!.opts.repeat?.count).toBe(2)
@@ -144,7 +145,7 @@ describe('CronScheduler', () => {
     // 5. Ad-hoc `queue.add(data, { repeat: { cron } })` recurs without needing schedule()
     const adhoc = await q.add({ kind: 'adhoc' }, { repeat: { cron: '* * * * *', limit: 2, count: 1 } })
     const nextAdhocId = await scheduler.scheduleNextOccurrence(adhoc)
-    expect(nextAdhocId).toBe(`${adhoc.id}:run:2`)
+    expect((await q.getJob(nextAdhocId!))?.opts.repeat?.count).toBe(2)
   })
 })
 
