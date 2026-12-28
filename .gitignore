@@ -14,3 +14,6 @@ dump.rdb
 .output
 .stx
 pantry
+bin/queue*
+bench-results.json
+.pantry.lock.*.tmp
