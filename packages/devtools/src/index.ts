@@ -55,6 +55,7 @@ export {
   type HealthCheckResult,
   InvalidRequestError,
   type JobQueryOptions,
+  obliterateQueueById,
   pauseCronSchedule,
   pauseQueueById,
   removeDlqJob,

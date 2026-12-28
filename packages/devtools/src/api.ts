@@ -967,13 +967,32 @@ export async function resumeQueueById(config: DashboardConfig, id: string): Prom
   return true
 }
 
+/** Drop every pending job. Running and finished jobs, dead letters and schedules stay. */
 export async function emptyQueueById(config: DashboardConfig, id: string): Promise<boolean> {
   if (!hasRealQueues(config)) {
     return mockQueues.some(q => q.id === id || q.name === id)
   }
   const q = findQueue(config, id)
   if (!q) return false
-  await q.empty()
+  await q.drain()
+  return true
+}
+
+/**
+ * Delete a queue with everything it holds, schedules and dead letters included.
+ * Throws a 409 `InvalidRequestError` while jobs are running.
+ */
+export async function obliterateQueueById(config: DashboardConfig, id: string): Promise<boolean> {
+  if (!hasRealQueues(config)) {
+    return mockQueues.some(q => q.id === id || q.name === id)
+  }
+  const q = findQueue(config, id)
+  if (!q) return false
+  const { active } = await q.getJobCounts()
+  if (active > 0) {
+    throw new InvalidRequestError(`Queue ${id} still has ${active} running jobs`, 409)
+  }
+  await q.obliterate()
   return true
 }
 
@@ -989,47 +1008,7 @@ export async function cleanQueueById(
   }
   const q = findQueue(config, id)
   if (!q) return null
-
-  const safeGrace = Math.max(0, Number.isFinite(graceMs) ? graceMs : 0)
-  const cutoff = Date.now() - safeGrace
-  const batchLimit = 200
-  let cleaned = 0
-  let cursor = 0
-
-  while (true) {
-    const jobs = await q.getJobs(status as any, cursor, cursor + batchLimit - 1)
-    if (!jobs || jobs.length === 0) break
-
-    const toDelete: string[] = []
-    for (const job of jobs) {
-      const ts = job.finishedOn || job.timestamp || 0
-      if (safeGrace === 0 || ts <= cutoff) {
-        toDelete.push(String(job.id))
-      }
-    }
-
-    if (toDelete.length > 0) {
-      if (typeof q.bulkRemove === 'function') {
-        await q.bulkRemove(toDelete)
-      }
-      else {
-        const chunkSize = 50
-        for (let i = 0; i < toDelete.length; i += chunkSize) {
-          await Promise.all(toDelete.slice(i, i + chunkSize).map(jobId => q.removeJob(jobId)))
-        }
-      }
-      cleaned += toDelete.length
-      // Advance cursor only by kept items since deleted items shifted out
-      cursor += jobs.length - toDelete.length
-    }
-    else {
-      cursor += jobs.length
-    }
-
-    if (jobs.length < batchLimit) break
-  }
-
-  return { cleaned }
+  return { cleaned: (await q.clean(Math.max(0, graceMs), status)).length }
 }
 
 export async function addJobToQueue(

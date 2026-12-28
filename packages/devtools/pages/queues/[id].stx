@@ -51,6 +51,8 @@
   const errorMessage = state<string>('')
   const actionMessage = state<string>('')
   const confirmingEmpty = state<boolean>(false)
+  const confirmingObliterate = state<boolean>(false)
+  const obliterateName = state<string>('')
   const wsStatus = state<string>('CLOSED')
 
   let queueSeq = 0
@@ -210,13 +212,38 @@
       .then((res: Response) => {
         if (!res.ok) throw new Error('HTTP ' + res.status)
         confirmingEmpty.set(false)
-        actionMessage.set('Queue emptied')
+        actionMessage.set('Pending jobs removed')
         refreshAll()
       })
       .catch((e: unknown) => {
         confirmingEmpty.set(false)
         errorMessage.set(e instanceof Error ? e.message : 'Empty failed')
       })
+  }
+
+  function cancelObliterate(): void {
+    confirmingObliterate.set(false)
+    obliterateName.set('')
+  }
+
+  function confirmObliterate(): void {
+    const qid = activeQueueId()
+    if (obliterateName() !== qid) return
+    fetch('/api/queues/' + encodeURIComponent(qid) + '/obliterate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'fetch' },
+      body: JSON.stringify({ confirm: obliterateName() }),
+    })
+      .then((res: Response) => {
+        if (res.status === 409) throw new Error('This queue still has running jobs. Pause it and wait for them to finish.')
+        if (!res.ok) throw new Error('HTTP ' + res.status)
+        actionMessage.set('Queue data deleted')
+        refreshAll()
+      })
+      .catch((e: unknown) => {
+        errorMessage.set(e instanceof Error ? e.message : 'Delete failed')
+      })
+      .finally(() => { cancelObliterate() })
   }
 
   const debouncedRefresh = useDebounce(() => { refreshAll() }, 500)
@@ -248,6 +275,8 @@
         'job.removed': onQueueEvent,
         'queue.paused': onQueueEvent,
         'queue.resumed': onQueueEvent,
+        'queue.drained': onQueueEvent,
+        'queue.obliterated': onQueueEvent,
       },
     })
     return () => { disconnect() }
@@ -290,10 +319,19 @@
         Empty Queue
       </button>
       <div :if='confirmingEmpty()' class='inline-flex gap-2 items-center px-3 py-1 text-red-300 text-xs bg-red-500/10 border border-red-500/30 rounded-md'>
-        <span>Empty all jobs?</span>
+        <span>Remove all waiting and delayed jobs?</span>
         <button type='button' @click='confirmEmpty()' class='px-2 py-0.5 text-white bg-red-600 border-none rounded cursor-pointer'>Confirm</button>
         <button type='button' @click='confirmingEmpty.set(false)' class='px-2 py-0.5 text-zinc-300 bg-zinc-800 border-none rounded cursor-pointer'>Cancel</button>
       </div>
+      <button :if='!confirmingObliterate()' type='button' @click='confirmingObliterate.set(true)' class='px-3 py-1.5 font-medium text-red-400 text-xs bg-red-500/10 hover:bg-red-500/20 border border-red-500/30 rounded-md cursor-pointer'>
+        Delete All Data
+      </button>
+      <form :if='confirmingObliterate()' @submit.prevent='confirmObliterate()' class='inline-flex flex-wrap gap-2 items-center px-3 py-1 text-red-300 text-xs bg-red-500/10 border border-red-500/30 rounded-md'>
+        <label for='obliterate-name'>Deletes all jobs, history, dead letters and schedules. Type {{ activeQueueId() }} to confirm:</label>
+        <input id='obliterate-name' type='text' autocomplete='off' class='px-2 py-0.5 text-xs text-zinc-100 bg-[#0a0a0f] border border-red-500/30 rounded' :value='obliterateName()' @input='obliterateName.set($event.target.value)'>
+        <button type='submit' :disabled='obliterateName() !== activeQueueId()' class='px-2 py-0.5 text-white bg-red-600 border-none rounded disabled:opacity-40 cursor-pointer'>Delete</button>
+        <button type='button' @click='cancelObliterate()' class='px-2 py-0.5 text-zinc-300 bg-zinc-800 border-none rounded cursor-pointer'>Cancel</button>
+      </form>
     </div>
   </div>
 

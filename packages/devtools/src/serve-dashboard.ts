@@ -23,6 +23,7 @@ import {
   fetchQueueById,
   getQueuesFromConfig,
   InvalidRequestError,
+  obliterateQueueById,
   pauseCronSchedule,
   pauseQueueById,
   removeDlqJob,
@@ -866,8 +867,8 @@ export function dashboardRequestHandlers(
       return methodNotAllowed()
     }
 
-    // POST /api/queues/:id/pause | resume | empty | clean | jobs
-    const queueAction = pathname.match(/^\/api\/queues\/([^/]+)\/(pause|resume|empty|clean|jobs)$/)
+    // POST /api/queues/:id/pause | resume | empty | obliterate | clean | jobs
+    const queueAction = pathname.match(/^\/api\/queues\/([^/]+)\/(pause|resume|empty|obliterate|clean|jobs)$/)
     if (queueAction) {
       if (req.method !== 'POST') return methodNotAllowed()
       const csrfErr = checkCsrf()
@@ -887,6 +888,12 @@ export function dashboardRequestHandlers(
       if (action === 'empty') {
         const ok = await emptyQueueById(resolved, queueId)
         return ok ? Response.json({ emptied: true, queue: queueId }) : notFound('Queue')
+      }
+      if (action === 'obliterate') {
+        const { confirm } = await readBody()
+        if (confirm !== queueId) return badRequest('Set "confirm" to the name of the queue to delete it')
+        const ok = await obliterateQueueById(resolved, queueId)
+        return ok ? Response.json({ obliterated: true, queue: queueId }) : notFound('Queue')
       }
       if (action === 'clean') {
         const body = await readBody()
@@ -1078,6 +1085,13 @@ export function relayQueueEvents(broadcast: BroadcastTarget, queues: any[]): () 
       broadcast.broadcast(`queue.${name}`, 'queue.resumed', payload)
       broadcast.broadcast('dashboard', 'queue.resumed', payload)
     }
+    const relayQueueChange = (message: string) => (): void => {
+      const payload = { queue: name, timestamp: Date.now() }
+      broadcast.broadcast(`queue.${name}`, message, payload)
+      broadcast.broadcast('dashboard', message, payload)
+    }
+    const onQueueDrained = relayQueueChange('queue.drained')
+    const onQueueObliterated = relayQueueChange('queue.obliterated')
     const onBatchAdded = (batchId: string, jobIds: string[]): void => {
       broadcast.broadcast('dashboard', 'batch.added', { batchId, jobCount: jobIds.length, queue: name, timestamp: Date.now() })
     }
@@ -1104,6 +1118,8 @@ export function relayQueueEvents(broadcast: BroadcastTarget, queues: any[]): () 
 
     queue.events.on('queuePaused', onQueuePaused)
     queue.events.on('queueResumed', onQueueResumed)
+    queue.events.on('queueDrained', onQueueDrained)
+    queue.events.on('queueObliterated', onQueueObliterated)
     queue.events.on('batchAdded', onBatchAdded)
     queue.events.on('batchCompleted', onBatchCompleted)
     queue.events.on('batchFailed', onBatchFailed)
@@ -1114,6 +1130,8 @@ export function relayQueueEvents(broadcast: BroadcastTarget, queues: any[]): () 
     detachFns.push(
       () => queue.events.off('queuePaused', onQueuePaused),
       () => queue.events.off('queueResumed', onQueueResumed),
+      () => queue.events.off('queueDrained', onQueueDrained),
+      () => queue.events.off('queueObliterated', onQueueObliterated),
       () => queue.events.off('batchAdded', onBatchAdded),
       () => queue.events.off('batchCompleted', onBatchCompleted),
       () => queue.events.off('batchFailed', onBatchFailed),
