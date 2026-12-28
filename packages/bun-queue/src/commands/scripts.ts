@@ -7,6 +7,8 @@
  * filesystem I/O.
  */
 
+import { NEGATIVE_PRIORITY_SCORE } from '../priority'
+
 export interface BundledScript {
   readonly name: ScriptName
   readonly numberOfKeys: number
@@ -16,8 +18,6 @@ export interface BundledScript {
 export type ScriptName =
   | 'rateLimit'
   | 'addJob'
-  | 'claimJobs'
-  | 'promoteDelayed'
   | 'promoteAndClaim'
   | 'heartbeat'
   | 'moveToCompleted'
@@ -65,6 +65,16 @@ const LEAVE_IDLE_STATE = `
     redis.call('HDEL', KEYS[9], jobId)
     redis.call('SREM', KEYS[10], jobId)
     redis.call('LREM', KEYS[11], 0, jobId)
+`.trim()
+
+/**
+ * Scores in the prioritized zset: the highest priority first, and jobs of the same priority in
+ * the order they became ready. Redis hands out the order, so it holds across processes.
+ */
+const RANK = `
+local function rank(seqKey, priority)
+  return (1000000 - tonumber(priority)) * 1000000000 + redis.call('INCR', seqKey) % 1000000000
+end
 `.trim()
 
 const SCRIPTS_MAP: Record<ScriptName, BundledScript> = {
@@ -129,10 +139,11 @@ return { limited, remaining, timeToReset }
    * KEYS[4] = prioritized zset
    * KEYS[5] = delayed-priorities hash
    * KEYS[6] = dedup key (only touched when ARGV[5] is non-empty)
+   * KEYS[7] = priority sequence
    * ARGV[1] = jobId
    * ARGV[2] = mode ('wait' | 'lifo' | 'delay' | 'priority' | 'dep')
-   * ARGV[3] = score (processAt for delay, encoded priority score for priority, '0' otherwise)
-   * ARGV[4] = priority score a delayed job is promoted with ('' = none)
+   * ARGV[3] = processAt of a delayed job (ms)
+   * ARGV[4] = priority ('' = none)
    * ARGV[5] = dedup TTL in ms ('' = no dedup, '0' = held until the job finishes)
    * ARGV[6] = extend the dedup TTL on a duplicate ('1' or '0')
    * ARGV[7] = maxQueueSize (0 = unbounded)
@@ -143,15 +154,15 @@ return { limited, remaining, timeToReset }
    */
   addJob: {
     name: 'addJob',
-    numberOfKeys: 6,
+    numberOfKeys: 7,
     lua: `
+${RANK}
 if redis.call('EXISTS', KEYS[1]) == 1 then
   return { 0 }
 end
 
 local jobId = ARGV[1]
 local mode = ARGV[2]
-local score = tonumber(ARGV[3]) or 0
 local dedupTtl = tonumber(ARGV[5])
 
 if dedupTtl then
@@ -199,9 +210,9 @@ if mode == 'delay' then
   if ARGV[4] ~= '' then
     redis.call('HSET', KEYS[5], jobId, ARGV[4])
   end
-  redis.call('ZADD', KEYS[3], score, jobId)
+  redis.call('ZADD', KEYS[3], tonumber(ARGV[3]), jobId)
 elseif mode == 'priority' then
-  redis.call('ZADD', KEYS[4], score, jobId)
+  redis.call('ZADD', KEYS[4], rank(KEYS[7], ARGV[4]), jobId)
 elseif mode == 'lifo' then
   redis.call('LPUSH', KEYS[2], jobId)
 elseif mode == 'wait' then
@@ -216,94 +227,8 @@ return { 1 }
   },
 
   /**
-   * Atomically claim up to count jobs from waiting -> active with lease metadata.
-   * FIFO jobs are RPUSHed and LIFO jobs are LPUSHed, so LPOP drains FIFO in order
-   * and LIFO ahead of FIFO.
-   * KEYS[1] = waiting list
-   * KEYS[2] = active list
-   * KEYS[3] = paused flag key
-   * KEYS[4] = active-leases hash
-   * ARGV[1] = maxCount
-   * ARGV[2] = now (ms)
-   * ARGV[3] = leaseToken
-   * Returns: array of claimed jobIds
-   */
-  claimJobs: {
-    name: 'claimJobs',
-    numberOfKeys: 4,
-    lua: `
-if redis.call('EXISTS', KEYS[3]) == 1 then
-  return {}
-end
-
-local maxCount = tonumber(ARGV[1])
-if not maxCount then
-  maxCount = 1
-end
-if maxCount <= 0 then
-  return {}
-end
-
-local leaseValue = ARGV[2] .. ':' .. ARGV[3]
-local claimed = {}
-
-for i = 1, maxCount do
-  local jobId = redis.call('LPOP', KEYS[1])
-  if not jobId then
-    break
-  end
-  redis.call('LPUSH', KEYS[2], jobId)
-  redis.call('HSET', KEYS[4], jobId, leaseValue)
-  claimed[#claimed + 1] = jobId
-end
-
-return claimed
-`.trim(),
-  },
-
-  /**
-   * Atomically promote due delayed jobs to prioritized (if priority recorded) or waiting (FIFO tail).
-   * KEYS[1] = delayed zset
-   * KEYS[2] = waiting list
-   * KEYS[3] = prioritized zset
-   * KEYS[4] = delayed-priorities hash
-   * ARGV[1] = now (ms)
-   * ARGV[2] = limit
-   * Returns: array of promoted jobIds
-   */
-  promoteDelayed: {
-    name: 'promoteDelayed',
-    numberOfKeys: 4,
-    lua: `
-local limit = tonumber(ARGV[2])
-if not limit then
-  limit = 100
-end
-if limit <= 0 then
-  return {}
-end
-local jobs = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', ARGV[1], 'LIMIT', 0, limit)
-local promoted = {}
-for i = 1, #jobs do
-  local jobId = jobs[i]
-  if redis.call('ZREM', KEYS[1], jobId) == 1 then
-    local pScore = redis.call('HGET', KEYS[4], jobId)
-    if pScore then
-      redis.call('HDEL', KEYS[4], jobId)
-      redis.call('ZADD', KEYS[3], tonumber(pScore), jobId)
-    else
-      redis.call('RPUSH', KEYS[2], jobId)
-    end
-    promoted[#promoted + 1] = jobId
-  end
-end
-return promoted
-`.trim(),
-  },
-
-  /**
    * Atomically promote due delayed jobs (preserving priority) AND claim up to maxCount jobs
-   * (prioritized ZSET first, then waiting list).
+   * by priority. Jobs without one count as priority 0: after the positive ones, before the negative ones.
    * KEYS[1] = delayed zset
    * KEYS[2] = waiting list
    * KEYS[3] = active list
@@ -311,6 +236,7 @@ return promoted
    * KEYS[5] = active-leases hash
    * KEYS[6] = prioritized zset
    * KEYS[7] = delayed-priorities hash
+   * KEYS[8] = priority sequence
    * ARGV[1] = maxCount
    * ARGV[2] = now (ms)
    * ARGV[3] = leaseToken
@@ -319,8 +245,9 @@ return promoted
    */
   promoteAndClaim: {
     name: 'promoteAndClaim',
-    numberOfKeys: 7,
+    numberOfKeys: 8,
     lua: `
+${RANK}
 local promoteLimit = tonumber(ARGV[4])
 if not promoteLimit then
   promoteLimit = 100
@@ -330,10 +257,12 @@ if promoteLimit > 0 then
   for i = 1, #due do
     local jid = due[i]
     if redis.call('ZREM', KEYS[1], jid) == 1 then
-      local pScore = redis.call('HGET', KEYS[7], jid)
-      if pScore then
+      local priority = tonumber(redis.call('HGET', KEYS[7], jid))
+      if priority then
         redis.call('HDEL', KEYS[7], jid)
-        redis.call('ZADD', KEYS[6], tonumber(pScore), jid)
+        -- Up to 0.1.12 this was the score itself
+        local score = priority > 1000000 and priority or rank(KEYS[8], priority)
+        redis.call('ZADD', KEYS[6], score, jid)
       else
         redis.call('RPUSH', KEYS[2], jid)
       end
@@ -358,14 +287,13 @@ local claimed = {}
 
 for i = 1, maxCount do
   local jobId = nil
-  local pz = redis.call('ZRANGE', KEYS[6], 0, 0)
-  if pz and pz[1] then
-    if redis.call('ZREM', KEYS[6], pz[1]) == 1 then
-      jobId = pz[1]
-    end
-  end
-  if not jobId then
+  local first = redis.call('ZRANGE', KEYS[6], 0, 0, 'WITHSCORES')
+  if not first[1] or tonumber(first[2]) >= ${NEGATIVE_PRIORITY_SCORE} then
     jobId = redis.call('LPOP', KEYS[2])
+  end
+  if not jobId and first[1] then
+    jobId = first[1]
+    redis.call('ZREM', KEYS[6], jobId)
   end
   if not jobId then
     break
@@ -647,7 +575,7 @@ return attemptsMade
    * ARGV[4] = stacktrace JSON
    * ARGV[5] = leaseToken
    * ARGV[6] = optional '1' to preserve attemptsMade
-   * ARGV[7] = optional priorityScore (non-empty preserves priority upon delayed promotion)
+   * ARGV[7] = optional priority to promote the job with
    * Returns: new attemptsMade (or current attemptsMade when ARGV[6]=='1', minimum 1), or 0 if lease mismatch / deleted
    */
   moveToDelayedRetry: {
@@ -657,7 +585,6 @@ return attemptsMade
 local jobId = ARGV[1]
 local expectedToken = ARGV[5]
 local preserveAttempt = ARGV[6] == '1'
-local priorityScore = ARGV[7]
 local currentLease = redis.call('HGET', KEYS[4], jobId)
 
 if expectedToken ~= '' then
@@ -694,8 +621,8 @@ if not preserveAttempt then
   attemptsMade = redis.call('HINCRBY', KEYS[3], 'attemptsMade', 1)
   redis.call('HSET', KEYS[3], 'failedReason', ARGV[3], 'stacktrace', ARGV[4])
 end
-if priorityScore and priorityScore ~= '' then
-  redis.call('HSET', KEYS[5], jobId, priorityScore)
+if ARGV[7] and ARGV[7] ~= '' then
+  redis.call('HSET', KEYS[5], jobId, ARGV[7])
 end
 redis.call('ZADD', KEYS[2], tonumber(ARGV[2]), jobId)
 return preserveAttempt and math.max(1, attemptsMade) or attemptsMade
@@ -710,22 +637,23 @@ return preserveAttempt and math.max(1, attemptsMade) or attemptsMade
    * KEYS[3] = job hash
    * KEYS[4] = active-leases hash
    * KEYS[5] = prioritized zset
+   * KEYS[6] = priority sequence
    * ARGV[1] = jobId
    * ARGV[2] = failedReason
    * ARGV[3] = stacktrace JSON
    * ARGV[4] = leaseToken
    * ARGV[5] = optional '1' to preserve attemptsMade
-   * ARGV[6] = optional priorityScore (non-empty routes to prioritized zset)
+   * ARGV[6] = optional priority
    * Returns: new attemptsMade (positive int), or 0 if lease mismatch / deleted
    */
   retryImmediate: {
     name: 'retryImmediate',
-    numberOfKeys: 5,
+    numberOfKeys: 6,
     lua: `
+${RANK}
 local jobId = ARGV[1]
 local expectedToken = ARGV[4]
 local preserveAttempt = ARGV[5] == '1'
-local priorityScore = ARGV[6]
 local currentLease = redis.call('HGET', KEYS[4], jobId)
 
 if expectedToken ~= '' then
@@ -763,8 +691,8 @@ if not preserveAttempt then
   redis.call('HSET', KEYS[3], 'failedReason', ARGV[2], 'stacktrace', ARGV[3])
 end
 redis.call('LREM', KEYS[2], 0, jobId)
-if priorityScore and priorityScore ~= '' then
-  redis.call('ZADD', KEYS[5], tonumber(priorityScore), jobId)
+if ARGV[6] and ARGV[6] ~= '' then
+  redis.call('ZADD', KEYS[5], rank(KEYS[6], ARGV[6]), jobId)
 else
   redis.call('RPUSH', KEYS[2], jobId)
 end
@@ -778,15 +706,17 @@ return preserveAttempt and math.max(1, attemptsMade) or attemptsMade
    * KEYS[2] = waiting list
    * KEYS[3] = job hash
    * KEYS[4] = prioritized zset
+   * KEYS[5] = priority sequence
    * ARGV[1] = jobId
-   * ARGV[2] = optional priorityScore (non-empty routes to prioritized zset)
+   * ARGV[2] = optional priority
    * ARGV[3] = optional replacement job data (JSON)
    * Returns: 1 if retried, 0 if job was not in failed list or hash missing
    */
   retryFailedJob: {
     name: 'retryFailedJob',
-    numberOfKeys: 4,
+    numberOfKeys: 5,
     lua: `
+${RANK}
 local removed = redis.call('LREM', KEYS[1], 0, ARGV[1])
 if removed == 0 then
   return 0
@@ -799,9 +729,8 @@ if ARGV[3] and ARGV[3] ~= '' then
   redis.call('HSET', KEYS[3], 'data', ARGV[3])
 end
 redis.call('LREM', KEYS[2], 0, ARGV[1])
-local priorityScore = ARGV[2]
-if priorityScore and priorityScore ~= '' then
-  redis.call('ZADD', KEYS[4], tonumber(priorityScore), ARGV[1])
+if ARGV[2] and ARGV[2] ~= '' then
+  redis.call('ZADD', KEYS[4], rank(KEYS[5], ARGV[2]), ARGV[1])
 else
   redis.call('RPUSH', KEYS[2], ARGV[1])
 end
@@ -926,12 +855,13 @@ return redis.call('DEL', KEYS[1])
    * KEYS[3] = paused list
    * KEYS[4] = job hash
    * KEYS[5] = prioritized zset
+   * KEYS[6] = delayed-priorities hash
    * ARGV[1] = jobId
    * Returns: 1 if paused, 0 otherwise
    */
   bulkPauseJob: {
     name: 'bulkPauseJob',
-    numberOfKeys: 5,
+    numberOfKeys: 6,
     lua: `
 local jobId = ARGV[1]
 if redis.call('EXISTS', KEYS[4]) == 0 then
@@ -945,6 +875,11 @@ local fromPrioritized = redis.call('ZREM', KEYS[5], jobId)
 if fromWaiting > 0 or fromDelayed > 0 or fromPrioritized > 0 then
   if delayScore then
     redis.call('HSET', KEYS[4], 'pausedDelayScore', tostring(delayScore))
+    local priority = redis.call('HGET', KEYS[6], jobId)
+    if priority then
+      redis.call('HSET', KEYS[4], 'pausedPriority', priority)
+      redis.call('HDEL', KEYS[6], jobId)
+    end
   end
   if prioScore then
     redis.call('HSET', KEYS[4], 'pausedPriorityScore', tostring(prioScore))
@@ -964,13 +899,14 @@ return 0
    * KEYS[3] = delayed zset
    * KEYS[4] = job hash
    * KEYS[5] = prioritized zset
+   * KEYS[6] = delayed-priorities hash
    * ARGV[1] = jobId
    * ARGV[2] = now (ms)
    * Returns: 1 if resumed, 0 otherwise
    */
   bulkResumeJob: {
     name: 'bulkResumeJob',
-    numberOfKeys: 5,
+    numberOfKeys: 6,
     lua: `
 local jobId = ARGV[1]
 local removed = redis.call('LREM', KEYS[1], 0, jobId)
@@ -982,8 +918,13 @@ if redis.call('EXISTS', KEYS[4]) == 0 then
 end
 local delayScore = tonumber(redis.call('HGET', KEYS[4], 'pausedDelayScore'))
 local prioScore = tonumber(redis.call('HGET', KEYS[4], 'pausedPriorityScore'))
-redis.call('HDEL', KEYS[4], 'pausedDelayScore', 'pausedPriorityScore', 'status')
-if delayScore and delayScore > tonumber(ARGV[2]) then
+local priority = redis.call('HGET', KEYS[4], 'pausedPriority')
+redis.call('HDEL', KEYS[4], 'pausedDelayScore', 'pausedPriorityScore', 'pausedPriority', 'status')
+-- An overdue job with a priority is promoted by the next claim, which ranks it
+if delayScore and (priority or delayScore > tonumber(ARGV[2])) then
+  if priority then
+    redis.call('HSET', KEYS[6], jobId, priority)
+  end
   redis.call('ZADD', KEYS[3], delayScore, jobId)
 elseif prioScore then
   redis.call('ZADD', KEYS[5], prioScore, jobId)
@@ -1001,28 +942,30 @@ return 1
    * KEYS[3] = delayed zset
    * KEYS[4] = prioritized zset
    * KEYS[5] = delayed-priorities hash
+   * KEYS[6] = priority sequence
    * ARGV[1] = depJobId
    * ARGV[2] = processAt (ms, 0 for immediate)
    * ARGV[3] = lifo ('1' or '0')
-   * ARGV[4] = optional priorityScore
+   * ARGV[4] = optional priority
    * Returns: 1 if unblocked, 0 if already unblocked
    */
   unblockDependent: {
     name: 'unblockDependent',
-    numberOfKeys: 5,
+    numberOfKeys: 6,
     lua: `
+${RANK}
 if redis.call('SREM', KEYS[1], ARGV[1]) == 0 then
   return 0
 end
 local processAt = tonumber(ARGV[2]) or 0
-local priorityScore = ARGV[4]
+local priority = ARGV[4]
 if processAt > 0 then
-  if priorityScore and priorityScore ~= '' then
-    redis.call('HSET', KEYS[5], ARGV[1], priorityScore)
+  if priority and priority ~= '' then
+    redis.call('HSET', KEYS[5], ARGV[1], priority)
   end
   redis.call('ZADD', KEYS[3], processAt, ARGV[1])
-elseif priorityScore and priorityScore ~= '' then
-  redis.call('ZADD', KEYS[4], tonumber(priorityScore), ARGV[1])
+elseif priority and priority ~= '' then
+  redis.call('ZADD', KEYS[4], rank(KEYS[6], priority), ARGV[1])
 elseif ARGV[3] == '1' then
   redis.call('LPUSH', KEYS[2], ARGV[1])
 else
@@ -1042,20 +985,22 @@ return 1
    * KEYS[5] = active-leases hash
    * KEYS[6] = prioritized zset
    * KEYS[7] = job logs list
+   * KEYS[8] = priority sequence
    * ARGV[1] = jobId
    * ARGV[2] = cutoffTs (now - lease)
    * ARGV[3] = maxStalledRetries
    * ARGV[4] = now (ms)
    * ARGV[5] = failReason
    * ARGV[6] = optional removeOnFail ('1' | '0' | 'cap:<n>')
-   * ARGV[7] = optional priorityScore
+   * ARGV[7] = optional priority
    * ARGV[8] = optional '1' to return { outcome, ...evictedIds }
    * Returns: 0 = not stalled / orphan cleaned, 1 = requeued, 2 = failed (or array when ARGV[8]=='1')
    */
   stalledRecover: {
     name: 'stalledRecover',
-    numberOfKeys: 7,
+    numberOfKeys: 8,
     lua: `
+${RANK}
 local jobId = ARGV[1]
 local cutoff = tonumber(ARGV[2])
 local maxStalled = tonumber(ARGV[3])
@@ -1102,9 +1047,8 @@ local stalledCount = tonumber(redis.call('HGET', KEYS[4], 'stalledCount')) or 0
 if stalledCount < maxStalled then
   redis.call('HINCRBY', KEYS[4], 'stalledCount', 1)
   redis.call('HINCRBY', KEYS[4], 'attemptsMade', 1)
-  local priorityScore = ARGV[7]
-  if priorityScore and priorityScore ~= '' then
-    redis.call('ZADD', KEYS[6], tonumber(priorityScore), jobId)
+  if ARGV[7] and ARGV[7] ~= '' then
+    redis.call('ZADD', KEYS[6], rank(KEYS[8], ARGV[7]), jobId)
   else
     redis.call('RPUSH', KEYS[2], jobId)
   end
@@ -1446,28 +1390,45 @@ return popped
   },
 
   /**
-   * Atomically update a pending prioritized job's score and hash metadata without resurrecting
-   * claimed/completed/removed jobs.
+   * Change the priority of a job that waits, is delayed or has open dependencies. Jobs that
+   * run or are finished stay as they are.
    * KEYS[1] = prioritized zset
    * KEYS[2] = job hash
+   * KEYS[3] = waiting list
+   * KEYS[4] = delayed zset
+   * KEYS[5] = delayed-priorities hash
+   * KEYS[6] = dependency-wait set
+   * KEYS[7] = priority sequence
    * ARGV[1] = jobId
-   * ARGV[2] = nextScore
-   * ARGV[3] = newPriority
-   * ARGV[4] = updatedOptsJson
-   * Returns: 1 if updated, 0 if job not in prioritized zset or hash missing
+   * ARGV[2] = priority to sort by ('' = none)
+   * ARGV[3] = priority as given
+   * ARGV[4] = updated options (JSON)
+   * Returns: 1 if updated, 0 otherwise
    */
   updatePriority: {
     name: 'updatePriority',
-    numberOfKeys: 2,
+    numberOfKeys: 7,
     lua: `
+${RANK}
 local jobId = ARGV[1]
 if redis.call('EXISTS', KEYS[2]) == 0 then
   return 0
 end
-if not redis.call('ZSCORE', KEYS[1], jobId) then
+if redis.call('ZREM', KEYS[1], jobId) == 1 or redis.call('LREM', KEYS[3], 0, jobId) > 0 then
+  if ARGV[2] ~= '' then
+    redis.call('ZADD', KEYS[1], rank(KEYS[7], ARGV[2]), jobId)
+  else
+    redis.call('RPUSH', KEYS[3], jobId)
+  end
+elseif redis.call('ZSCORE', KEYS[4], jobId) then
+  if ARGV[2] ~= '' then
+    redis.call('HSET', KEYS[5], jobId, ARGV[2])
+  else
+    redis.call('HDEL', KEYS[5], jobId)
+  end
+elseif redis.call('SISMEMBER', KEYS[6], jobId) == 0 then
   return 0
 end
-redis.call('ZADD', KEYS[1], tonumber(ARGV[2]), jobId)
 redis.call('HSET', KEYS[2], 'opts', ARGV[4], 'priority', ARGV[3])
 return 1
 `.trim(),

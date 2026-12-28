@@ -109,6 +109,7 @@ describe('Core Queue Atomicity & Storage Driver Correctness', () => {
         q.getKey('active-leases'),
         q.getKey('prioritized'),
         q.getKey('delayed-priorities'),
+        q.getKey('priority-seq'),
       ],
       ['1', String(Date.now()), 'lease-1', '100'],
     )

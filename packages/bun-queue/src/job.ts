@@ -1,7 +1,8 @@
 import type { Queue } from './queue'
 import type { DeadLetterQueueOptions, JobOptions, JobState } from './types'
 import { scriptLoader } from './commands'
-import { encodePriorityScore, normalizeHash, parseJob, safeSerializeJobData, toError } from './utils'
+import { priorityArg } from './priority'
+import { normalizeHash, parseJob, safeSerializeJobData, toError } from './utils'
 
 export function encodeRemoveMode(option: boolean | number | undefined): string {
   if (option === true) return '1'
@@ -396,12 +397,6 @@ export class Job<T = any> {
     })
   }
 
-  private getPriorityScoreArg(): string {
-    return typeof this.opts.priority === 'number' && Number.isFinite(this.opts.priority)
-      ? encodePriorityScore(this.opts.priority).toString()
-      : ''
-  }
-
   private async unlinkEvictedJobs(evictedIds: string[]): Promise<void> {
     if (evictedIds.length === 0) return
     const keysToDelete: string[] = []
@@ -594,7 +589,7 @@ export class Job<T = any> {
         safeJsonStringify(nextStacktrace, '[]'),
         token,
         preserveAttempt ? '1' : '0',
-        this.getPriorityScoreArg(),
+        priorityArg(this.opts.priority),
       ],
     )
 
@@ -639,6 +634,7 @@ export class Job<T = any> {
         jobKey,
         this.queue.getKey('active-leases'),
         this.queue.getKey('prioritized'),
+        this.queue.getKey('priority-seq'),
       ],
       [
         this.id,
@@ -646,7 +642,7 @@ export class Job<T = any> {
         safeJsonStringify(nextStacktrace, '[]'),
         token,
         preserveAttempt ? '1' : '0',
-        this.getPriorityScoreArg(),
+        priorityArg(this.opts.priority),
       ],
     )
 
@@ -681,8 +677,9 @@ export class Job<T = any> {
         this.queue.getKey('waiting'),
         jobKey,
         this.queue.getKey('prioritized'),
+        this.queue.getKey('priority-seq'),
       ],
-      [this.id, this.getPriorityScoreArg(), data === undefined ? '' : JSON.stringify(data)],
+      [this.id, priorityArg(this.opts.priority), data === undefined ? '' : JSON.stringify(data)],
     )
 
     if (Number(retried) !== 1) {
@@ -792,9 +789,6 @@ export class Job<T = any> {
         const processAt = dependentJob.opts.delay && dependentJob.opts.delay > 0
           ? Date.now() + dependentJob.opts.delay
           : 0
-        const prioScore = typeof dependentJob.opts.priority === 'number' && Number.isFinite(dependentJob.opts.priority)
-          ? encodePriorityScore(dependentJob.opts.priority).toString()
-          : ''
         const unblocked = await scriptLoader.execCommand(
           this.queue.redisClient,
           'unblockDependent',
@@ -804,8 +798,9 @@ export class Job<T = any> {
             this.queue.getKey('delayed'),
             this.queue.getKey('prioritized'),
             this.queue.getKey('delayed-priorities'),
+            this.queue.getKey('priority-seq'),
           ],
-          [depJobId, processAt.toString(), dependentJob.opts.lifo ? '1' : '0', prioScore],
+          [depJobId, processAt.toString(), dependentJob.opts.lifo ? '1' : '0', priorityArg(dependentJob.opts.priority)],
         )
         if (Number(unblocked) === 1 && processAt === 0) {
           unblockedAny = true

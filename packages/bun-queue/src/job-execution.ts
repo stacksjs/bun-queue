@@ -61,6 +61,7 @@ export async function claimJobs(queue: Queue<any>, limit: number): Promise<{ ids
       queue.getKey('active-leases'),
       queue.getKey('prioritized'),
       queue.getKey('delayed-priorities'),
+      queue.getKey('priority-seq'),
     ],
     [limit.toString(), claimedAt.toString(), leaseToken, '100'],
   ) as string[] | null

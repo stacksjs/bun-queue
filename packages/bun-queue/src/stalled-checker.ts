@@ -3,7 +3,8 @@ import type { DeadLetterQueueOptions, LogLevel } from './types'
 import { scriptLoader } from './commands'
 import { encodeRemoveMode } from './job'
 import { createLogger } from './logger'
-import { encodePriorityScore, normalizeHash, toError } from './utils'
+import { priorityArg } from './priority'
+import { normalizeHash, toError } from './utils'
 
 class StalledJobChecker {
   private readonly queue: Queue
@@ -135,6 +136,7 @@ class StalledJobChecker {
                 this.queue.getKey('active-leases'),
                 this.queue.getKey('prioritized'),
                 `${this.queue.getJobKey(jobId)}:logs`,
+                this.queue.getKey('priority-seq'),
               ],
               [jobId, now.toString(), this.maxRetries.toString(), now.toString(), failReason, '0', '', '1'],
             )
@@ -164,9 +166,6 @@ class StalledJobChecker {
 
           const cutoff = now - lease
           const removeMode = encodeRemoveMode(job.opts.removeOnFail)
-          const priorityScore = typeof job.opts.priority === 'number' && Number.isFinite(job.opts.priority)
-            ? encodePriorityScore(job.opts.priority).toString()
-            : ''
           const rawOutcome = await scriptLoader.execCommand(
             this.queue.redisClient,
             'stalledRecover',
@@ -178,6 +177,7 @@ class StalledJobChecker {
               this.queue.getKey('active-leases'),
               this.queue.getKey('prioritized'),
               `${this.queue.getJobKey(job.id)}:logs`,
+              this.queue.getKey('priority-seq'),
             ],
             [
               job.id,
@@ -186,7 +186,7 @@ class StalledJobChecker {
               now.toString(),
               failReason,
               removeMode,
-              priorityScore,
+              priorityArg(job.opts.priority),
               '1',
             ],
           )

@@ -116,6 +116,7 @@ export {
   WithoutOverlappingMiddleware,
 } from './middleware'
 export { type ObservableStats, QueueObservable } from './observable'
+export { decodePriorityFromScore, encodePriorityScore, priorityScoreRange } from './priority'
 export { PriorityQueue } from './priority-queue'
 export { Queue, QueueFullError, serializeJobContract } from './queue'
 export {
@@ -164,15 +165,12 @@ export {
 } from './types'
 export {
   backoffDelay,
-  decodePriorityFromScore,
-  encodePriorityScore,
   generateId,
   generateTraceparent,
   getKey,
   getRedisClient,
   normalizeHash,
   parseJob,
-  priorityScoreRange,
   resolveRedisUrl,
   scanKeys,
   toError,

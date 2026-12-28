@@ -27,8 +27,8 @@ import { registerQueue, unregisterQueue } from './queue-registry'
 import { RateLimiter } from './rate-limiter'
 import { encodeEvent, eventsChannel } from './remote-events'
 import { StalledJobChecker } from './stalled-checker'
+import { NEGATIVE_PRIORITY_SCORE, priorityArg } from './priority'
 import {
-  encodePriorityScore,
   generateId,
   getRedisClient,
   hasExternalClient,
@@ -87,6 +87,7 @@ const QUEUE_KEYS = new Set([
   'paused',
   'prioritized',
   'priority',
+  'priority-seq',
   'unique',
   'waiting',
 ])
@@ -485,8 +486,7 @@ export class Queue<T = any> {
         : undefined
 
       const serializedOpts = JSON.stringify(opts)
-      const hasPriority = typeof opts.priority === 'number' && Number.isFinite(opts.priority)
-      const priorityScore = hasPriority ? encodePriorityScore(opts.priority!) : undefined
+      const priority = priorityArg(opts.priority)
 
       const fields: string[] = [
         'id',
@@ -508,8 +508,8 @@ export class Queue<T = any> {
         'progress',
         '0',
       ]
-      if (hasPriority) {
-        fields.push('priority', Math.floor(opts.priority!).toString())
+      if (priority) {
+        fields.push('priority', priority)
       }
       if (dependencies && dependencies.length > 0) {
         fields.push('dependencies', JSON.stringify(dependencies))
@@ -533,16 +533,15 @@ export class Queue<T = any> {
 
       const hasDeps = Boolean(enqueue && dependencies && dependencies.length > 0)
       let mode: 'wait' | 'lifo' | 'delay' | 'priority' | 'dep' = 'dep'
-      let score = 0
+      let processAt = 0
 
       if (enqueue && !hasDeps) {
         if (delayMs > 0) {
           mode = 'delay'
-          score = timestamp + delayMs
+          processAt = timestamp + delayMs
         }
-        else if (hasPriority && priorityScore !== undefined) {
+        else if (priority) {
           mode = 'priority'
-          score = priorityScore
         }
         else if (opts.lifo) {
           mode = 'lifo'
@@ -562,12 +561,13 @@ export class Queue<T = any> {
           this.getKey('prioritized'),
           this.getKey('delayed-priorities'),
           dedupKey,
+          this.getKey('priority-seq'),
         ],
         [
           jobId,
           mode,
-          score.toString(),
-          priorityScore !== undefined ? priorityScore.toString() : '',
+          processAt.toString(),
+          priority,
           dedup ? String(dedupTtlMs) : '',
           dedup?.extend ? '1' : '0',
           enqueue ? String(this.maxQueueSize) : '0',
@@ -653,7 +653,7 @@ export class Queue<T = any> {
         hasPendingDependency = remainingPending > 0
         if (!hasPendingDependency && !failedDep) {
           // All dependencies already resolved — unblock atomically (preserving priority)
-          const processAt = delayMs > 0 ? timestamp + delayMs : 0
+          processAt = delayMs > 0 ? timestamp + delayMs : 0
           await scriptLoader.execCommand(
             this.redisClient,
             'unblockDependent',
@@ -663,8 +663,9 @@ export class Queue<T = any> {
               this.getKey('delayed'),
               this.getKey('prioritized'),
               this.getKey('delayed-priorities'),
+              this.getKey('priority-seq'),
             ],
-            [jobId, processAt.toString(), opts.lifo ? '1' : '0', priorityScore !== undefined ? priorityScore.toString() : ''],
+            [jobId, processAt.toString(), opts.lifo ? '1' : '0', priority],
           )
         }
       }
@@ -1364,33 +1365,33 @@ export class Queue<T = any> {
         jobIds = (jobs as string[]) || []
       }
       else if (status === 'waiting') {
-        const [prioritizedCountRaw, waitingCountRaw] = await Promise.all([
-          this.redisClient.send('ZCARD', [this.getKey('prioritized')]),
-          this.redisClient.send('LLEN', [this.getKey('waiting')]),
-        ])
-        const pLen = Number(prioritizedCountRaw) || 0
-        const wLen = Number(waitingCountRaw) || 0
-        const total = pLen + wLen
-        if (total === 0) return []
-
-        const s = start < 0 ? Math.max(0, total + start) : start
-        const e = end < 0 ? total + end : Math.min(total - 1, end)
-        if (s > e || s >= total) return []
-
-        const fetches: Promise<string[]>[] = []
-        if (s < pLen) {
-          const pEnd = Math.min(e, pLen - 1)
-          fetches.push(this.redisClient.send('ZRANGE', [this.getKey('prioritized'), s.toString(), pEnd.toString()]) as Promise<string[]>)
+        // In the order they will run: jobs with a negative priority come last
+        const prioritizedKey = this.getKey('prioritized')
+        const waitingKey = this.getKey('waiting')
+        const [prioritized, waiting, first] = (await Promise.all([
+          this.redisClient.send('ZCARD', [prioritizedKey]),
+          this.redisClient.send('LLEN', [waitingKey]),
+          this.redisClient.send('ZCOUNT', [prioritizedKey, '-inf', String(NEGATIVE_PRIORITY_SCORE - 1)]),
+        ])).map(count => Number(count) || 0)
+        const total = prioritized + waiting
+        const from = start < 0 ? Math.max(0, total + start) : start
+        const to = end < 0 ? total + end : Math.min(total - 1, end)
+        const segments: Array<[command: string, key: string, offset: number, length: number]> = [
+          ['ZRANGE', prioritizedKey, 0, first],
+          ['LRANGE', waitingKey, 0, waiting],
+          ['ZRANGE', prioritizedKey, first, prioritized - first],
+        ]
+        const parts: Promise<string[]>[] = []
+        let position = 0
+        for (const [command, key, offset, length] of segments) {
+          const low = Math.max(from, position)
+          const high = Math.min(to, position + length - 1)
+          if (low <= high) {
+            parts.push(this.redisClient.send(command, [key, String(low - position + offset), String(high - position + offset)]) as Promise<string[]>)
+          }
+          position += length
         }
-        if (e >= pLen) {
-          const wStart = Math.max(0, s - pLen)
-          const wEnd = e - pLen
-          fetches.push(this.redisClient.send('LRANGE', [this.getKey('waiting'), wStart.toString(), wEnd.toString()]) as Promise<string[]>)
-        }
-        const parts = await Promise.all(fetches)
-        for (const part of parts) {
-          if (Array.isArray(part)) jobIds.push(...part)
-        }
+        jobIds = (await Promise.all(parts)).flat()
       }
       else {
         const jobs = await this.redisClient.send('LRANGE', [
@@ -1760,6 +1761,7 @@ export class Queue<T = any> {
             this.getKey('paused'),
             this.getJobKey(jobId),
             this.getKey('prioritized'),
+            this.getKey('delayed-priorities'),
           ],
           [jobId],
         ),
@@ -1795,6 +1797,7 @@ export class Queue<T = any> {
             this.getKey('delayed'),
             this.getJobKey(jobId),
             this.getKey('prioritized'),
+            this.getKey('delayed-priorities'),
           ],
           [jobId, now],
         ),

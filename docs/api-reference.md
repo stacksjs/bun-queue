@@ -329,8 +329,6 @@ import { PriorityQueue } from '@stacksjs/bun-queue'
 const pq = new PriorityQueue('urgent-tasks', {
   levels: 5,              // 0-4 priority levels
   defaultLevel: 2,        // default priority
-  dynamicReordering: true, // re-sort periodically
-  reorderInterval: 5000,  // reorder every 5s
 })
 ```
 

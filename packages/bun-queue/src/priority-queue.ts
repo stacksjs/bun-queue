@@ -4,9 +4,10 @@ import type { Job } from './job'
 import type { JobOptions, JobStatus, PriorityLevel, PriorityQueueOptions, QueueConfig } from './types'
 import { scriptLoader } from './commands'
 import { createLogger } from './logger'
+import { priorityArg, priorityScoreRange } from './priority'
 import { Queue } from './queue'
 import { DEFAULT_PRIORITY_LEVEL, MAX_PRIORITY_LEVELS } from './types'
-import { encodePriorityScore, mergeOptions, priorityScoreRange } from './utils'
+import { mergeOptions } from './utils'
 
 /**
  * PriorityQueue provides bounded-level priority scheduling directly on top of
@@ -73,8 +74,7 @@ export class PriorityQueue<T = any> {
   }
 
   /**
-   * Atomically update a pending prioritized job's priority level (will never resurrect
-   * jobs already claimed, completed, failed, or removed).
+   * Change the priority of a job that has not started yet. Returns false for any other job.
    */
   async updateJobPriority(jobId: string, newPriority: PriorityLevel): Promise<boolean> {
     await this.baseQueue.ensureReady()
@@ -90,12 +90,19 @@ export class PriorityQueue<T = any> {
     if (oldPriority === newPriority) return true
 
     const updatedOpts = { ...job.opts, priority: newPriority }
-    const nextScore = encodePriorityScore(newPriority)
     const updated = Number(await scriptLoader.execCommand(
       this.redisClient,
       'updatePriority',
-      [this.getKey('prioritized'), this.getJobKey(jobId)],
-      [jobId, nextScore.toString(), newPriority.toString(), JSON.stringify(updatedOpts)],
+      [
+        this.getKey('prioritized'),
+        this.getJobKey(jobId),
+        this.getKey('waiting'),
+        this.getKey('delayed'),
+        this.getKey('delayed-priorities'),
+        this.getKey('dependency-wait'),
+        this.getKey('priority-seq'),
+      ],
+      [jobId, priorityArg(newPriority), newPriority.toString(), JSON.stringify(updatedOpts)],
     ))
     return updated === 1
   }
@@ -175,10 +182,12 @@ export class PriorityQueue<T = any> {
       const [min, max] = priorityScoreRange(level)
       return this.redisClient.send('ZCOUNT', [prioritizedKey, min.toString(), max.toString()])
     })
-    const results = await Promise.all(queries)
+    // Jobs of priority 0 wait in line with the jobs that have none
+    const [waiting, ...results] = await Promise.all([this.redisClient.send('LLEN', [this.getKey('waiting')]), ...queries])
     for (let i = 0; i < this.priorityLevels; i++) {
       counts[i] = Number(results[i]) || 0
     }
+    counts[0] += Number(waiting) || 0
     return counts
   }
 }

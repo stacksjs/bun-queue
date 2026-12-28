@@ -67,6 +67,7 @@ describe('Lua script static validation & executor parity', () => {
           `${prefix}:prioritized`,
           `${prefix}:delayed-priorities`,
           `${prefix}:dedup:`,
+          `${prefix}:priority-seq`,
         ],
         [
           'j1',
@@ -101,6 +102,7 @@ describe('Lua script static validation & executor parity', () => {
           `${prefix}:active-leases`,
           `${prefix}:prioritized`,
           `${prefix}:delayed-priorities`,
+          `${prefix}:priority-seq`,
         ],
         ['1', String(Date.now()), 'lease-tok-1', '50'],
       )

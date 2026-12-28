@@ -6,6 +6,8 @@ Learn how to prioritize jobs so that important tasks are processed first.
 
 bun-queue supports job prioritization, allowing you to ensure that high-priority jobs are processed before lower-priority ones. Higher priority values mean the job will be processed sooner.
 
+A job without a priority counts as priority 0, so jobs with a negative priority run once nothing else waits. Jobs of the same priority run in the order they became ready, whichever process added them.
+
 ## Basic Priority
 
 Set job priority when adding to the queue:
@@ -57,8 +59,6 @@ Configure priority queue behavior:
 interface PriorityQueueOptions {
   levels?: number              // Number of priority levels (default: 10)
   defaultLevel?: number        // Default priority level (default: 0)
-  dynamicReordering?: boolean  // Allow dynamic reordering
-  reorderInterval?: number     // Reorder check interval in ms
 }
 ```
 

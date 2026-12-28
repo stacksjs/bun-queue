@@ -172,42 +172,6 @@ export function backoffDelay(backoff: BackoffOptions | undefined, attemptsMade: 
   return computed
 }
 
-let lastPrioritySeq = 0
-
-/**
- * Encode a numeric priority (higher = processed first) + cross-process time-ordered
- * monotonic sequence into an IEEE-754 exact integer ZSET score (lower score = popped first).
- */
-export function encodePriorityScore(priority: number, seq?: number): number {
-  const clamped = Math.max(-1_000_000, Math.min(1_000_000, Math.floor(priority)))
-  let nextSeq: number
-  if (seq !== undefined) {
-    nextSeq = ((Math.floor(seq) % 1_000_000_000) + 1_000_000_000) % 1_000_000_000
-  }
-  else {
-    const timeSlot = (Date.now() % 86_400_000) * 10
-    lastPrioritySeq = (timeSlot > lastPrioritySeq ? timeSlot : lastPrioritySeq + 1) % 1_000_000_000
-    nextSeq = lastPrioritySeq
-  }
-  return (1_000_000 - clamped) * 1_000_000_000 + nextSeq
-}
-
-/**
- * Return the inclusive `[min, max]` ZSET score range covering all jobs at `priority`.
- */
-export function priorityScoreRange(priority: number): [number, number] {
-  const clamped = Math.max(-1_000_000, Math.min(1_000_000, Math.floor(priority)))
-  const min = (1_000_000 - clamped) * 1_000_000_000
-  return [min, min + 999_999_999]
-}
-
-/**
- * Decode the priority level back from an encoded ZSET score.
- */
-export function decodePriorityFromScore(score: number): number {
-  return 1_000_000 - Math.floor(score / 1_000_000_000)
-}
-
 /**
  * Safely serialize job payload data, throwing a clear error for unserializable values.
  */

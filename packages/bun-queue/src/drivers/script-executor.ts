@@ -1,4 +1,5 @@
 import type { ScriptName } from '../commands/scripts'
+import { encodePriorityScore, NEGATIVE_PRIORITY_SCORE } from '../priority'
 
 /**
  * Low-level synchronous Redis primitive interface shared by MemoryRedisClient
@@ -79,6 +80,11 @@ function leaveIdleState(ops: SyncRedisOps, targetKey: string, idleKeys: string[]
   ops.srem(dependencyWait, jobId)
 }
 
+/** The `rank` function of the Lua scripts. */
+function rank(ops: SyncRedisOps, sequenceKey: string, priority: string | number): number {
+  return encodePriorityScore(Number(priority), ops.incr(sequenceKey))
+}
+
 /**
  * Execute any bundled bun-queue script synchronously against a SyncRedisOps backend.
  * Semantics match the Lua scripts in `src/commands/scripts.ts` 1:1.
@@ -126,12 +132,11 @@ export function executeBundledScriptSync(
     }
 
     case 'addJob': {
-      const [jobKey, waitingKey, delayedKey, prioritizedKey, delayedPrioritiesKey, dedupKey] = keys
-      const [jobId, mode, scoreStr, promotedScore, dedupTtlStr, extend, maxSizeStr, policy] = args
+      const [jobKey, waitingKey, delayedKey, prioritizedKey, delayedPrioritiesKey, dedupKey, sequenceKey] = keys
+      const [jobId, mode, processAt, priority, dedupTtlStr, extend, maxSizeStr, policy] = args
       if (ops.exists(jobKey) === 1) {
         return [0]
       }
-      const score = toFiniteNumber(scoreStr) ?? 0
       const dedupTtl = toFiniteNumber(dedupTtlStr)
 
       if (dedupTtl !== null) {
@@ -164,13 +169,13 @@ export function executeBundledScriptSync(
       ops.hset(jobKey, ...args.slice(8))
 
       if (mode === 'delay') {
-        if (promotedScore !== '') {
-          ops.hset(delayedPrioritiesKey, jobId, promotedScore)
+        if (priority !== '') {
+          ops.hset(delayedPrioritiesKey, jobId, priority)
         }
-        ops.zadd(delayedKey, score, jobId)
+        ops.zadd(delayedKey, Number(processAt), jobId)
       }
       else if (mode === 'priority') {
-        ops.zadd(prioritizedKey, score, jobId)
+        ops.zadd(prioritizedKey, rank(ops, sequenceKey, priority), jobId)
       }
       else if (mode === 'lifo') {
         ops.lpush(waitingKey, jobId)
@@ -182,49 +187,8 @@ export function executeBundledScriptSync(
       return dropped === null ? [1] : [1, dropped]
     }
 
-    case 'claimJobs': {
-      if (ops.exists(keys[2]) === 1) {
-        return []
-      }
-      const maxCount = toFiniteNumber(args[0]) ?? 1
-      if (maxCount <= 0) return []
-      const leaseValue = `${args[1]}:${args[2]}`
-      const claimed: string[] = []
-      for (let i = 0; i < maxCount; i++) {
-        const jobId = ops.lpop(keys[0])
-        if (jobId === null) break
-        ops.lpush(keys[1], jobId)
-        ops.hset(keys[3], jobId, leaseValue)
-        claimed.push(jobId)
-      }
-      return claimed
-    }
-
-    case 'promoteDelayed': {
-      const [delayedKey, waitingKey, prioritizedKey, delayedPrioritiesKey] = keys
-      const now = parseScoreBound(args[0])
-      const limit = toFiniteNumber(args[1]) ?? 100
-      if (limit <= 0) return []
-      const jobs = ops.zrangebyscore(delayedKey, Number.NEGATIVE_INFINITY, now, { offset: 0, count: limit })
-      const promoted: string[] = []
-      for (const jobId of jobs) {
-        if (ops.zrem(delayedKey, jobId) === 1) {
-          const pScore = delayedPrioritiesKey ? ops.hget(delayedPrioritiesKey, jobId) : null
-          if (pScore !== null && prioritizedKey) {
-            ops.hdel(delayedPrioritiesKey, jobId)
-            ops.zadd(prioritizedKey, Number(pScore), jobId)
-          }
-          else {
-            ops.rpush(waitingKey, jobId)
-          }
-          promoted.push(jobId)
-        }
-      }
-      return promoted
-    }
-
     case 'promoteAndClaim': {
-      const [delayedKey, waitingKey, activeKey, pausedKey, leasesKey, prioritizedKey, delayedPrioritiesKey] = keys
+      const [delayedKey, waitingKey, activeKey, pausedKey, leasesKey, prioritizedKey, delayedPrioritiesKey, sequenceKey] = keys
       const maxCount = toFiniteNumber(args[0]) ?? 1
       const nowStr = args[1]
       const now = parseScoreBound(nowStr)
@@ -235,10 +199,11 @@ export function executeBundledScriptSync(
         const due = ops.zrangebyscore(delayedKey, Number.NEGATIVE_INFINITY, now, { offset: 0, count: promoteLimit })
         for (const jid of due) {
           if (ops.zrem(delayedKey, jid) === 1) {
-            const pScore = delayedPrioritiesKey ? ops.hget(delayedPrioritiesKey, jid) : null
-            if (pScore !== null && prioritizedKey) {
+            const priority = toFiniteNumber(ops.hget(delayedPrioritiesKey, jid))
+            if (priority !== null) {
               ops.hdel(delayedPrioritiesKey, jid)
-              ops.zadd(prioritizedKey, Number(pScore), jid)
+              // Up to 0.1.12 this was the score itself
+              ops.zadd(prioritizedKey, priority > 1_000_000 ? priority : rank(ops, sequenceKey, priority), jid)
             }
             else {
               ops.rpush(waitingKey, jid)
@@ -256,12 +221,13 @@ export function executeBundledScriptSync(
 
       for (let i = 0; i < maxCount; i++) {
         let jobId: string | null = null
-        const pz = ops.zrange(prioritizedKey, 0, 0)
-        if (pz.length > 0 && ops.zrem(prioritizedKey, pz[0]) === 1) {
-          jobId = pz[0]
-        }
-        if (jobId === null) {
+        const first = ops.zrange(prioritizedKey, 0, 0, true)
+        if (first.length === 0 || Number(first[1]) >= NEGATIVE_PRIORITY_SCORE) {
           jobId = ops.lpop(waitingKey)
+        }
+        if (jobId === null && first.length > 0) {
+          jobId = first[0]
+          ops.zrem(prioritizedKey, jobId)
         }
         if (jobId === null) break
         ops.lpush(activeKey, jobId)
@@ -428,7 +394,7 @@ export function executeBundledScriptSync(
 
     case 'moveToDelayedRetry': {
       const [activeKey, delayedKey, jobKey, leasesKey, delayedPrioritiesKey] = keys
-      const [jobId, processAtStr, failedReason, stacktrace, expectedToken, preserveStr, priorityScore] = args
+      const [jobId, processAtStr, failedReason, stacktrace, expectedToken, preserveStr, priority] = args
       const preserveAttempt = preserveStr === '1'
       const currentLease = parseLease(ops.hget(leasesKey, jobId))
 
@@ -462,16 +428,16 @@ export function executeBundledScriptSync(
         attemptsMade = ops.hincrby(jobKey, 'attemptsMade', 1)
         ops.hset(jobKey, 'failedReason', failedReason, 'stacktrace', stacktrace)
       }
-      if (priorityScore && priorityScore !== '' && delayedPrioritiesKey) {
-        ops.hset(delayedPrioritiesKey, jobId, priorityScore)
+      if (priority) {
+        ops.hset(delayedPrioritiesKey, jobId, priority)
       }
       ops.zadd(delayedKey, Number(processAtStr), jobId)
       return preserveAttempt ? Math.max(1, attemptsMade) : attemptsMade
     }
 
     case 'retryImmediate': {
-      const [activeKey, waitingKey, jobKey, leasesKey, prioritizedKey] = keys
-      const [jobId, failedReason, stacktrace, expectedToken, preserveStr, priorityScore] = args
+      const [activeKey, waitingKey, jobKey, leasesKey, prioritizedKey, sequenceKey] = keys
+      const [jobId, failedReason, stacktrace, expectedToken, preserveStr, priority] = args
       const preserveAttempt = preserveStr === '1'
       const currentLease = parseLease(ops.hget(leasesKey, jobId))
 
@@ -506,8 +472,8 @@ export function executeBundledScriptSync(
         ops.hset(jobKey, 'failedReason', failedReason, 'stacktrace', stacktrace)
       }
       ops.lrem(waitingKey, 0, jobId)
-      if (priorityScore && priorityScore !== '' && prioritizedKey) {
-        ops.zadd(prioritizedKey, Number(priorityScore), jobId)
+      if (priority) {
+        ops.zadd(prioritizedKey, rank(ops, sequenceKey, priority), jobId)
       }
       else {
         ops.rpush(waitingKey, jobId)
@@ -516,8 +482,8 @@ export function executeBundledScriptSync(
     }
 
     case 'retryFailedJob': {
-      const [failedKey, waitingKey, jobKey, prioritizedKey] = keys
-      const [jobId, priorityScore, newData] = args
+      const [failedKey, waitingKey, jobKey, prioritizedKey, sequenceKey] = keys
+      const [jobId, priority, newData] = args
       if (ops.lrem(failedKey, 0, jobId) === 0) {
         return 0
       }
@@ -529,8 +495,8 @@ export function executeBundledScriptSync(
         ops.hset(jobKey, 'data', newData)
       }
       ops.lrem(waitingKey, 0, jobId)
-      if (priorityScore && priorityScore !== '' && prioritizedKey) {
-        ops.zadd(prioritizedKey, Number(priorityScore), jobId)
+      if (priority) {
+        ops.zadd(prioritizedKey, rank(ops, sequenceKey, priority), jobId)
       }
       else {
         ops.rpush(waitingKey, jobId)
@@ -614,7 +580,7 @@ export function executeBundledScriptSync(
     }
 
     case 'bulkPauseJob': {
-      const [waitingKey, delayedKey, pausedKey, jobKey, prioritizedKey] = keys
+      const [waitingKey, delayedKey, pausedKey, jobKey, prioritizedKey, delayedPrioritiesKey] = keys
       const [jobId] = args
       if (ops.exists(jobKey) === 0) {
         return 0
@@ -627,6 +593,11 @@ export function executeBundledScriptSync(
       if (fromWaiting > 0 || fromDelayed > 0 || fromPrioritized > 0) {
         if (delayScore !== null) {
           ops.hset(jobKey, 'pausedDelayScore', delayScore)
+          const priority = ops.hget(delayedPrioritiesKey, jobId)
+          if (priority !== null) {
+            ops.hset(jobKey, 'pausedPriority', priority)
+            ops.hdel(delayedPrioritiesKey, jobId)
+          }
         }
         if (prioScore !== null) {
           ops.hset(jobKey, 'pausedPriorityScore', prioScore)
@@ -639,7 +610,7 @@ export function executeBundledScriptSync(
     }
 
     case 'bulkResumeJob': {
-      const [pausedKey, waitingKey, delayedKey, jobKey, prioritizedKey] = keys
+      const [pausedKey, waitingKey, delayedKey, jobKey, prioritizedKey, delayedPrioritiesKey] = keys
       const [jobId, nowStr] = args
       if (ops.lrem(pausedKey, 0, jobId) === 0) {
         return 0
@@ -649,8 +620,12 @@ export function executeBundledScriptSync(
       }
       const delayScore = toFiniteNumber(ops.hget(jobKey, 'pausedDelayScore'))
       const prioScore = toFiniteNumber(ops.hget(jobKey, 'pausedPriorityScore'))
-      ops.hdel(jobKey, 'pausedDelayScore', 'pausedPriorityScore', 'status')
-      if (delayScore !== null && delayScore > Number(nowStr)) {
+      const priority = ops.hget(jobKey, 'pausedPriority')
+      ops.hdel(jobKey, 'pausedDelayScore', 'pausedPriorityScore', 'pausedPriority', 'status')
+      if (delayScore !== null && (priority !== null || delayScore > Number(nowStr))) {
+        if (priority !== null) {
+          ops.hset(delayedPrioritiesKey, jobId, priority)
+        }
         ops.zadd(delayedKey, delayScore, jobId)
       }
       else if (prioScore !== null && prioritizedKey) {
@@ -663,20 +638,20 @@ export function executeBundledScriptSync(
     }
 
     case 'unblockDependent': {
-      const [depWaitKey, waitingKey, delayedKey, prioritizedKey, delayedPrioritiesKey] = keys
-      const [depJobId, processAtStr, lifo, priorityScore] = args
+      const [depWaitKey, waitingKey, delayedKey, prioritizedKey, delayedPrioritiesKey, sequenceKey] = keys
+      const [depJobId, processAtStr, lifo, priority] = args
       if (ops.srem(depWaitKey, depJobId) === 0) {
         return 0
       }
       const processAt = toFiniteNumber(processAtStr) ?? 0
       if (processAt > 0) {
-        if (priorityScore && priorityScore !== '' && delayedPrioritiesKey) {
-          ops.hset(delayedPrioritiesKey, depJobId, priorityScore)
+        if (priority) {
+          ops.hset(delayedPrioritiesKey, depJobId, priority)
         }
         ops.zadd(delayedKey, processAt, depJobId)
       }
-      else if (priorityScore && priorityScore !== '' && prioritizedKey) {
-        ops.zadd(prioritizedKey, Number(priorityScore), depJobId)
+      else if (priority) {
+        ops.zadd(prioritizedKey, rank(ops, sequenceKey, priority), depJobId)
       }
       else if (lifo === '1') {
         ops.lpush(waitingKey, depJobId)
@@ -688,8 +663,8 @@ export function executeBundledScriptSync(
     }
 
     case 'stalledRecover': {
-      const [activeKey, waitingKey, failedKey, jobKey, leasesKey, prioritizedKey, logsKey] = keys
-      const [jobId, cutoffStr, maxStalledStr, nowStr, failReason, removeMode = '0', priorityScore, wantEvictedStr] = args
+      const [activeKey, waitingKey, failedKey, jobKey, leasesKey, prioritizedKey, logsKey, sequenceKey] = keys
+      const [jobId, cutoffStr, maxStalledStr, nowStr, failReason, removeMode = '0', priority, wantEvictedStr] = args
       const wantEvicted = wantEvictedStr === '1'
       const cutoff = Number(cutoffStr)
       const maxStalled = toFiniteNumber(maxStalledStr) ?? 3
@@ -726,8 +701,8 @@ export function executeBundledScriptSync(
       if (stalledCount < maxStalled) {
         ops.hincrby(jobKey, 'stalledCount', 1)
         ops.hincrby(jobKey, 'attemptsMade', 1)
-        if (priorityScore && priorityScore !== '' && prioritizedKey) {
-          ops.zadd(prioritizedKey, Number(priorityScore), jobId)
+        if (priority) {
+          ops.zadd(prioritizedKey, rank(ops, sequenceKey, priority), jobId)
         }
         else {
           ops.rpush(waitingKey, jobId)
@@ -910,11 +885,28 @@ export function executeBundledScriptSync(
     }
 
     case 'updatePriority': {
-      const [prioritizedKey, jobKey] = keys
-      const [jobId, nextScore, newPriority, updatedOptsJson] = args
+      const [prioritizedKey, jobKey, waitingKey, delayedKey, delayedPrioritiesKey, depWaitKey, sequenceKey] = keys
+      const [jobId, priority, newPriority, updatedOptsJson] = args
       if (ops.exists(jobKey) === 0) return 0
-      if (ops.zscore(prioritizedKey, jobId) === null) return 0
-      ops.zadd(prioritizedKey, Number(nextScore), jobId)
+      if (ops.zrem(prioritizedKey, jobId) === 1 || ops.lrem(waitingKey, 0, jobId) > 0) {
+        if (priority) {
+          ops.zadd(prioritizedKey, rank(ops, sequenceKey, priority), jobId)
+        }
+        else {
+          ops.rpush(waitingKey, jobId)
+        }
+      }
+      else if (ops.zscore(delayedKey, jobId) !== null) {
+        if (priority) {
+          ops.hset(delayedPrioritiesKey, jobId, priority)
+        }
+        else {
+          ops.hdel(delayedPrioritiesKey, jobId)
+        }
+      }
+      else if (ops.sismember(depWaitKey, jobId) === 0) {
+        return 0
+      }
       ops.hset(jobKey, 'opts', updatedOptsJson, 'priority', newPriority)
       return 1
     }
