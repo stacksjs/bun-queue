@@ -27,10 +27,9 @@ export interface JobQueryOptions {
   includeData?: boolean
 }
 
-const defaultConfig: Required<Pick<DashboardConfig, 'port' | 'host' | 'refreshInterval'>> = {
+const defaultConfig: Required<Pick<DashboardConfig, 'port' | 'host'>> = {
   port: 4400,
   host: '127.0.0.1',
-  refreshInterval: 5000,
 }
 
 const VALID_JOB_STATUSES = new Set<string>(['all', 'waiting', 'active', 'completed', 'failed', 'delayed', 'paused'])
@@ -163,11 +162,11 @@ function sumJobCounts(counts: Record<string, number>): number {
     + (counts.paused || 0)
 }
 
-function parsePaginationParams(url: URL, defaultLimit = MAX_PAGE_LIMIT): { limit: number, offset: number } {
+export function parsePaginationParams(url: URL): { limit: number, offset: number } {
   const rawLimit = url.searchParams.get('limit')
   const rawOffset = url.searchParams.get('offset')
 
-  let limit = defaultLimit
+  let limit = MAX_PAGE_LIMIT
   if (rawLimit !== null) {
     const parsed = Number.parseInt(rawLimit, 10)
     if (!Number.isInteger(parsed) || parsed < 1) {
@@ -1184,7 +1183,6 @@ export function createApiRoutes(
       return Response.json({
         wsUrl,
         wsToken,
-        refreshInterval: resolvedConfig.refreshInterval,
       })
     },
     '/api/stats': async (): Promise<Response> => {

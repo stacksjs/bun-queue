@@ -15,7 +15,6 @@ export interface DashboardConfig {
   /** Show made-up queues with running workers, to try out the dashboard (`serveDashboard` only). */
   demo?: boolean
   auth?: AuthConfig
-  refreshInterval?: number
   /**
    * Port for a standalone WebSocket server, or `false` to disable WebSockets.
    * When omitted (`undefined`), WebSockets are served on the same HTTP port at `/ws`.

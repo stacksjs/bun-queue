@@ -30,7 +30,6 @@ describe('bun-queue-dashboard', () => {
       const config = resolveConfig({})
       expect(config.port).toBe(4400)
       expect(config.host).toBe('127.0.0.1')
-      expect(config.refreshInterval).toBe(5000)
     })
 
     it('should allow overriding defaults', () => {

@@ -27,6 +27,7 @@ import {
   InvalidRequestError,
   obliterateQueueById,
   pauseCronSchedule,
+  parsePaginationParams,
   pauseQueueById,
   removeDlqJob,
   republishDlqJob,
@@ -638,25 +639,6 @@ async function parseJsonBody(
   }
 }
 
-function parsePaginationQuery(url: URL): { limit?: number, offset?: number, includeData?: boolean } {
-  const rawLimit = url.searchParams.get('limit')
-  const rawOffset = url.searchParams.get('offset')
-  const includeData = url.searchParams.get('includeData') !== 'false'
-  let limit: number | undefined
-  let offset: number | undefined
-  if (rawLimit !== null) {
-    const n = Number.parseInt(rawLimit, 10)
-    if (!Number.isInteger(n) || n < 1) throw new InvalidRequestError('Invalid limit parameter', 400)
-    limit = Math.min(n, 100)
-  }
-  if (rawOffset !== null) {
-    const n = Number.parseInt(rawOffset, 10)
-    if (!Number.isInteger(n) || n < 0) throw new InvalidRequestError('Invalid offset parameter', 400)
-    offset = n
-  }
-  return { limit, offset, includeData }
-}
-
 /**
  * Build the dashboard's JSON API handlers with authentication, origin validation,
  * proper URL decoding, security headers, and full operational CRUD endpoints.
@@ -834,7 +816,7 @@ export function dashboardRequestHandlers(
       const queueId = safeDecodeParam(dlqList[1])
       if (!queueId) return badRequest('Invalid queue ID encoding')
       if (req.method === 'GET') {
-        const { limit, offset } = parsePaginationQuery(url)
+        const { limit, offset } = parsePaginationParams(url)
         const { jobs, total } = await fetchDlqJobsWithTotal(resolved, queueId, limit, offset)
         return Response.json(jobs, { headers: { 'X-Total-Count': String(total) } })
       }
@@ -942,7 +924,7 @@ export function dashboardRequestHandlers(
       if (req.method !== 'GET') return methodNotAllowed()
       const id = safeDecodeParam(groupJobsMatch[1])
       if (!id) return badRequest('Invalid group ID encoding')
-      const pageOpts = parsePaginationQuery(url)
+      const pageOpts = { ...parsePaginationParams(url), includeData: url.searchParams.get('includeData') !== 'false' }
       return Response.json(await fetchJobGroupJobs(resolved, id, pageOpts))
     }
 
@@ -962,7 +944,7 @@ export function dashboardRequestHandlers(
       if (req.method !== 'GET') return methodNotAllowed()
       const id = safeDecodeParam(batchJobsMatch[1])
       if (!id) return badRequest('Invalid batch ID encoding')
-      const pageOpts = parsePaginationQuery(url)
+      const pageOpts = { ...parsePaginationParams(url), includeData: url.searchParams.get('includeData') !== 'false' }
       return Response.json(await fetchBatchJobs(resolved, id, pageOpts))
     }
 
