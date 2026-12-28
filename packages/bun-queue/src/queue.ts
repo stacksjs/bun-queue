@@ -718,18 +718,19 @@ export class Queue<T = any> {
     return holder
   }
 
-  private async releaseUniqueLockIfPresent(job: Job<T>): Promise<void> {
-    const data = job.data as Record<string, any> | null | undefined
-    if (!data || typeof data !== 'object') return
-    const uniqueKey = typeof data._uniqueKey === 'string' ? data._uniqueKey : ''
-    const uniqueToken = typeof data._uniqueToken === 'string' ? data._uniqueToken : ''
-    if (!uniqueKey || !uniqueToken) return
-    await scriptLoader.execCommand(
-      this.redisClient,
-      'lockRelease',
-      [uniqueKey],
-      [uniqueToken],
-    ).catch(() => {})
+  /**
+   * Free the deduplication id and unique lock of a finished job. Runs before anyone hears that
+   * the job finished, so that adding the next one right away works.
+   */
+  async releaseHeldIds(job: Job<T>): Promise<void> {
+    const { _uniqueKey, _uniqueToken } = (job.data ?? {}) as Record<string, unknown>
+    const held = [[job.dedupKey, job.id], [_uniqueKey, _uniqueToken]]
+      .filter((pair): pair is [string, string] => pair.every(value => typeof value === 'string' && value !== ''))
+    await Promise.all(held.map(([key, token]) =>
+      scriptLoader.execCommand(this.redisClient, 'lockRelease', [key], [token]).catch((err) => {
+        this.logger.warn(`Could not release ${key} held by job ${job.id}: ${toError(err).message}`)
+      }),
+    ))
   }
 
   private async recordBusBatchIfPresent(job: Job<T>, failed: boolean): Promise<void> {
@@ -792,26 +793,14 @@ export class Queue<T = any> {
     }
   }
 
-  private async releaseDedupKeyIfPresent(job: Job<T>): Promise<void> {
-    if (!job.dedupKey) return
-    await scriptLoader.execCommand(
-      this.redisClient,
-      'lockRelease',
-      [job.dedupKey],
-      [job.id],
-    ).catch(() => {})
-  }
-
   /**
-   * Internal callback invoked by Worker when a job succeeds (for metrics, unique/dedup lock release,
+   * Internal callback invoked by Worker when a job succeeds (for metrics,
    * cross-process Bus.batch tracking, cross-queue chains, and recurring cron/repeat jobs).
    */
   async onJobCompleted(job: Job<T>): Promise<void> {
     const durationMs = (job.finishedOn && job.processedOn) ? Math.max(0, job.finishedOn - job.processedOn) : undefined
     const waitMs = (job.processedOn && job.timestamp) ? Math.max(0, job.processedOn - job.timestamp) : undefined
     this.metrics?.trackJobCompleted(durationMs, waitMs)
-    await this.releaseUniqueLockIfPresent(job)
-    await this.releaseDedupKeyIfPresent(job)
     await this.recordBusBatchIfPresent(job, false)
     await this.dispatchChainContinuationIfPresent(job)
     await this.advanceRecurringJob(job, false)
@@ -823,8 +812,6 @@ export class Queue<T = any> {
   async onJobFailed(job: Job<T>): Promise<void> {
     const durationMs = (job.finishedOn && job.processedOn) ? Math.max(0, job.finishedOn - job.processedOn) : undefined
     this.metrics?.trackJobFailed(durationMs)
-    await this.releaseUniqueLockIfPresent(job)
-    await this.releaseDedupKeyIfPresent(job)
     await this.recordBusBatchIfPresent(job, true)
     // Keep recurring cron/repeat schedules alive even after a single terminal failure
     await this.advanceRecurringJob(job, true)

@@ -216,6 +216,7 @@ class StalledJobChecker {
             job.failedReason = failReason
             job.attemptsMade += 1
             job.stalledCount += 1
+            await this.queue.releaseHeldIds(job)
             this.queue.events?.emitJobFailed(job.id, new Error(failReason))
             await this.queue.onJobFailed(job).catch(() => {})
             await job.cascadeDependentsOnFailure(failReason).catch(() => {})

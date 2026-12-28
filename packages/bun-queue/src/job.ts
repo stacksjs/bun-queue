@@ -449,9 +449,7 @@ export class Job<T = any> {
     this.returnvalue = returnvalue
     this.failedReason = undefined
 
-    if (this.dedupKey) {
-      await scriptLoader.execCommand(this.queue.redisClient, 'lockRelease', [this.dedupKey], [this.id]).catch(() => {})
-    }
+    await this.queue.releaseHeldIds(this)
 
     if (this.queue.events) {
       this.queue.events.emitJobCompleted(this.id, returnvalue)
@@ -516,9 +514,7 @@ export class Job<T = any> {
     this.stacktrace = nextStacktrace
     this.attemptsMade = newAttempts || (this.attemptsMade + 1)
 
-    if (this.dedupKey) {
-      await scriptLoader.execCommand(this.queue.redisClient, 'lockRelease', [this.dedupKey], [this.id]).catch(() => {})
-    }
+    await this.queue.releaseHeldIds(this)
 
     if (this.queue.events) {
       this.queue.events.emitJobFailed(this.id, normalizedErr)
