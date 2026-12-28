@@ -72,15 +72,6 @@ interface ScheduleRecord {
   allowOverlap: boolean
 }
 
-interface WallClockParts {
-  year: number
-  month: number // 1..12
-  day: number // 1..31
-  hour: number // 0..23
-  minute: number // 0..59
-  dayOfWeek: number // 0..6 (Sun=0)
-}
-
 const STRICT_INT = /^\d+$/
 
 const CRON_MACROS: Record<string, string> = {
@@ -145,89 +136,27 @@ function daysInMonth(year: number, month1Based: number): number {
   return new Date(Date.UTC(year, month1Based, 0)).getUTCDate()
 }
 
-function getWallClockInTimezone(epochMs: number, timezone?: string): WallClockParts {
-  const date = new Date(epochMs)
-  if (!timezone) {
-    return {
-      year: date.getUTCFullYear(),
-      month: date.getUTCMonth() + 1,
-      day: date.getUTCDate(),
-      hour: date.getUTCHours(),
-      minute: date.getUTCMinutes(),
-      dayOfWeek: date.getUTCDay(),
-    }
-  }
+const MINUTE = 60_000
+const DAY = 24 * 60 * MINUTE
 
-  const parts = getTzFormatter(timezone).formatToParts(date)
-  let year = 0
-  let month = 0
-  let day = 0
-  let rawHour = 0
-  let minute = 0
-
-  for (let i = 0; i < parts.length; i++) {
-    const p = parts[i]
-    if (p.type === 'year') year = Number.parseInt(p.value, 10)
-    else if (p.type === 'month') month = Number.parseInt(p.value, 10)
-    else if (p.type === 'day') day = Number.parseInt(p.value, 10)
-    else if (p.type === 'hour') rawHour = Number.parseInt(p.value, 10)
-    else if (p.type === 'minute') minute = Number.parseInt(p.value, 10)
-  }
-
-  const hour = rawHour === 24 ? 0 : rawHour
-  const dayOfWeek = new Date(Date.UTC(year, month - 1, day)).getUTCDay()
-
-  return { year, month, day, hour, minute, dayOfWeek }
+/** How far local time is ahead of UTC at `utcMinute`, a time in whole minutes (ms). */
+function offsetAt(utcMinute: number, timezone?: string): number {
+  if (!timezone) return 0
+  const parts: Record<string, number> = {}
+  for (const { type, value } of getTzFormatter(timezone).formatToParts(utcMinute)) parts[type] = Number(value)
+  return Date.UTC(parts.year, parts.month - 1, parts.day, parts.hour, parts.minute) - utcMinute
 }
 
-function tzOffsetMsAt(utcMs: number, timezone: string): number {
-  const w = getWallClockInTimezone(utcMs, timezone)
-  return Date.UTC(w.year, w.month - 1, w.day, w.hour, w.minute, 0, 0) - utcMs
-}
-
-/**
- * Convert a wall-clock time in `timezone` into ALL valid UTC epoch timestamps (ms),
- * returning:
- * - 0 timestamps for DST spring-forward nonexistent gaps
- * - 1 timestamp for normal wall-clock times
- * - 2 sorted timestamps for DST fall-back ambiguous repeated hours (both UTC- and UTC+ zones)
- */
-function wallClockToUtcCandidates(
-  wall: Omit<WallClockParts, 'dayOfWeek'>,
-  timezone?: string,
-): number[] {
-  const naiveUtc = Date.UTC(wall.year, wall.month - 1, wall.day, wall.hour, wall.minute, 0, 0)
-  if (!timezone) return [naiveUtc]
-
-  // Probe surrounding offsets to discover both pre- and post-DST offsets across any transition
-  const probeTimes = [
-    naiveUtc - 18 * 3600_000,
-    naiveUtc - 3 * 3600_000,
-    naiveUtc,
-    naiveUtc + 3 * 3600_000,
-    naiveUtc + 18 * 3600_000,
-  ]
-  const offsets = new Set<number>()
-  for (const t of probeTimes) {
-    offsets.add(tzOffsetMsAt(t, timezone))
+/** The first minute in (`from`, `to`] with another offset than at `from`, if the one at `to` differs. */
+function findOffsetChange(from: number, to: number, timezone?: string): number | undefined {
+  const offset = offsetAt(from, timezone)
+  if (offsetAt(to, timezone) === offset) return undefined
+  while (to - from > MINUTE) {
+    const middle = from + Math.floor((to - from) / MINUTE / 2) * MINUTE
+    if (offsetAt(middle, timezone) === offset) from = middle
+    else to = middle
   }
-
-  const validCandidates = new Set<number>()
-  for (const offset of offsets) {
-    const candidate = naiveUtc - offset
-    const check = getWallClockInTimezone(candidate, timezone)
-    if (
-      check.year === wall.year
-      && check.month === wall.month
-      && check.day === wall.day
-      && check.hour === wall.hour
-      && check.minute === wall.minute
-    ) {
-      validCandidates.add(candidate)
-    }
-  }
-
-  return Array.from(validCandidates).sort((a, b) => a - b)
+  return to
 }
 
 function assertTimezone(timezone: string): void {
@@ -817,33 +746,44 @@ export class CronScheduler {
 
   /**
    * Compute the next UTC execution `Date` strictly after `now` (and >= `minUtcMs` if specified)
-   * in the target timezone, using POSIX DOM-OR-DOW semantics and complete DST spring-forward
-   * and fall-back handling.
+   * in the target timezone, using POSIX DOM-OR-DOW semantics.
+   *
+   * When clocks go back, times in the repeated hour match twice. When they go forward, a schedule
+   * with fixed hours whose time is skipped runs right after the change, once.
    */
   getNextExecutionTime(schedule: CronSchedule, now: Date, timezone?: string, minUtcMs?: number): Date | null {
-    const floorMs = minUtcMs !== undefined ? Math.max(now.getTime(), minUtcMs) : now.getTime()
-    const startUtc = new Date(now.getTime())
-    startUtc.setUTCSeconds(0, 0)
-    let startProbeMs = startUtc.getTime() + 60000
+    const earliest = Math.max(now.getTime() + 1, minUtcMs ?? 0)
+    const fixedHours = schedule.hour !== null && schedule.hour.length < 24
+    let from = Math.ceil(earliest / MINUTE) * MINUTE
 
-    // On DST fall-back nights (offset decreases within the next 4 hours), rewind the wall-clock
-    // scan start by the DST shift so repeated local times (e.g. 01:30 EST after 01:30 EDT) are never skipped.
-    if (timezone) {
-      const offNow = tzOffsetMsAt(startProbeMs, timezone)
-      const offLater = tzOffsetMsAt(startProbeMs + 4 * 3600_000, timezone)
-      if (offLater < offNow) {
-        const shift = offNow - offLater
-        startProbeMs -= shift
+    // Within a stretch of time with one offset, this is a search in the calendar
+    while (true) {
+      const offset = offsetAt(from, timezone)
+      const wall = this.nextWallClockMatch(schedule, from + offset)
+      if (wall === null) return null
+      const match = wall - offset
+      const to = Math.min(match, from + DAY)
+      const change = findOffsetChange(from, to, timezone)
+
+      if (change === undefined) {
+        if (match === to) return new Date(match)
+        // Nothing matches before, so only a change shortly before the match matters
+        from = Math.max(to, match - 2 * DAY)
+        continue
       }
+      if (fixedHours && wall < change + offsetAt(change, timezone)) return new Date(change)
+      from = change
     }
+  }
 
-    const startWall = getWallClockInTimezone(startProbeMs, timezone)
-
-    let year = startWall.year
-    let month = startWall.month
-    let day = startWall.day
-    let hour = startWall.hour
-    let minute = startWall.minute
+  /** The first time at or after `from` that matches. Both are local times, written as if they were UTC (ms). */
+  private nextWallClockMatch(schedule: CronSchedule, from: number): number | null {
+    const start = new Date(from)
+    let year = start.getUTCFullYear()
+    let month = start.getUTCMonth() + 1
+    let day = start.getUTCDate()
+    let hour = start.getUTCHours()
+    let minute = start.getUTCMinutes()
 
     const maxYear = year + 28 // Covers all leap-year / weekday cycles (e.g. Feb 29 on Monday)
 
@@ -935,24 +875,7 @@ export class CronScheduler {
         continue
       }
 
-      const candidates = wallClockToUtcCandidates({ year, month, day, hour, minute }, timezone)
-      const matchedUtc = candidates.find(utcMs =>
-        utcMs >= floorMs && (minUtcMs !== undefined || utcMs > now.getTime()),
-      )
-      if (matchedUtc === undefined) {
-        minute += 1
-        if (minute > 59) {
-          minute = 0
-          hour += 1
-          if (hour > 23) {
-            hour = 0
-            day += 1
-          }
-        }
-        continue
-      }
-
-      return new Date(matchedUtc)
+      return Date.UTC(year, month - 1, day, hour, minute)
     }
 
     return null

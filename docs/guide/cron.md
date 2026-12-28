@@ -164,6 +164,8 @@ await scheduler.schedule({
 })
 ```
 
+When clocks go forward, a schedule with fixed hours whose time is skipped runs right after the change: `30 2 * * *` runs at 03:00 that day. When clocks go back, times in the repeated hour come twice, and so do their runs. Use UTC, or an hour outside of the change, for a job that must run exactly once a day.
+
 Common timezones:
 
 - `America/New_York` (Eastern)
