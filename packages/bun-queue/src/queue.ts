@@ -1429,12 +1429,44 @@ export class Queue<T = any> {
   }
 
   /**
+   * Remove the jobs in one state that got there (or, if unfinished, were added) more than
+   * `graceMs` ago. Returns the ids of the removed jobs.
+   */
+  async clean(graceMs: number, status: Exclude<JobStatus, 'active'> = 'completed'): Promise<string[]> {
+    if (!Number.isFinite(graceMs) || graceMs < 0) throw new Error('graceMs must be zero or more')
+    await this.ensureReady()
+    const all = (command: 'LRANGE' | 'ZRANGE', group: string): Promise<string[]> =>
+      this.redisClient.send(command, [this.getKey(group), '0', '-1'])
+    const ids = status === 'waiting'
+      ? (await Promise.all([all('ZRANGE', 'prioritized'), all('LRANGE', 'waiting')])).flat()
+      : await all(status === 'delayed' ? 'ZRANGE' : 'LRANGE', status)
+
+    const cutoff = Date.now() - graceMs
+    const finished = status === 'completed' || status === 'failed'
+    const removed: string[] = []
+    for (let i = 0; i < ids.length; i += 50) {
+      const chunk = await Promise.all(ids.slice(i, i + 50).map(async (id) => {
+        const [finishedOn, timestamp] = await this.redisClient.send('HMGET', [this.getJobKey(id), 'finishedOn', 'timestamp']) as Array<string | null>
+        // An id without a job is a leftover; a finished job without a finish time was just retried
+        const leftover = !finishedOn && !timestamp
+        const since = Number(finished ? finishedOn : timestamp)
+        const due = leftover || (since > 0 && since <= cutoff)
+        return due && await this.removeJob(id, { unlessActive: true }) ? id : null
+      }))
+      removed.push(...chunk.filter(id => id !== null))
+    }
+    if (status === 'delayed' && removed.length > 0) await this.cronScheduler.reconcile()
+    return removed
+  }
+
+  /**
    * Clear all job data from the queue using non-blocking SCAN + chunked UNLINK,
    * preserving operational metadata (`meta:paused`, `leader`, `coordinator`, `lock:*`).
    */
   async empty(): Promise<void> {
     await this.ensureReady()
     await this.deleteKeysChunked(await this.findOwnKeys(OPERATIONAL_KEYS))
+    this.events.emitQueueDrained(this.name)
     this.logger.info(`Queue ${this.name} emptied`)
   }
 
@@ -1450,6 +1482,7 @@ export class Queue<T = any> {
       }
     }
     await this.deleteKeysChunked(await this.findOwnKeys())
+    this.events.emitQueueObliterated(this.name)
     this.logger.info(`Queue ${this.name} obliterated`)
   }
 

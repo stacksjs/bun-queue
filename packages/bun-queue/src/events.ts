@@ -126,6 +126,10 @@ export class JobEvents extends EventEmitter {
     this.safeEmit('queueDrained', queueName)
   }
 
+  emitQueueObliterated(queueName: string): void {
+    this.safeEmit('queueObliterated', queueName)
+  }
+
   emitQueueClosed(queueName: string): void {
     this.safeEmit('queueClosed', queueName)
   }
