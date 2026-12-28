@@ -131,6 +131,7 @@ export class QueueManager {
         if (!queues.has(queueName)) {
           const q = new Queue<T>(queueName, connectionConfig)
           queues.set(queueName, q)
+          managers.set(q, this)
         }
         return queues.get(queueName) as Queue<T>
       },
@@ -238,6 +239,18 @@ export class QueueManager {
 }
 
 let globalQueueManager: QueueManager | null = null
+
+const managers = new WeakMap<Queue<any>, QueueManager>()
+
+/**
+ * The queue that `connection` and `name` stand for in a job that `near` ran: from the manager
+ * that `near` belongs to, or else the global one.
+ */
+export function findRelatedQueue(near: Queue<any>, connection: string | undefined, name: string): Queue<any> {
+  const manager = managers.get(near)
+  if (!manager && name === near.name) return near
+  return (manager ?? getQueueManager()).connection(connection).queue(name)
+}
 
 /**
  * A manager for a worker that was given its own configuration. Jobs that it runs dispatch others

@@ -745,18 +745,11 @@ export class Queue<T = any> {
     if (!nextSpec || typeof nextSpec.queue !== 'string') return
 
     try {
-      if (nextSpec.queue === this.name) {
-        await this.add(nextSpec.data, nextSpec.opts)
-      }
-      else {
-        const { getQueueManager } = await import('./queue-manager')
-        const targetQueue = getQueueManager().connection(nextSpec.connection).queue(nextSpec.queue)
-        await targetQueue.ensureReady()
-        await targetQueue.add(nextSpec.data, nextSpec.opts)
-      }
+      const { findRelatedQueue } = await import('./queue-manager')
+      await findRelatedQueue(this, nextSpec.connection, nextSpec.queue).add(nextSpec.data, nextSpec.opts)
     }
     catch (err) {
-      this.logger.warn(`Failed to dispatch cross-queue chain continuation after job ${job.id}: ${toError(err).message}`)
+      this.logger.error(`Could not add the next job of the chain after job ${job.id}: ${toError(err).message}`)
     }
   }
 

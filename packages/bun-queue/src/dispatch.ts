@@ -232,52 +232,41 @@ export function chain(job: JobContract, ...args: any[]): DispatchChain {
 }
 
 /**
- * Dispatch jobs sequentially so job N+1 executes ONLY after job N succeeds, and
- * fails/stops downstream jobs if an upstream job permanently fails.
- * Supports both single-queue chains (via native `dependsOn` + `onDependencyFail: 'fail'`)
- * and cross-queue chains (via atomic `_chainNext` continuation dispatched on completion).
+ * Dispatch jobs that run one after the other, in whichever queue each is. When one fails for
+ * good, so do those after it.
+ *
+ * Returns all jobs, unless the chain uses several connections: a job is then only created on its
+ * connection once the one before it completed, so the result is the first job alone.
  */
 export async function dispatchChain(jobs: JobContract[]): Promise<Job<any>[]> {
-  if (jobs.length === 0) return []
-
   const manager = getQueueManager()
   const targets = jobs.map(job => ({
     job,
     conn: job.connection || manager.getDefaultConnection(),
     queueName: job.queue || 'default',
   }))
+  if (targets.length === 0) return []
 
-  const firstTarget = targets[0]
-  const allSameQueue = targets.every(t => t.conn === firstTarget.conn && t.queueName === firstTarget.queueName)
-
-  if (allSameQueue) {
-    const queue = manager.connection(firstTarget.conn).queue(firstTarget.queueName)
+  if (targets.every(target => target.conn === targets[0].conn)) {
     const dispatched: Job<any>[] = []
-    let previousJobId: string | undefined
-
-    for (const { job } of targets) {
-      const queued = await queue.add(
+    for (const { job, conn, queueName } of targets) {
+      const previous = dispatched.at(-1)
+      dispatched.push(await manager.connection(conn).queue(queueName).add(
         serializeJobContract(job, []),
         {
           delay: job.delay,
           attempts: job.tries,
           timeout: job.timeout,
           backoff: job.backoff,
-          jobId: job.uniqueId?.(),
-          dependsOn: previousJobId,
+          dependsOn: previous && { id: previous.id, queue: previous.queue },
           onDependencyFail: 'fail',
         },
-      )
-
-      dispatched.push(queued)
-      previousJobId = queued.id
+      ))
     }
-
     return dispatched
   }
 
-  // Cross-queue chain: nest remaining steps in `_chainNext` so step N+1 is dispatched onto its
-  // target queue ONLY when step N completes (and never runs if step N fails).
+  // Each job carries the rest of the chain, and the worker that completes it adds the next one
   const buildSpec = (idx: number): Record<string, any> => {
     const { job, conn, queueName } = targets[idx]
     const extra: Record<string, any> = {}
@@ -293,7 +282,6 @@ export async function dispatchChain(jobs: JobContract[]): Promise<Job<any>[]> {
         attempts: job.tries,
         timeout: job.timeout,
         backoff: job.backoff,
-        jobId: job.uniqueId?.(),
       },
     }
   }
