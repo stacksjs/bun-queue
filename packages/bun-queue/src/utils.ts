@@ -345,6 +345,15 @@ export async function scanKeys(client: RedisClient, pattern: string, count = 200
 }
 
 /**
+ * Drop the options that only applied to a job's first submission. Its dedup window would
+ * suppress the job being enqueued again, and its TTL may already have run out.
+ */
+export function withoutSubmissionLimits(opts: JobOptions): JobOptions {
+  const { deduplication: _deduplication, ttl: _ttl, expiresAt: _expiresAt, ...rest } = opts
+  return rest
+}
+
+/**
  * Wait for the specified number of milliseconds.
  */
 export function wait(ms: number): Promise<void> {

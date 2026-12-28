@@ -3,7 +3,7 @@ import type { DeadLetterQueueOptions, JobOptions } from './types'
 import { scriptLoader } from './commands'
 import { Job } from './job'
 import { createLogger } from './logger'
-import { normalizeHash, toError } from './utils'
+import { normalizeHash, toError, withoutSubmissionLimits } from './utils'
 
 export interface RepublishOptions {
   resetRetries?: boolean
@@ -241,7 +241,8 @@ export class DeadLetterQueue<T = any> {
   /**
    * Republish a job from the dead letter queue back to the original queue.
    * Restores the job back into the DLQ list if re-enqueue fails (zero data loss)
-   * and strips stale `delay`/`dependsOn` by default.
+   * and strips stale `delay`/`dependsOn` by default. The republished job starts without the
+   * original deduplication and TTL.
    */
   async republishJob(jobId: string, options: RepublishOptions = {}): Promise<Job<T> | null> {
     const dlqListKey = this.getListKey()
@@ -280,7 +281,7 @@ export class DeadLetterQueue<T = any> {
         originalOpts = {}
       }
 
-      const republishOpts: JobOptions = { ...originalOpts, jobId }
+      const republishOpts: JobOptions = { ...withoutSubmissionLimits(originalOpts), jobId }
       if (options.stripDelay !== false) {
         delete republishOpts.delay
       }

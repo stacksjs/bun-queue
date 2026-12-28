@@ -5,7 +5,7 @@ import type { JobOptions, QueueConfig, QueueDriverName } from '../types'
 import type { FailedJob, FailedJobListOptions, FailedJobProvider } from './failed-job-provider'
 import { createLogger } from '../logger'
 import { getQueueManager } from '../queue-manager'
-import { toError } from '../utils'
+import { toError, withoutSubmissionLimits } from '../utils'
 import { DatabaseFailedJobProvider, RedisFailedJobProvider } from './failed-job-provider'
 
 export interface FailedJobManagerOptions {
@@ -79,7 +79,7 @@ export class FailedJobManager {
 
   /**
    * Atomically claim and re-enqueue a failed job (preserving saved `JobOptions` while stripping
-   * stale `jobId`, `delay`, `dependsOn`, and `repeat`). Restores the record if enqueue fails.
+   * stale `jobId`, `delay`, `dependsOn`, `repeat`, `deduplication`, and TTL). Restores the record if enqueue fails.
    */
   async retry(id: string, managerOverride?: QueueManager): Promise<boolean> {
     const claimed = typeof this.provider.claim === 'function'
@@ -104,7 +104,7 @@ export class FailedJobManager {
           dependsOn: _ignoredDeps,
           repeat: _ignoredRepeat,
           ...cleanOpts
-        } = failedJob.options
+        } = withoutSubmissionLimits(failedJob.options)
         retryOpts = cleanOpts
       }
 

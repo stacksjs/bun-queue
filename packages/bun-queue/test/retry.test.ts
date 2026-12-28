@@ -1,4 +1,5 @@
 import { expect, it } from 'bun:test'
+import { FailedJobManager, QueueManager } from '../src'
 import { describeBackends, waitFor } from './backends'
 
 describeBackends('retryJob', ({ queue }) => {
@@ -58,5 +59,41 @@ describeBackends('retryJob', ({ queue }) => {
     await q.retryJob(expired.id)
     await waitFor(async () => (await q.getJobCounts()).completed === 2)
     expect(ran.sort()).toEqual(['cancelled', 'expired'])
+  })
+})
+
+describeBackends('re-enqueueing a dead job', ({ config, queue }) => {
+  const options = { attempts: 1, ttl: 60_000, deduplication: { id: 'x', ttl: 60_000 } }
+
+  it('republishes a dead-lettered job inside its own dedup window', async () => {
+    const q = queue('dlq-dedup')
+    const job = await q.add('payload', { ...options, deadLetter: true })
+    q.process(1, async () => { throw new Error('always fails') })
+    const dlq = q.getDeadLetterQueue()
+    await waitFor(async () => await dlq.count() === 1)
+
+    await q.pause()
+    const republished = await dlq.republishJob(job.id)
+    expect(republished?.deduplicated).toBeUndefined()
+    expect(republished?.expiresAt).toBeUndefined()
+    expect((await q.getJobs('waiting')).map(j => j.data)).toEqual(['payload'])
+    expect(await dlq.count()).toBe(0)
+  })
+
+  it('retries a recorded failure inside its dedup window', async () => {
+    const manager = new QueueManager({ default: 'main', connections: { main: { ...config } } } as any)
+    const target = manager.connection('main').queue('recorded')
+    await target.add('payload', options)
+    target.process(1, async () => { throw new Error('always fails') })
+    await waitFor(async () => (await target.getJobCounts()).failed === 1)
+    await target.pause()
+
+    const failed = new FailedJobManager(config.driver!, { queueConfig: config, queueManager: manager, prefix: `${config.prefix}:failed` })
+    await failed.log('main', 'recorded', JSON.stringify('payload'), new Error('failed'), options)
+    const [record] = await failed.all()
+    expect(await failed.retry(record.id)).toBe(true)
+    expect((await target.getJobs('waiting')).map(j => j.data)).toEqual(['payload'])
+    failed.close()
+    await manager.closeAll()
   })
 })
