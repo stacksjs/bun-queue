@@ -3,6 +3,7 @@ import type { CronJobOptions } from './cron-scheduler'
 import type { JobContract } from './job-base'
 import type { JobProcessor } from './job-processor'
 import type { MetricsData } from './metrics'
+import type { HistoryOptions, HistoryPoint } from './metrics-history'
 import type { RateLimitResult } from './rate-limiter'
 import type { DeadLetterQueueOptions, JobOptions, JobStatus, LogLevel, QueueConfig, QueueHooks, QueueOverflowPolicy } from './types'
 import type { InstanceInfo } from './work-coordinator'
@@ -21,6 +22,7 @@ import { createJobProcessor } from './job-processor'
 import { LeaderElection } from './leader-election'
 import { createLogger } from './logger'
 import { Metrics } from './metrics'
+import { MetricsHistory } from './metrics-history'
 import { registerQueue, unregisterQueue } from './queue-registry'
 import { RateLimiter } from './rate-limiter'
 import { encodeEvent, eventsChannel } from './remote-events'
@@ -124,6 +126,8 @@ export class Queue<T = any> {
   /** Jobs that workers of this queue instance are running, so cancelling one takes effect at once. */
   readonly runningJobs: Map<string, AbortController> = new Map()
   private metrics: Metrics | null = null
+  private readonly history: MetricsHistory
+  private readonly recordsHistory: boolean
   private cleanupService: CleanupService | null = null
   private stalledChecker: StalledJobChecker | null = null
   /** How long an active job may go without a heartbeat (ms); see `QueueConfig.stalledThreshold`. */
@@ -173,6 +177,9 @@ export class Queue<T = any> {
     this.jobProcessor = createJobProcessor({
       logLevel: this.logLevel,
     })
+
+    this.history = new MetricsHistory(this)
+    this.recordsHistory = options?.metrics?.persistToRedis ?? config.metrics?.persistToRedis ?? true
 
     // Initialize metrics only when explicitly enabled (respecting `enabled: false`)
     const metricsEnabled = options?.metrics?.enabled ?? config.metrics?.enabled ?? false
@@ -823,6 +830,26 @@ export class Queue<T = any> {
     }
   }
 
+  /** Count a job that just finished, by a worker or by hand, in the metrics history. */
+  recordFinished(job: Job<T>, outcome: 'completed' | 'failed'): void {
+    if (!this.recordsHistory) return
+    const finishedAt = job.finishedOn ?? Date.now()
+    this.history.record(outcome, finishedAt, job.processedOn ? finishedAt - job.processedOn : undefined)
+  }
+
+  /**
+   * How many jobs finished in each interval up to now, oldest first, in all processes. Other
+   * processes report theirs with a few seconds of delay.
+   *
+   * @example
+   * // The last hour, minute by minute
+   * await queue.getMetricsHistory({ range: 3_600_000, interval: 60_000 })
+   */
+  async getMetricsHistory(options: HistoryOptions): Promise<HistoryPoint[]> {
+    await this.initialization
+    return this.history.read(options)
+  }
+
   /**
    * Internal callback invoked by Worker when a job succeeds (for metrics,
    * cross-process Bus.batch tracking, cross-queue chains, and recurring cron/repeat jobs).
@@ -1094,6 +1121,7 @@ export class Queue<T = any> {
       }
     }
 
+    await this.history.flush()
     this.events.emitQueueClosed(this.name)
     this.events.removeAllListeners()
 
@@ -1493,6 +1521,7 @@ export class Queue<T = any> {
    */
   async empty(): Promise<void> {
     await this.ensureReady()
+    this.history.discard()
     await this.deleteKeysChunked(await this.findOwnKeys(OPERATIONAL_KEYS))
     this.events.emitQueueDrained(this.name)
     this.logger.info(`Queue ${this.name} emptied`)
@@ -1509,6 +1538,7 @@ export class Queue<T = any> {
         throw new Error(`Cannot obliterate queue ${this.name} while ${activeCount} jobs are active (pass { force: true } to override)`)
       }
     }
+    this.history.discard()
     await this.deleteKeysChunked(await this.findOwnKeys())
     await unregisterQueue(this.redisClient, this.prefix, this.name)
     this.registered = false

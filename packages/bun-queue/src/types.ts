@@ -81,8 +81,13 @@ export interface QueueConfig {
   defaultJobOptions?: JobOptions
   limiter?: RateLimiter
   metrics?: {
-    enabled: boolean
+    /** Sample counts and latencies of this process, see `getMetrics()`. Default false. */
+    enabled?: boolean
     collectInterval?: number
+    /**
+     * Record how many jobs finish, for `getMetricsHistory()` and the charts of the dashboard.
+     * Kept per minute for a day and per hour for a month. Default true.
+     */
     persistToRedis?: boolean
   }
   cleanup?: {

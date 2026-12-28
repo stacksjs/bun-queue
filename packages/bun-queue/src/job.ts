@@ -469,6 +469,7 @@ export class Job<T = any> {
     this.returnvalue = returnvalue
     this.failedReason = undefined
 
+    this.queue.recordFinished(this, 'completed')
     await this.queue.releaseHeldIds(this)
 
     if (this.queue.events) {
@@ -536,6 +537,7 @@ export class Job<T = any> {
     this.stacktrace = nextStacktrace
     this.attemptsMade = newAttempts || (this.attemptsMade + 1)
 
+    this.queue.recordFinished(this, 'failed')
     await this.queue.releaseHeldIds(this)
 
     if (this.queue.events) {

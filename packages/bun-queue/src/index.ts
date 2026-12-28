@@ -88,6 +88,7 @@ export {
 } from './jobs/bus'
 export { LeaderElection, type LeaderElectionOptions } from './leader-election'
 export { createLogger, Logger, logger } from './logger'
+export type { HistoryOptions, HistoryPoint } from './metrics-history'
 export { type LatencyStats, Metrics, type MetricsData } from './metrics'
 export {
   CircuitBreaker,
