@@ -6,6 +6,11 @@ on:
       - 'v*'
   workflow_dispatch:
 
+# Two releases at once would publish and tag over each other
+concurrency:
+  group: release
+  cancel-in-progress: false
+
 jobs:
   npm:
     runs-on: ubuntu-latest
@@ -31,11 +36,22 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Check that the Tag and the Versions Match
+        if: github.ref_type == 'tag'
+        run: |
+          for file in package.json packages/*/package.json; do
+            version=$(jq -r .version "$file")
+            if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+              echo "::error file=$file::Version $version does not match the tag $GITHUB_REF_NAME"
+              exit 1
+            fi
+          done
+
       - name: Setup Pantry
-        uses: home-lang/pantry/packages/action@main
+        uses: home-lang/pantry/packages/action@ef9d492ee366febb53b100ae6b69af84a805c7a0 # v0.11.239
 
       - name: Install Dependencies
-        run: bun install
+        run: bun install --frozen-lockfile
 
       - name: Verify Lint, Build, Typecheck, Tests & Published Artifacts
         run: |
