@@ -44,14 +44,16 @@ await queue.getJobCounts(): Promise<Record<JobStatus, number>>
 
 // Lifecycle, cancellation & cleanup
 await queue.cancelJob(jobId: string, reason?: string): Promise<boolean>
-await queue.removeJob(jobId: string): Promise<void>
+await queue.removeJob(jobId: string, options?: { unlessActive?: boolean }): Promise<boolean>
+await queue.retryJob(jobId: string, newArgs?: any[]): Promise<Job<T> | null> // null unless the job has failed
 await queue.bulkRemove(jobIds: string[]): Promise<number>
 await queue.bulkPause(jobIds: string[]): Promise<number>
 await queue.bulkResume(jobIds: string[]): Promise<number>
-await queue.pause(): Promise<void>
+await queue.pause(options?: { waitForActive?: boolean, timeout?: number }): Promise<void>
 await queue.resume(): Promise<void>
 await queue.isPaused(): Promise<boolean>
-await queue.drain(options?: { delayed?: boolean }): Promise<void>
+await queue.drain(includeDelayed = true): Promise<void> // jobs that have not started; false keeps delayed ones
+await queue.clean(graceMs: number, status = 'completed'): Promise<string[]> // jobs in that state for longer than graceMs
 await queue.empty(): Promise<void>
 await queue.obliterate(options?: { force?: boolean }): Promise<void>
 
@@ -63,10 +65,28 @@ await queue.unscheduleCron(jobId: string): Promise<boolean>
 queue.getCronScheduler(): CronScheduler
 queue.getDeadLetterQueue(): DeadLetterQueue<T>
 await queue.getDeadLetterJobs(start?: number, end?: number): Promise<Job<T>[]>
-queue.getLock(): DistributedLock | undefined
-await queue.getMetrics(): Promise<MetricsData | null>
+queue.getLock(): DistributedLock | null
+await queue.getMetrics(): Promise<MetricsData | null> // null with `metrics: { enabled: false }`
+await queue.getMetricsHistory(options: { range: number, interval: number }): Promise<HistoryPoint[]>
 await queue.ping(): Promise<boolean>
-await queue.close(): Promise<void>
+await queue.close(options?: { timeout?: number }): Promise<void>
+
+// Know when there may be work, to build your own worker
+queue.onWork(listener: () => void): () => void // returns a function that ends it
+queue.noticesWork: boolean // false while the queue has to be polled, as with SQLite
+```
+
+`queue.process()` keeps the process alive until the queue is closed. `close()` waits for running jobs, for up to `timeout` ms, and puts those that are still running back in the queue.
+
+If `add()` finds a job with the same `jobId` or deduplication id, it returns that job with `job.deduplicated` set to `true`.
+
+To list the queues on a server, also those of other processes:
+
+```typescript
+import { getRedisClient, listQueues } from '@stacksjs/bun-queue'
+
+const queues = await listQueues(getRedisClient({ redis: { url: 'redis://localhost:6379' } }), { prefix: 'myapp' })
+console.log(queues.map(queue => queue.name))
 ```
 
 ### JobOptions
@@ -76,7 +96,7 @@ await queue.close(): Promise<void>
 | `jobId` | `string` | Custom unique job ID |
 | `delay` | `number` | Delay in ms before job becomes eligible |
 | `attempts` | `number` | Max processing attempts (default: `3`) |
-| `backoff` | `BackoffOptions \| number[]` | `{ type: 'fixed' \| 'exponential', delay: number, jitter?: number }` or delay array |
+| `backoff` | `BackoffOptions \| number[]` | `{ type: 'fixed' \| 'exponential', delay: number, jitter?: boolean \| number }` or delay array |
 | `priority` | `number` | Higher number = higher priority |
 | `lifo` | `boolean` | Push to front of waiting list |
 | `timeout` | `number` | Execution timeout in ms (aborts `signal` on timeout) |
@@ -127,7 +147,7 @@ Represents an individual queued job returned by `queue.add()` or `queue.getJob()
 ```typescript
 // Progress, payload & structured logs
 await job.updateProgress(progress: number): Promise<void>
-await job.updateData(data: T): Promise<void>
+await job.updateData(data: T): Promise<boolean>
 await job.log(message: string, maxLogs?: number): Promise<void>
 await job.getLogs(start?: number, end?: number): Promise<string[]>
 
@@ -135,13 +155,13 @@ await job.getLogs(start?: number, end?: number): Promise<string[]>
 await job.getState(): Promise<JobState>
 await job.getDependencyValues(): Promise<Record<string, any>>
 await job.getChildrenValues(): Promise<Record<string, any>>
-await job.waitUntilFinished(timeoutMs?: number): Promise<any>
+await job.waitUntilFinished(timeoutMs?: number, pollIntervalMs?: number): Promise<any>
 
 // Lease & transitions
-await job.heartbeat(leaseMs?: number): Promise<boolean>
+await job.heartbeat(leaseToken?: string): Promise<boolean> // false once the job was taken back or removed
 await job.moveToCompleted(returnvalue?: any, leaseToken?: string): Promise<boolean>
-await job.moveToFailed(err: Error, leaseToken?: string): Promise<boolean>
-await job.retry(): Promise<void>
+await job.moveToFailed(err: unknown, failedReason?: string, leaseToken?: string): Promise<boolean>
+await job.retry(data?: T): Promise<boolean> // false unless the job has failed
 await job.remove(): Promise<void>
 ```
 
@@ -164,7 +184,7 @@ class MyJob extends JobBase {
     // Your job logic
   }
 
-  uniqueId(): string | undefined {
+  uniqueId(): string {
     return 'optional-unique-id'
   }
 }
@@ -178,10 +198,10 @@ registerJob(MyJob)
 |----------|------|---------|-------------|
 | `queue` | `string` | — | Target queue name |
 | `connection` | `string` | — | Target connection |
-| `delay` | `number` | `0` | Delay in ms |
-| `tries` | `number` | `3` | Max attempts |
+| `delay` | `number` | — | Delay in ms |
+| `tries` | `number` | — | Max attempts. Without it, the queue or worker decides (`3` by default) |
 | `timeout` | `number` | — | Timeout in ms |
-| `backoff` | `number[]` | — | Backoff delays in ms |
+| `backoff` | `BackoffOptions` | — | Delays in ms (`[1000, 5000]`), or `{ type, delay, jitter }` |
 | `maxExceptions` | `number` | — | Max exceptions before terminal failure |
 | `middleware` | `JobMiddleware[] \| (() => JobMiddleware[])` | — | Middleware stack |
 | `tags` | `string[]` | — | Job tags |
@@ -206,12 +226,12 @@ job.onConnection(connection: string): this
 job.withDelay(delay: number): this
 job.withTries(tries: number): this
 job.withTimeout(timeout: number): this
-job.withBackoff(backoff: number[]): this
+job.withBackoff(backoff: BackoffOptions): this
 job.withMiddleware(...middleware: JobMiddleware[]): this
 job.withTags(...tags: string[]): this
 
 // Job control (inside handle())
-await job.fail(exception?: Error): Promise<void>
+await job.fail(exception?: Error | string): Promise<void>
 await job.release(delay?: number): Promise<void>
 await job.delete(): Promise<void>
 ```
@@ -394,7 +414,7 @@ await dlq.clear(): Promise<void>
 
 ## CronScheduler
 
-Timezone- and DST-aware recurring scheduler with persistent schedule metadata, leader fencing, and `Symbol.asyncDispose`.
+Timezone- and DST-aware recurring scheduler with persistent schedule metadata, and one run per occurrence however many processes use the queue.
 
 ```typescript
 const scheduler = queue.getCronScheduler()
@@ -405,9 +425,10 @@ const id = await scheduler.schedule({
   data: { task: 'daily-digest' },
 })
 
-await scheduler.pause(id)
-await scheduler.resume(id)
+await scheduler.pauseSchedule(id)
+await scheduler.resumeSchedule(id)
 await scheduler.triggerNow(id) // immediately enqueue one run
+const schedule = await scheduler.getSchedule(id) // null if there is none
 const schedules = await scheduler.listSchedules()
 await scheduler.unschedule(id)
 ```
@@ -419,9 +440,10 @@ await scheduler.unschedule(id)
 Redis-based distributed locking with monotonic fencing tokens.
 
 ```typescript
-const lock = queue.getLock()
-// or
 import { DistributedLock } from '@stacksjs/bun-queue'
+
+const queueLock = queue.getLock()
+// or
 const lock = new DistributedLock(redisClient, 'myapp:lock')
 ```
 
@@ -448,9 +470,6 @@ await lock.withLock(resource: string, fn: (signal: AbortSignal) => Promise<T>, o
 | `onLockLost` | `(resource, token) => void` | | Called when the lock turns out to be lost |
 
 The signal that `withLock()` passes on is aborted with a `LockLostError` when the lock is lost.
-| `extendInterval` | `number` | — | Extension interval (ms) |
-| `retries` | `number` | `0` | Acquire retries |
-| `retryDelay` | `number` | `100` | Delay between retries (ms) |
 
 ---
 
@@ -494,7 +513,7 @@ const observable = new QueueObservable('myapp', redisClient)
 ### Methods
 
 ```typescript
-observable.registerQueues(...queues: Queue<any>[]): void
+observable.registerQueues(queues: Queue[]): void
 await observable.createObservable(queues: Queue[], options?: ObservableOptions): Promise<Observable>
 await observable.startObservable(observableId: string): Promise<void>
 await observable.stopObservable(observableId: string): Promise<void>
@@ -509,7 +528,7 @@ await observable.closeAll(): Promise<void>
 
 ## RateLimiter
 
-Control job processing speed with an atomic sliding window.
+Limit any action with an atomic sliding window. To limit how fast a queue runs its jobs, set the `limiter` option of the queue instead, see [Rate Limiting](/guide/rate-limiting).
 
 ```typescript
 import { RateLimiter } from '@stacksjs/bun-queue'
@@ -527,6 +546,10 @@ const limiter = new RateLimiter(queue, {
 await limiter.check(data?: any): Promise<RateLimitResult>
 await limiter.checkByKey(key: string): Promise<RateLimitResult>
 
+// The same without using up a request
+await limiter.peek(data?: any): Promise<RateLimitResult>
+await limiter.peekByKey(key: string): Promise<RateLimitResult>
+
 // RateLimitResult: { limited: boolean, remaining: number, resetIn: number }
 // Note: queue.isRateLimited() performs a read-only peek returning { limited: boolean, resetIn: number }
 ```
@@ -538,12 +561,22 @@ await limiter.checkByKey(key: string): Promise<RateLimitResult>
 Collect throughput, error rates, and latency quantiles (`p50`/`p95`/`p99`), export Prometheus text format, and persist snapshots to Redis.
 
 ```typescript
-const metrics = queue.metrics
+const metrics = queue.getMetricsCollector() // null with `metrics: { enabled: false }`
 const snapshot = await metrics?.getMetrics()
-const promText = metrics?.toPrometheus() // non-mutating Prometheus exposition format
+const promText = await metrics?.toPrometheus() // Prometheus exposition format
 await metrics?.persistToRedis()
 await metrics?.loadFromRedis()
 ```
+
+These numbers are those of the process. How many jobs finished in all processes is recorded by default, per minute for a day and per hour for a month:
+
+```typescript
+const HOUR = 3_600_000
+const today = await queue.getMetricsHistory({ range: 24 * HOUR, interval: HOUR })
+// [{ time, completed, failed, avgDuration }, ...]
+```
+
+`range` has to be a multiple of `interval`, and `interval` a whole number of minutes or, beyond a day, hours. Set `metrics: { persistToRedis: false }` to record nothing.
 
 ---
 
@@ -569,10 +602,10 @@ const manager = getQueueManager({
 
 ```typescript
 manager.connection(name?: string): QueueConnection
-manager.queue(name?: string): Queue
+manager.queue(name?: string, connection?: string): Queue
 manager.getConnections(): string[]
-manager.addConnection(name: string, config: QueueConnectionConfig): void
-manager.removeConnection(name: string): void
+await manager.addConnection(name: string, config: QueueConnectionConfig): Promise<void>
+await manager.removeConnection(name: string): Promise<void>
 manager.setDefaultConnection(name: string): void
 manager.getDefaultConnection(): string
 await manager.closeAll(): Promise<void>
@@ -691,7 +724,7 @@ await coordinator.stop()
 
 ## JobEvents
 
-Event emitter for queue lifecycle events (accessed via `queue.events`).
+Event emitter for queue lifecycle events (accessed via `queue.events`). It reports what this process does; see [RemoteQueueEvents](#remotequeueevents) for the others.
 
 ```typescript
 queue.events.on('jobAdded', (jobId, name) => {})
@@ -702,8 +735,21 @@ queue.events.on('jobProgress', (jobId, progress) => {})
 queue.events.on('jobActive', (jobId) => {})
 queue.events.on('jobStalled', (jobId) => {})
 queue.events.on('jobDelayed', (jobId, delay) => {})
+queue.events.on('jobRetried', (jobId, attemptsMade) => {})
+queue.events.on('cronScheduled', (jobId, nextRunAt) => {})
 queue.events.on('ready', () => {})
 queue.events.on('error', (error) => {})
+
+// Queue events
+queue.events.on('queuePaused', (queueName) => {})
+queue.events.on('queueResumed', (queueName) => {})
+queue.events.on('queueDrained', (queueName) => {})
+queue.events.on('queueObliterated', (queueName) => {})
+queue.events.on('queueClosed', (queueName) => {})
+
+// Leader election, with horizontal scaling
+queue.events.on('leaderElected', (instanceId, term) => {})
+queue.events.on('leadershipLost', (instanceId) => {})
 
 // Batch events
 queue.events.on('batchAdded', (batchId, jobIds) => {})
@@ -726,6 +772,42 @@ queue.events.on('jobRepublishedFromDeadLetter', (jobId, originalQueue) => {})
 
 ---
 
+## RemoteQueueEvents
+
+The events of a queue from every process that uses it, through Redis pub/sub. Not available with the `memory` and `database` drivers.
+
+```typescript
+import { RemoteQueueEvents } from '@stacksjs/bun-queue'
+
+using events = new RemoteQueueEvents('emails', { redis: { url: 'redis://localhost:6379' }, prefix: 'myapp' })
+await events.ready
+
+events.on('jobCompleted', jobId => console.log('Completed:', jobId))
+```
+
+Results are not sent along: read them with `queue.getJob(jobId)`. Events that happen while the connection is down are lost, so don't use them for work that has to be done. Events about a process itself, such as `ready`, `error` and `queueClosed`, stay there. A queue with `publishEvents: false` sends none.
+
+---
+
+## Errors
+
+| Error | Meaning |
+|-------|---------|
+| `QueueFullError` | `add()` was refused because the queue has `maxQueueSize` jobs |
+| `JobTimeoutError` | The job ran longer than its `timeout` |
+| `JobExpiredError` | The job was not started before its `ttl` or `expiresAt` |
+| `JobCancelledError` | The job was cancelled with `cancelJob()` |
+| `JobDependencyError` | A job in `dependsOn` failed, with `onDependencyFail: 'fail'` |
+| `UnprocessableJobError` | No job class or handler is registered for the job |
+| `JobLeaseLostError` | The job was taken back or removed while it ran, so its result is dropped |
+| `WorkerShutdownError` | The worker stopped before the job finished. The job goes back without using an attempt |
+| `LockContentionError` | Another worker holds the lock of the job. It goes back without using an attempt |
+| `LockLostError` | Reason of the signal of `withLock()` when the lock is lost |
+
+Expired, cancelled and unprocessable jobs and those with a failed dependency are not tried again. They go to the dead letter queue if it is enabled.
+
+---
+
 ## Types
 
 ### JobStatus
@@ -737,7 +819,7 @@ type JobStatus = 'waiting' | 'active' | 'completed' | 'failed' | 'delayed' | 'pa
 ### JobState
 
 ```typescript
-type JobState = JobStatus | 'waiting-children' | 'unknown'
+type JobState = JobStatus | 'unknown'
 ```
 
 ### LogLevel

@@ -31,6 +31,8 @@ A high-performance, type-safe job queue built for Bun with native support for **
 bun add @stacksjs/bun-queue
 ```
 
+Needs Bun 1.2.23 or later, and 1.3.10 for the dashboard.
+
 ## Basic Usage
 
 ```typescript
@@ -112,7 +114,7 @@ const failedJobs = await queue.getJobs('failed')
 
 // Get job counts
 const counts = await queue.getJobCounts()
-console.log(counts) // { waiting: 5, active: 2, completed: 10, failed: 1, delayed: 3, paused: 0 }
+console.log(counts) // { waiting: 5, active: 2, completed: 10, failed: 1, delayed: 3, paused: 0, blocked: 0 }
 
 // Pause a queue
 await queue.pause()
@@ -134,26 +136,18 @@ await queue.empty()
 ## Rate Limiting
 
 ```typescript
-import { Queue, RateLimiter } from '@stacksjs/bun-queue'
+import { Queue } from '@stacksjs/bun-queue'
 
-const queue = new Queue('api-calls')
-
-// Create a rate limiter (100 jobs per minute)
-const limiter = new RateLimiter(queue, {
-  max: 100,
-  duration: 60000
+// Workers start at most 100 jobs per minute, in all processes together
+const queue = new Queue('api-calls', {
+  limiter: { max: 100, duration: 60000 },
 })
 
-// Check if rate limited before adding job
-const { limited, remaining, resetIn } = await limiter.check()
+// Add as many as you like: they wait for their turn
+await queue.add({ url: 'https://api.example.com/endpoint' })
 
-if (!limited) {
-  await queue.add({ url: 'https://api.example.com/endpoint' })
-  console.log(`Job added. ${remaining} requests remaining.`)
-}
-else {
-  console.log(`Rate limited. Try again in ${resetIn}ms.`)
-}
+// See whether jobs have to wait at the moment
+const { limited, resetIn } = await queue.isRateLimited()
 ```
 
 ## Configuration

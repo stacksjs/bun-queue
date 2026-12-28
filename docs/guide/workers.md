@@ -102,14 +102,14 @@ worker.start()
 
 ```typescript
 // Process 1 job at a time (serial)
-queue.process(1, async (job) => { ... })
+queue.process(1, async (job) => { /* ... */ })
 
 // Process up to 10 jobs concurrently
-queue.process(10, async (job) => { ... })
+queue.process(10, async (job) => { /* ... */ })
 
 // Dynamic concurrency based on system
 const cores = navigator.hardwareConcurrency || 4
-queue.process(cores, async (job) => { ... })
+queue.process(cores, async (job) => { /* ... */ })
 ```
 
 ### Concurrency Strategies

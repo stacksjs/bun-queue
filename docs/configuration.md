@@ -148,6 +148,34 @@ setConfig({ logLevel: 'warn' })
 const queue = new Queue('emails') // Uses the settings above
 ```
 
+## All Options
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `driver` | `'redis'` | `'redis'`, `'valkey'`, `'dragonfly'`, `'database'` (SQLite) or `'memory'` |
+| `redis`, `valkey`, `dragonfly` | from the environment | `{ url }` or `{ client }` |
+| `database` | | `{ path, table, db }` for SQLite |
+| `memory` | shared in the process | `{ store }`, a `MemoryStore` of your own |
+| `prefix` | `'queue'` | Start of every key |
+| `clusterHashTags` | `false` | Keep the keys of a queue in one slot of a Redis Cluster |
+| `defaultJobOptions` | | Options for jobs that don't set them |
+| `limiter` | | `{ max, duration, keyPrefix }`, see [Rate Limiting](/guide/rate-limiting) |
+| `maxQueueSize` | unlimited | How many jobs may be pending |
+| `overflowPolicy` | `'reject'` | Beyond that, refuse new jobs or `'dropOldest'` |
+| `stalledJobCheckInterval` | `30000` | How often to look for jobs whose worker died (ms), `0` for never |
+| `stalledThreshold` | `30000` | How long such a job goes without a heartbeat first (ms) |
+| `maxStalledJobRetries` | `3` | How often a job is started again after that |
+| `defaultDeadLetterOptions` | disabled | `{ enabled, queueSuffix, maxRetries, ttlSeconds, maxSize }`, see [Dead Letter Queues](/guide/dead-letter-queue) |
+| `cleanup` | on | `{ enabled, interval, maxAge, maxCompleted, maxFailed, keepJobs }`. Every hour, keeps the latest 1000 completed and 1000 failed jobs, for 7 and 30 days |
+| `metrics` | on | `{ enabled, collectInterval, persistToRedis }`, see [Metrics](/api-reference#metrics) |
+| `publishEvents` | `true` | Send events to `RemoteQueueEvents` in other processes |
+| `distributedLock` | `true` | Provide a lock through `getLock()` |
+| `hooks` | | `{ onBeforeAdd, onBeforeProcess, onAfterProcess, onError }` |
+| `horizontalScaling` | disabled | See above |
+| `logLevel` | `'info'` | `'debug'`, `'info'`, `'warn'`, `'error'` or `'silent'` |
+| `logFormat` | `'text'` | `'text'` or `'json'` |
+| `logSink` | | Function that receives the log entries |
+
 Options that you give a queue win over the global ones, setting by setting. A queue with its own server, database file or client uses that one only and never mixes it with the global one.
 
 ## Queue Management

@@ -60,7 +60,7 @@ const queue = new Queue('api-calls', {
 })
 
 // Per-key rate limiting
-const queue = new Queue('api-calls', {
+const perUser = new Queue('user-api-calls', {
   limiter: {
     max: 10,
     duration: 1000,

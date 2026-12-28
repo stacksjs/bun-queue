@@ -96,8 +96,8 @@ for (const job of failedJobs) {
 }
 
 // Get jobs with pagination
-const pageOfJobs = await dlq.getJobs(0, 10) // First 10 jobs
-const nextPage = await dlq.getJobs(10, 20)  // Next 10 jobs
+const pageOfJobs = await dlq.getJobs(0, 9) // First 10 jobs
+const nextPage = await dlq.getJobs(10, 19) // Next 10 jobs
 ```
 
 ### Republishing Jobs
@@ -112,10 +112,7 @@ const republishedJob = await dlq.republishJob('job-id-123')
 await dlq.republishJob('job-id-123', { resetRetries: true })
 
 // Republish all jobs in DLQ
-const failedJobs = await dlq.getJobs()
-for (const job of failedJobs) {
-  await dlq.republishJob(job.id, { resetRetries: true })
-}
+const { republished, failed } = await dlq.republishAll({ resetRetries: true })
 ```
 
 ### Removing Jobs from DLQ
@@ -159,7 +156,8 @@ const paymentQueue = new Queue('payments', {
 })
 
 paymentQueue.events.on('jobMovedToDeadLetter', async (jobId, dlqName, reason) => {
-  const job = await paymentQueue.getJob(jobId)
+  // The job is no longer in the queue itself
+  const job = await paymentQueue.getDeadLetterQueue().getJob(jobId)
 
   // Send alert to operations team
   await sendAlert({

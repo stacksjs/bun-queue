@@ -59,7 +59,7 @@ emailQueue.process(5, async (job) => {
 
 ## Architecture Overview
 
-```ts
+```text
 ┌─────────────────────────────────────────────────────────┐
 │                      Producer                            │
 │    (Your application adding jobs to the queue)          │

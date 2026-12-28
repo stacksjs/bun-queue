@@ -220,11 +220,11 @@ const dlq = new DeadLetterQueue(mainQueue, {
 await dlq.moveToDeadLetter(failedJob, 'Max retries exceeded')
 
 // Get jobs from DLQ
-const deadJobs = await dlq.getDeadLetterJobs()
+const deadJobs = await dlq.getJobs()
 
 // Republish from DLQ to original queue
 for (const job of deadJobs) {
-  await dlq.republish(job)
+  await dlq.republishJob(job.id)
 }
 ```
 
@@ -398,13 +398,13 @@ queue.events.on('jobFailed', async (jobId, error) => {
 
 ```typescript
 // API calls - might have rate limits
-{ attempts: 5, backoff: { type: 'exponential', delay: 1000 } }
+await queue.add(data, { attempts: 5, backoff: { type: 'exponential', delay: 1000 } })
 
 // Email sending - usually works or fails permanently
-{ attempts: 3, backoff: { type: 'fixed', delay: 5000 } }
+await queue.add(data, { attempts: 3, backoff: { type: 'fixed', delay: 5000 } })
 
 // Critical operations - needs manual review
-{ attempts: 1, deadLetter: true }
+await queue.add(data, { attempts: 1, deadLetter: true })
 ```
 
 ### 2. Log Failure Information

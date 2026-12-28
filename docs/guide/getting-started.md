@@ -51,44 +51,7 @@ const queue = new Queue('tasks', {
 })
 ```
 
-### Configuration Options
-
-```typescript
-interface QueueConfig {
-  verbose?: boolean
-  logLevel?: 'debug' | 'info' | 'warn' | 'error' | 'silent'
-  redis?: {
-    url?: string
-    client?: RedisClient
-  }
-  prefix?: string
-  defaultJobOptions?: JobOptions
-  limiter?: RateLimiter
-  metrics?: {
-    enabled: boolean
-    collectInterval?: number
-  }
-  stalledJobCheckInterval?: number
-  maxStalledJobRetries?: number
-  stalledThreshold?: number
-  distributedLock?: boolean
-  defaultDeadLetterOptions?: DeadLetterQueueOptions
-  horizontalScaling?: {
-    enabled?: boolean
-    instanceId?: string
-    maxWorkersPerInstance?: number
-    jobsPerWorker?: number
-    leaderElection?: {
-      heartbeatInterval?: number
-      leaderTimeout?: number
-    }
-    workCoordination?: {
-      pollInterval?: number
-      keyPrefix?: string
-    }
-  }
-}
-```
+See [Configuration](/configuration) for all options.
 
 ## Basic Usage
 
