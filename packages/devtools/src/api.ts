@@ -273,10 +273,8 @@ async function fetchQueueMetricsReal(config: DashboardConfig): Promise<QueueMetr
     ])
     const isPaused = await isQueuePausedFlag(q, counts)
     const total = (counts.completed || 0) + (counts.failed || 0)
-    const computedErrorRate = total > 0 ? ((counts.failed || 0) / total) * 100 : 0
-    const errorRate = typeof metrics?.errorRate === 'number' && Number.isFinite(metrics.errorRate)
-      ? metrics.errorRate
-      : computedErrorRate
+    // Core reports a fraction, the dashboard shows a percentage
+    const errorRate = 100 * (metrics?.errorRate ?? (total > 0 ? (counts.failed || 0) / total : 0))
     const avgProcessingTime = typeof metrics?.processingTime?.avg === 'number'
       ? Math.round(metrics.processingTime.avg)
       : 0
