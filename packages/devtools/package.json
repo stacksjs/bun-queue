@@ -53,13 +53,13 @@
     "@stacksjs/bun-queue": "workspace:*"
   },
   "devDependencies": {
-    "@cwcss/crosswind": "^0.2.6",
-    "@stacksjs/stx": "^0.2.1094",
+    "@cwcss/crosswind": "^0.2.19",
+    "@stacksjs/stx": "^0.2.1122",
     "@types/d3-drag": "^3",
     "@types/d3-force": "^3",
     "@types/d3-selection": "^3",
     "@types/d3-zoom": "^3",
-    "chart.js": "^4.4.8",
+    "chart.js": "^4.6.5",
     "d3-drag": "^3",
     "d3-force": "^3",
     "d3-selection": "^3",
